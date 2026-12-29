@@ -788,6 +788,12 @@ class QaStoreMixin:
                 state = routing_qa.current(conn)
                 governed = state["mode"] == "enforce"
                 governed_prior = routing_qa.review(conn, reviewer, generation, msg_id) if prior else None
+                # A send to an existing reviewer need not name a phase. A planner
+                # commissions a spec review only for its own assigned planning work.
+                if (existing_reviewer and not reviewer_phase and not routing_message.get("phase")
+                        and assigned and assigned == spec and owner.get("role") == "planner"
+                        and routing_qa._work_phase(owner) == "spec"):
+                    reviewer_phase = prior["phase"] if prior else "spec"
                 review_msg = {**routing_message, "phase": reviewer_phase}
                 if existing_reviewer and (governed or governed_prior or "routing" in routing_message):
                     audit = dict(revision=state["revision"], role="qa", spec_id=spec, surface=surface,
