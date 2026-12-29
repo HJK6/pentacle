@@ -401,3 +401,22 @@ async def test_actual_default_and_schedule_fire_are_unchanged(journey, mode):
         assert ordinary["proposed"]["account"] == "primary" and ordinary["account"]["alias"] == "spare"
     else:
         assert not results
+
+
+@pytest.mark.asyncio
+async def test_same_refusal_on_different_pools_is_a_difference(journey):
+    from test_account_schedule_journey import SPEC
+    _, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, spare=50)
+    data = await synthetic_policy(ctl, "compare")
+    choice = data["roles"]["worker"]["choices"]["codex"]
+    msg = message("spawn", spec_id=SPEC, provider="codex", **choice, initial_prompt="native user prompt",
+                  objective="Compare two capped pools", idempotency_key="both-capped")
+    with pytest.raises(VerbError) as err:
+        await ctl._spawn_guarded(msg, HOST)
+    assert err.value.code == "account_pool_cap_reached" and pane.launches == 0
+    [entry] = (await call(ctl, "differences"))["differences"]
+    assert entry["differences"] == ["account"]
+    for side, alias in (("actual", "primary"), ("proposed", "spare")):
+        assert entry[side] == dict(**choice, provider="codex", error_code=err.value.code,
+                                   account=alias, pool_id="pool-" + alias)

@@ -4649,7 +4649,10 @@ class SpawnCtl:
                     effort=effort, message=msg, **({"routed_alias": selection["alias"]} if selection else {}))
             except AccountError as exc:
                 await self.hooks.on_spawn_refused(exc, msg, host, name, resolved.get("role", msg.get("role")))
-                raise VerbError(str(exc), exc.detail, **exc.context) from None
+                refusal = VerbError(str(exc), exc.detail, **exc.context)
+                refusal.routing_attempt = dict(provider=provider, model=model, effort=effort,
+                                               **getattr(exc, "attempted_account", {}))
+                raise refusal from None
             if override := msg.get("_pool_spawn_override"):
                 selection_request["_pool_spawn_override"] = override
         if account_binding is not None and handoff and not self._prompt_requested(msg):

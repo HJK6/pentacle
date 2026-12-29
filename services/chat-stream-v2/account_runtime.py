@@ -611,6 +611,8 @@ class AccountRuntime:
             "account_pool_meter_unavailable": "The account has no usable usage reading.",
         }
         error.detail = f"{cause[result['code']]} Use an allowed account."
+        # Retain only public identifiers for comparison, outside the wire error.
+        error.attempted_account = dict(account=binding.alias, pool_id=binding.pool_id)
         raise error
 
     async def bind_launch(self,row):

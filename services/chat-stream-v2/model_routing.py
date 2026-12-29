@@ -165,7 +165,7 @@ def _handoff(conn, msg, caller, privileged):
     return {**msg, "_routing_qa_predecessor": predecessor}, source, commission, assignment, minimum
 
 
-def ordered_account(conn, profile, host, provider, *, now, requested=None, meter=None):
+def ordered_account(conn, profile, host, provider, *, now, requested=None, meter=None, attempt=None):
     """Read one consistent inventory. Neither selection nor comparison changes a default."""
     from provider_cli_pin import check
 
@@ -177,7 +177,11 @@ def ordered_account(conn, profile, host, provider, *, now, requested=None, meter
         pools = {p["pool_id"]: p for p in accounts.readback(now=now)["quota_pools"]
                  if p["provider"] == provider}
         for alias in order:
+            if attempt is not None:
+                attempt.clear()
             binding = accounts.available_alias(host, provider, alias)
+            if attempt is not None:
+                attempt.update(alias=alias, pool_id=binding.pool_id)
             check(accounts, binding)
             pool = pools[binding.pool_id]
             if proof and proof[0]["pool_id"] == binding.pool_id:
@@ -302,9 +306,17 @@ def _resolve(conn, wire, settings, options, identifier, *, recheck=False, approv
         receipt["predecessor"] = msg["_routing_qa_predecessor"]
     chosen = {k: receipt[k] for k in PAIR}
     if settings["policy"]["version"] == 2 and not options.get("preview"):
-        receipt["proposed_account"] = ordered_account(
-            conn, settings["policy"], host, chosen["provider"], requested=wire.get("account"),
-            now=time.time(), meter=options.get("meter"))
+        attempt = {}
+        try:
+            receipt["proposed_account"] = ordered_account(
+                conn, settings["policy"], host, chosen["provider"], requested=wire.get("account"),
+                now=time.time(), meter=options.get("meter"), attempt=attempt)
+        except VerbError as exc:
+            if settings["mode"] != "compare":
+                raise
+            receipt["error_code"] = exc.code
+            if attempt:
+                receipt["proposed_account"] = attempt
     if settings["mode"] == "compare":
         return {**wire, "_model_routing": dict(receipt, outcome="comparison")}
     if "routing" not in msg and any(wire.get(k) != chosen[k] for k in PAIR):
@@ -352,18 +364,19 @@ def _compare(conn, msg, active, options, identifier):
 def _comparison(receipt, row, error=None):
     binding = row.get("account_binding") or {}
     account = {k: binding[k] for k in ("alias", "pool_id", "revision", "generation") if k in binding}
-    actual = {"error_code": error} if error else _tuple(row)
+    actual = dict(getattr(error, "routing_attempt", {}), error_code=error.code) if error else _tuple(row)
     proposed = {k: receipt[k] for k in (*PAIR, "error_code") if k in receipt}
-    if "proposed_account" in receipt:
-        proposed["account"] = receipt["proposed_account"]["alias"]
+    if selection := receipt.get("proposed_account"):
+        proposed.update(account=selection["alias"], pool_id=selection["pool_id"])
+    if account:
+        actual.update(account=account.get("alias"), pool_id=account.get("pool_id"))
     fields = []
-    if error or receipt.get("error_code"):
-        if error != receipt.get("error_code"):
-            fields.append("refusal")
-    else:
-        fields = [k for k in PAIR if actual[k] != proposed[k]]
-        if "account" in proposed and proposed["account"] != account.get("alias"):
-            fields.append("account")
+    if actual.get("error_code") != proposed.get("error_code"):
+        fields.append("refusal")
+    fields.extend(k for k in PAIR if k in actual and k in proposed and actual[k] != proposed[k])
+    if "account" in proposed and ("account" in actual or not error) and any(
+            actual.get(k) != proposed[k] for k in ("account", "pool_id")):
+        fields.append("account")
     return dict(receipt, stream_id=row.get("stream_id"), generation=row.get("session_generation"),
                 actual=actual, account=account, proposed=proposed, differences=fields)
 
@@ -492,7 +505,7 @@ def admission(msg, row, previous):
 async def refused(ctl, msg, exc):
     if comparison := msg.get("_routing_comparison"):
         row = dict(stream_id=f"{comparison['host']}:{msg.get('session_name')}")
-        await _record_comparison(ctl, _comparison(comparison, row, exc.code))
+        await _record_comparison(ctl, _comparison(comparison, row, exc))
         return None
     receipt = msg.get("_model_routing")
     if not receipt or receipt["outcome"] == "comparison":
