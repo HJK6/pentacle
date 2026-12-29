@@ -7254,12 +7254,7 @@ def build_parser() -> argparse.ArgumentParser:
             "the reconcile_command."
         ),
     )
-    send_parser.add_argument(
-        "--inline-inbox",
-        dest="inline_inbox",
-        action="store_true",
-        help="Deprecated no-op; send always carries validated INBOX_V1 inline.",
-    )
+    accept_retired_option(send_parser, "--inline-inbox")
     send_parser.add_argument("--quiet", action="store_true", help="Suppress retry progress lines on stderr.")
     send_parser.add_argument("--timeout", type=float, default=30.0)
     send_parser.add_argument("--qa-spec-id", type=_spec_id_arg)

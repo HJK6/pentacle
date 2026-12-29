@@ -23,6 +23,7 @@ def test_retired_options_keep_their_arity_and_reject_unknown_arguments():
     ("start", "--as other", "as_override", ""),
     ("stop", "--workspace old", "workspace", ""),
     ("stop", "--kill-children", "kill_children", ""),
+    ("send", "--inline-inbox", "inline_inbox", "host:peer 7 hello"),
 ])
 def test_retired_option_is_invisible(command, option, field, args, capsys):
     parser = cli.build_parser()
