@@ -64,6 +64,10 @@ def test_codex_launch_changes_to_configured_cwd(tmp_path: Path) -> None:
     assert "require_escalated" not in plan.command
 
 
+START_RULE = ("Before you start implementing by changing files in a code repository, make sure your work item is in "
+              "progress and assigned to you")
+
+
 def test_visible_codex_launch_requires_title_and_status(tmp_path: Path) -> None:
     machine = launch.local_machine(
         "local",
@@ -91,7 +95,9 @@ def test_visible_codex_launch_requires_title_and_status(tmp_path: Path) -> None:
     assert "Pentacle visible-session setup" in visible.command
     assert "agent-orch title" in visible.command
     assert "agent-orch status" in visible.command
+    assert START_RULE in visible.command
     assert "Pentacle visible-session setup" not in worker.command
+    assert START_RULE not in worker.command
 
 
 def test_visible_claude_launch_appends_title_and_status_instruction(tmp_path: Path) -> None:
@@ -120,7 +126,10 @@ def test_visible_claude_launch_appends_title_and_status_instruction(tmp_path: Pa
 
     assert "--append-system-prompt" in visible.command
     assert "Pentacle visible-session setup" in visible.command
+    assert START_RULE in visible.command
+    assert not set("'\"") & set(launch.VISIBLE_SESSION_METADATA_INSTRUCTION)
     assert "--append-system-prompt" not in worker.command
+    assert START_RULE not in worker.command
 
 
 def _codex_machine(tmp_path: Path) -> "launch.LocalMachine":

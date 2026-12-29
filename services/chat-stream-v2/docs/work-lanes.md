@@ -741,7 +741,7 @@ Spec: lane tracking minimal (D1–D2).
 Each projected member (inventory, list and `show --members`) adds:
 
 - `seats` (≤ 8, ordered lead, nexus, planner, worker, qa, other, then by stream), each `{stream_id, role, host, visibility, parent_stream_id, activity: working|idle|offline|unknown, last_activity}`, and `seats_total`. Attribution requires a qualifying open seat on the item through its effective assignment or an explicit grant. Context tags alone confer no attendance.
-- `lead_seat` identifies the qualifying live lead or nexus on the item, or is null. The front desk is excluded from item attendance and ownership. A member with a lead shows In progress. Without a lead use its stored stage, with Ready for an `in_progress` item.
+- `lead_seat` identifies the qualifying live lead or nexus on the item, or is null. The front desk is excluded from item attendance and ownership. Clients show the item's own stored stage, with or without a lead. Without `seats_total` the number of seats is unknown, not zero.
 - `open_questions {count, first_question_id}` counts matching open operator cards that are due for an answer. The oldest due question supplies `first_question_id`. When every question for an item is snoozed, the count is zero and the ID is null. The underlying question snapshot still includes the item while any question for it is open. Counts may lag by one refresh pass.
 
 `prompt ask` without a `spec_id` defaults it to the asker's effective assignment; an explicit `spec_id` wins. Activity is an observation, never progress, intent or a pause: idle does not mean paused or waiting on the operator. `last_activity` is excluded from the frame signature. A client of an older daemon reads the fields as empty/zero.
@@ -1099,7 +1099,7 @@ An unchanged cause repeats from its last delivered notice at
 
 | Cause | Condition | Repair |
 | --- | --- | --- |
-| `unattended` | A fresh `in_progress` item has no qualifying lead. | Assign a lead or move the item to its real status. |
+| `unattended` | A fresh `in_progress` item has no qualifying lead, and no live current lead of an open thread has it as its assignment. | Assign a lead or move the item to its real status. |
 | `seats_on_stopped_item` | A fresh item outside `analysis` and `in_progress` has at least one seat. | Close or detach the seats, or move the item to a working status if work is starting. |
 | `no_progress` | A working-status item has a seat, or an unfinished member of an open lane has a nonterminal packet, and its progress clock exceeds `WORK_LANE_STALE_H` (default 24 hours). | Update the item's Status with progress or move it to its real status. |
 

@@ -6,7 +6,7 @@ Use this file as the common entry point for agents working in this repository. K
 
 Read the relevant spec and [development process](process/docs/config/development_process.md) before meaningful changes. Classify a small reversible edit as compressed work; otherwise establish scope, ownership, acceptance criteria and the validation plan before implementation. A coordinator is optional. The lead owns the result and implements directly; delegate bounded investigation or independent QA when it helps.
 
-Specs live under `process/work/<status>/<repo>__<topic>/`. The working spec is authoritative; generated catalogs are lookup aids. Claim ownership before editing. Keep one current checkpoint with the next action and exact evidence locations so another agent can resume. See [setup](process/README.md) and [orchestration](process/docs/config/agent_orchestration.md).
+Specs live under `process/work/<status>/<repo>__<topic>/`. The working spec is authoritative; generated catalogs are lookup aids. Claim ownership before editing. Before you start implementing by changing files in a code repository, make sure the work item is in progress and assigned to you. Questions, planning, review and memory work need no start. Keep one current checkpoint with the next action and exact evidence locations so another agent can resume. See [setup](process/README.md) and [orchestration](process/docs/config/agent_orchestration.md).
 
 ## Diagnose and implement
 

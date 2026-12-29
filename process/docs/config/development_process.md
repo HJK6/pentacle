@@ -32,6 +32,8 @@ Before editing, record and compare intended versus actual checkout toplevel, ful
 
 ## Spec lifecycle
 
+Before you start implementing by changing files in a code repository, make sure the work item is `in_progress` and assigned to you. With Pentacle, run `agent-orch spec assign <stream_id> <spec_id>` with your own stream. Questions, planning, review and memory work need no start.
+
 Each item contains `spec.md` and a short `summary.md` under `work/<status>/<repo>__<topic>/`. Keep frontmatter status and source paths aligned with the directory. Keep lightweight evidence pointers in `_artifacts/`, with external raw artifact location and SHA256; private raw logs/assets stay outside the public kit. Keep the spec readable, with one current checkpoint rather than an append-only transcript. [Memory authoring](../../MEMORY.md) describes facts, preferences and decisions separately from work lifecycle.
 
 | Status | Required next outcome |

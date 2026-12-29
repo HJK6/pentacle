@@ -24,6 +24,28 @@ def _epoch(stamp):
         return None
 
 
+def thread_lead_items_conn(conn, rows, desk) -> tuple[set, set]:
+    """Items stored as the assignment of an open thread's current lead: with a live seat, and with one
+    whose pane is not verified. For this notice only; owning, leaving and releasing need a lead role."""
+    from store_specs import effective_assignment
+    from thread_leads import _CURRENT as CURRENT_LEADS
+    from work_attendance import item_seat, seat_live
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_threads'").fetchone():
+        return set(), set()  # Threads were never used here.
+    leads = {(row["lead_stream_id"], row["lead_generation"]) for row in conn.execute(CURRENT_LEADS)}
+    held, unverified = set(), set()
+    for row in rows:
+        # A single attached tag is no assignment here.
+        if (not row["assigned_spec_id"] or row["stream_id"] == desk or not item_seat(row, row["stream_id"])
+                or (row["stream_id"], row["session_generation"]) not in leads):
+            continue
+        if seat_live(row):
+            held.add(effective_assignment(row))
+        elif row["pane_status"] != "pane_dead" and row["offline_since_ts"] is None:
+            unverified.add(effective_assignment(row))
+    return held, unverified
+
+
 def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None = None,
                          snapshot: dict | None = None, decoded: dict | None = None) -> dict:
     """``snapshot`` and ``decoded`` are the membership and all observation records already
@@ -38,7 +60,9 @@ def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None 
         referenced.update(membership.get(lane[0], []))
     from work_attendance import analysis_return, attendance_rows_conn, item_lead_live
     from store_specs import effective_assignment
-    receiving = {effective_assignment(row) for row in attendance_rows_conn(conn) if item_lead_live(row)}
+    seats = list(attendance_rows_conn(conn))
+    receiving = {effective_assignment(row) for row in seats if item_lead_live(row)}
+    thread_led, thread_unverified = thread_lead_items_conn(conn, seats, attendance.desk)
     items, omitted, analysis_orphans, analysis_stale = [], [], [], []
     selected = " WHERE spec_id=?" if spec_id is not None else ""
     records = sorted(decoded.items()) if decoded is not None else (
@@ -61,9 +85,9 @@ def unattended_work_conn(conn, *, now: float | None = None, spec_id: str | None 
             continue
         if member.get("status") == "analysis" and raw[0] not in receiving and not analysis_return(record):
             analysis_orphans.append(raw[0])
-        if member.get("status") != "in_progress" or attendance.owners.get(raw[0]):
+        if member.get("status") != "in_progress" or attendance.owners.get(raw[0]) or raw[0] in thread_led:
             continue
-        if attendance.uncertain.get(raw[0]):
+        if attendance.uncertain.get(raw[0]) or raw[0] in thread_unverified:
             omitted.append({"spec_id": raw[0], "quality": "unknown", "error": "seat_liveness_unverified"})
             continue
         stem = PurePath(record.get("path") or raw[0].removeprefix("spec_")).name
