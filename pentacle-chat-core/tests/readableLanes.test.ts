@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { readableAge, readableByActivity, readableGoalClass, readableLastActivity, readableMapLanes, readableHours, readableLaneClass, readableLeadGoals, readableSeatCount, readableSentence, readableTrouble } from '../src/services/readableLanes';
 import type { LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember, LaneViewSeat as WorkLaneSeat } from '../src/types/laneViewTypes';
@@ -175,13 +177,29 @@ test('queued-only sentence appears without moving backlog, while blocked/questio
   assert.equal(readableSentence({ ...member, external: [] }), 'Lead status.');
 });
 
-test('item section In progress requires a projected lead, preserving active work and questions', () => {
-  const base: WorkLaneMember = { spec_id: 'sample', status: 'in_progress', lead_seat: null };
-  const lead = { stream_id: 'sample:lead', host: 'sample', provider: null, activity: 'idle' as const, eta_at: null, active_step: null };
-  assert.equal(readable.readableItemKind(base), 'next');
-  assert.equal(readable.readableItemKind({ ...base, status: 'needs_qa' }), 'next');
-  assert.equal(readable.readableItemKind({ ...base, status: 'analysis', lead_seat: lead }), 'in_progress');
-  assert.equal(readable.readableItemKind({ ...base, seats: [seat('working')] }), 'working');
+type StatusCase = { name: string; member: Omit<WorkLaneMember, 'spec_id'>; stage: string; kind: string; note: string | null };
+const statusCases: StatusCase[] = JSON.parse(readFileSync(join(__dirname, 'fixtures/item-status-cases.json'), 'utf8'));
+
+test('an item shows its own stage: started work is never Not started, and live work is an overlay', () => {
+  for (const { name, member, stage, kind, note } of statusCases) {
+    const item: WorkLaneMember = { spec_id: 'sample', ...member };
+    assert.equal(readable.readableItemStage(item), stage, name);
+    assert.equal(readable.readableItemKind(item), kind, name);
+    assert.equal(readable.readableUnassigned(item), note, name);
+  }
+});
+
+test('hours left belong to open items only, whatever estimate a finished or dropped one still carries', () => {
+  for (const [median, text] of [[0, '<1h left'], [0.4, '<1h left'], [3, '~3h left'], [null, null], [undefined, null]] as const) {
+    const estimate = median === undefined ? undefined : median === null ? null : { median };
+    for (const worked of [null, { active_h: 4, elapsed_h: 5, censored: false, seats: 1, qa_rounds: 0, as_of: '' }]) {
+      for (const status of ['backlog', 'analysis', 'ready_for_dev', 'in_progress', 'needs_qa', 'blocked'])
+        for (const terminal of [null, 'completed', 'deprecated'] as const)
+          assert.equal(readable.readableItemHours({ spec_id: 'a', status, terminal, estimate, worked }), terminal ? null : text, `${status} ${terminal} ${median}`);
+      for (const status of ['completed', 'deprecated'])
+        assert.equal(readable.readableItemHours({ spec_id: 'a', status, estimate, worked }), null, `${status} ${median}`);
+    }
+  }
 });
 
 test('expected waits: x letters read as waiting, keep their road place and never read as blocked', async () => {

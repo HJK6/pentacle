@@ -237,9 +237,9 @@ export type WorkLaneMember = {
   transitions?: Array<{ status: string; at: string }>;
   source_changed_at: string | null;
   observation: { quality: string | null; observed_at: string | null; error: string | null } | null;
-  /** Additive attribution; empty/zero from a daemon that predates it. */
+  /** Additive attribution. Without a count from the daemon `seats_total` is absent: unknown, not zero. */
   seats: WorkLaneSeat[];
-  seats_total: number;
+  seats_total?: number;
   open_questions: { count: number; first_question_id: string | null };
 };
 
@@ -601,7 +601,7 @@ function normalizeMember(raw: unknown): WorkLaneMember | null {
     source_changed_at: str(raw.source_changed_at),
     observation: obs ? { quality: str(obs.quality), observed_at: str(obs.observed_at), error: str(obs.error) } : null,
     seats: seats,
-    seats_total: Math.max(finite(raw.seats_total) ?? seats.length, seats.length),
+    seats_total: count(raw.seats_total) === null && !seats.length ? undefined : Math.max(count(raw.seats_total) ?? 0, seats.length),
     open_questions: {
       count: Math.max(0, finite(questions.count) ?? 0),
       first_question_id: str(questions.first_question_id),

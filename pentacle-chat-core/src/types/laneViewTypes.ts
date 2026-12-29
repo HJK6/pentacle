@@ -26,6 +26,7 @@ export type LaneViewMember = {
   terminal?: 'completed' | 'deprecated' | null;
   lead_seat?: object | null;
   seats?: LaneViewSeat[];
+  /** Open seats on the item; absent when the daemon could not count them. */
   seats_total?: number;
   external?: LaneViewExternal[];
   open_questions?: { count: number; first_question_id?: string | null };
@@ -34,6 +35,7 @@ export type LaneViewMember = {
   next_line?: string | null;
   next_action_text?: string | null;
   expected_wait?: { state: string; until: string; reason: string } | null;
+  estimate?: { median: number } | null;
   estimate_first?: { p25: number; median: number; p75: number } | null;
   worked?: { elapsed_h: number | null; censored: boolean; active_h: number | null; seats: number; qa_rounds: number; as_of: string } | null;
   transitions?: Array<{ status: string; at: string }>;

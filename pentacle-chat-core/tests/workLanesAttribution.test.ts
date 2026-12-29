@@ -29,10 +29,11 @@ test('member seats and open questions normalize additively', () => {
   assert.deepEqual(member.open_questions, { count: 2, first_question_id: 'q-1' });
 });
 
-test('an older daemon without attribution reads as no seats and no questions', () => {
+test('an older daemon without attribution reads as an unknown number of seats and no questions', () => {
   const member = normalizeWorkLanesInventory(frameWith({}))!.lanes[0].progress!.members[0];
   assert.deepEqual(member.seats, []);
-  assert.equal(member.seats_total, 0);
+  assert.equal(member.seats_total, undefined);
+  assert.equal(normalizeWorkLanesInventory(frameWith({ seats: [], seats_total: 0 }))!.lanes[0].progress!.members[0].seats_total, 0);
   assert.deepEqual(member.open_questions, { count: 0, first_question_id: null });
 });
 
