@@ -304,11 +304,15 @@ async def submission(ledger, args, auth):
     return dict(body=body, attachments=attachments, meta=meta)
 
 
-def media(conn, saved):
+def media(conn, saved, *, operator_view=False):
     """Called only after current audience and source checks on a full read."""
     result = {}
     images = json.loads(saved["attachments_json"])
     if images:
+        if not operator_view:
+            from store_attachments import staged_names
+            images = [dict(item, filename=name) if name else item
+                      for item, name in zip(images, staged_names(images))]
         result["attachments"] = images
     else:
         receipt = conn.execute(f"""SELECT meta_json FROM {tags.RECEIPT_TABLE}

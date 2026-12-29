@@ -150,7 +150,7 @@ def source(conn, stream, key, decision):
     if not row or row["display_text"] != row["body"] or row["landed_images"] != row["attachments_json"]:
         raise ValueError("home_decision_source_unverified")
     try:
-        media = thread_record.media(conn, row)
+        media = thread_record.media(conn, row, operator_view=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("home_decision_source_unverified") from exc
     voice = media.get("voice")

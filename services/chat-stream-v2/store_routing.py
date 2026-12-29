@@ -4666,6 +4666,7 @@ class _RoutingStoreMixin:
         now: float | None = None,
         kinds: set[str] | None = None,
         force: bool = False,
+        busy_copy_hosts: tuple[str, ...] = (),
     ) -> list[str]:
         stamp = time.time() if now is None else float(now)
 
@@ -4678,6 +4679,14 @@ class _RoutingStoreMixin:
                 "(lease_until IS NULL OR lease_until <= ?)",
             ]
             params: list[Any] = [stamp]
+            if busy_copy_hosts:
+                # Filter before LIMIT so a backlog for one host cannot hide
+                # a desk wake or an ordinary notice to that same host.
+                marks = ",".join("?" for _ in busy_copy_hosts)
+                clauses.append(f"""NOT (kind='thread_delivery'
+                    AND coalesce(json_array_length(metadata,'$.attachments'),0)>0
+                    AND substr(recipient_stream_id,1,instr(recipient_stream_id,':')-1) IN ({marks}))""")
+                params.extend(busy_copy_hosts)
             if not force:
                 clauses.append("next_attempt_at <= ?")
                 params.append(stamp)
