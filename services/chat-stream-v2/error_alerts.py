@@ -242,7 +242,11 @@ class ErrorAlerts:
         )
 
     def mode(self):
-        value = os.environ.get("PENTACLE_ERROR_ALERTS_MODE", "off").lower()
+        value = os.environ.get("PENTACLE_ERROR_ALERTS_MODE")
+        if value is None:
+            desk = self.composite
+            return "on" if desk and desk.enabled and desk.config.direct_primary else "off"
+        value = value.lower()
         return value if value in ("off", "record-only", "on") else "off"
 
     @property

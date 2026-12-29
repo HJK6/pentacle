@@ -346,7 +346,7 @@ async def test_sink_failure_and_unacknowledged_state_not_replaced(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode,deliver', [('on', True), ('record-only', False), ('off', False), ('invalid', False), (None, False)])
+@pytest.mark.parametrize('mode,deliver', [('on', True), ('record-only', False), ('off', False), ('invalid', False), (None, True)])
 async def test_active_typed_mode_policy(subject, monkeypatch, mode, deliver):
     if mode is None: monkeypatch.delenv('PENTACLE_ERROR_ALERTS_MODE', raising=False)
     else: monkeypatch.setenv('PENTACLE_ERROR_ALERTS_MODE', mode)

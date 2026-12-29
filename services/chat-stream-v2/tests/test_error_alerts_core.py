@@ -365,3 +365,36 @@ async def test_repeated_rebind_before_attempt_never_duplicates(subject):
     await s.queue.drain_once()
     await s.queue.drain_once()
     assert len(s.provider.pastes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+async def test_default_alerts_only_deliver_new_facts_to_bound_desk(subject, probe_family, monkeypatch, upgrade):
+    s = subject
+    key = "PENTACLE_ERROR_ALERTS_MODE"
+    if upgrade:
+        monkeypatch.setenv(key, "off")
+        await s.service.emit(ErrorFact("probe.v1", "probe_failed", "old"))
+        await s.queue.drain_once()
+        assert not s.provider.pastes
+    monkeypatch.delenv(key)
+    await s.service.emit(ErrorFact("probe.v1", "probe_failed", "new"))
+    # A new process starts a fresh reconciliation interval.
+    await s.service.reconcile()
+    await s.queue.drain_once()
+    await s.queue.drain_once()
+    notices = await s.service.notice_rows()
+    assert len(notices) == len(s.provider.pastes) == 1
+    assert "episode=new" in notices[0]["body"]
+
+
+@pytest.mark.asyncio
+async def test_default_alerts_do_not_accumulate_before_binding(subject, probe_family, monkeypatch):
+    s = subject
+    monkeypatch.delenv("PENTACLE_ERROR_ALERTS_MODE")
+    with monkeypatch.context() as patch:
+        patch.setattr(s.server, "assistant_composite", None)
+        await s.service.emit(ErrorFact("probe.v1", "probe_failed", "unbound"))
+        await s.service.reconcile()
+    await s.queue.drain_once()
+    assert not await s.service.notice_rows()
