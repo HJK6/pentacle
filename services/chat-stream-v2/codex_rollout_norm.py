@@ -23,6 +23,7 @@ __all__ = [
     "normalize_codex_rollout_records",
     "codex_session_identity",
     "codex_is_guardian_review",
+    "codex_project_setup",
     "codex_is_native_worker",
 ]
 
@@ -105,6 +106,30 @@ def _is_collaboration_reply(payload: dict) -> bool:
         if not isinstance(origin, dict) or origin.get("type") != "tool" or origin.get("namespace") != "collaboration":
             return False
     return bool(items)
+
+
+def codex_project_setup(record: object) -> bool:
+    """The short project header can also be typed. Require both native setup blocks."""
+    if not isinstance(record, dict) or record.get("type") != "response_item":
+        return False
+    payload = record.get("payload")
+    if not isinstance(payload, dict) or payload.get("type") != "message" or payload.get("role") != "user":
+        return False
+    items = payload.get("content")
+    meta = payload.get("internal_chat_message_metadata_passthrough")
+    if not (isinstance(items, list) and len(items) == 2 and isinstance(meta, dict)
+            and meta.get("content_item_kinds") == ["agents_md.instructions", "environments.environment_context"]
+            and meta.get("content_item_metadata") == [
+                {"provenance": {"type": "agents_md"}}, {"provenance": {"type": "harness", "hook": False}}]
+            and meta["content_item_metadata"][1]["provenance"]["hook"] is False):
+        return False
+    if not all(isinstance(i, dict) and i.get("type") == "input_text" and isinstance(i.get("text"), str)
+               for i in items):
+        return False
+    instructions, context = (item["text"].rstrip() for item in items)
+    return (instructions.startswith("# AGENTS.md instructions\n\n<INSTRUCTIONS>")
+            and instructions.endswith("</INSTRUCTIONS>") and context.startswith("<environment_context>")
+            and context.endswith("</environment_context>"))
 
 
 def _payload_text(payload: dict) -> str:
@@ -320,6 +345,9 @@ def normalize_codex_rollout_record(
                     # record remains attached to each retained neighboring input.
                     continue
                 event = normalized[0]
+                if len(group) == 2 and codex_project_setup(record):
+                    event["kind"] = "SYSTEM"
+                    event["raw"]["subtype"] = "synthetic-user"
                 event["raw"].update(native_input_version=1, source_record=record,
                     native_block_ordinals=[ordinal for ordinal, _ in group],
                     native_block_spans=[[ordinal, 0, len(part)] for ordinal, part in group],

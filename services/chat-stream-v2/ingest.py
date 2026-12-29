@@ -50,7 +50,8 @@ from typing import Any, Awaitable, Callable
 
 from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
 from commit_wake import ProofWake
-from codex_rollout_norm import codex_is_guardian_review, codex_session_identity, normalize_codex_rollout_record
+from codex_rollout_norm import (codex_is_guardian_review, codex_project_setup, codex_session_identity,
+                                normalize_codex_rollout_record)
 from context_adapters import parse_codex_context_reading
 from message_envelopes import annotate_message_envelope
 from queue_map import QueueMap
@@ -245,7 +246,8 @@ def _jsonl_event_identity(payload: dict) -> tuple:
     # SYSTEM presentation. No old row is rewritten or re-broadcast.
     if (kind == "SYSTEM" and provider in {"claude", "codex"}
             and raw.get("subtype") in {"synthetic-user", "queued-command"}
-            and is_reserved_seat_injection(str(payload.get("text") or ""))):
+            and (is_reserved_seat_injection(str(payload.get("text") or ""))
+                 or provider == "codex" and codex_project_setup(raw.get("source_record")))):
         kind = "USER"
     record_uuid = raw.get("jsonl_record_uuid")
     if record_uuid is not None:
