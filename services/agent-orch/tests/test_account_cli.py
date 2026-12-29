@@ -515,3 +515,59 @@ def test_pin_status_prints_upgrade_candidate_cells_and_open_operations(monkeypat
     printed=json.loads(capsys.readouterr().out)
     assert printed["cells"][0]["reason"]=="upgrade_candidate"
     assert printed["upgrade_operations"][0]["operation_id"]=="pcu-codex-fixture"
+
+
+@pytest.mark.parametrize("provider, weekly, short", [
+    ("codex", "codex:10080", "codex:300"), ("claude", "seven_day", "five_hour"),
+])
+def test_managed_host_usage(monkeypatch, capsys, provider, weekly, short):
+    from agent_orch import wsclient, usage_readback
+
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "peer:worker")
+    monkeypatch.setattr(usage_readback, "read_host", lambda *a, **kw: pytest.fail("legacy host probe"))
+    account = dict(host="peer", provider=provider, alias="team", pool_id="pool", active=True, health="healthy")
+    window = dict(pct=0, reset_at=1900000000)
+    obs = dict(collection="ok", observed_at=1800000000, windows={weekly: window, short: dict(pct=17)})
+    pool = dict(provider=provider, pool_id="pool", fresh=True, age_seconds=30, observation=obs)
+    reply = dict(type="account.ok", enabled=True, accounts=[
+        account, dict(account, host="elsewhere"), dict(account, active=False, alias="retired")],
+        quota_pools=[pool, dict(pool, provider="other", observation=None)])
+    calls = []
+
+    async def status(config, payload, *, timeout):
+        calls.append((payload["action"], payload["host"], payload["from_stream_id"]))
+        return reply
+
+    monkeypatch.setattr(wsclient, "account_once", status)
+
+    def read(*extra):
+        assert cli.main(["usage", "--host", "peer", "--json", *extra]) == 0
+        row, = json.loads(capsys.readouterr().out)
+        return row
+
+    row = read()
+    assert calls == [("status", "peer", "peer:worker")]
+    assert (row["provider"], row["account_id"], row["status"], row["source"]) == (
+        provider, "team", "ok", "account-pool")
+    assert row["pct"] == 0 and row["five_hour_pct"] == 17 and row["age_seconds"] == 30
+    assert row["observed_at"] == "2027-01-15T08:00:00Z"
+    assert read("--max-age-seconds", "29")["status"] == "stale"
+    account["health"] = "auth_unhealthy"
+    assert read()["status"] == "auth_error"
+    account["health"] = "healthy"
+    pool["fresh"] = False
+    assert read()["status"] == "stale"
+    pool["identity_conflict"] = True
+    assert read()["pct"] is None
+    reply.update(quota_pools=[])
+    assert read()["pct"] is None
+    reply.update(type="account.error")
+    assert cli.main(["usage", "--host", "peer"]) == 1
+    assert not capsys.readouterr().out
+
+    reply.update(type="account.ok", accounts=[])
+    assert cli.main(["usage", "--host", "peer"]) == 1
+    assert "no active accounts" in capsys.readouterr().err
+    reply.update(enabled=False)
+    monkeypatch.setattr(usage_readback, "read_host", lambda *a, **kw: [{"source": "cadence-file"}])
+    assert read()["source"] == "cadence-file"

@@ -183,17 +183,24 @@ def execute(args):
     return 0 if reply.get("type") == "account.ok" and not reply.get("failed") else 1
 
 
-def usage(args):
+def usage_status(request_id, *, host=None):
     from .config import load_config
     from .stream_id import discover_leader_stream_id_short
     from .wsclient import account_once
-    from .cli import _print_response, _direct_rpc_transport_error
     config = load_config()
     payload = {"type": "account", "action": "status", "from_stream_id": discover_leader_stream_id_short(config),
-               "request_id": "account-usage-" + uuid.uuid4().hex}
-    try: reply = asyncio.run(account_once(config, payload, timeout=30))
+               "request_id": request_id}
+    if host is not None:
+        payload["host"] = host
+    return asyncio.run(account_once(config, payload, timeout=30))
+
+
+def usage(args):
+    from .cli import _print_response, _direct_rpc_transport_error
+    request_id = "account-usage-" + uuid.uuid4().hex
+    try: reply = usage_status(request_id)
     except Exception as exc:
-        reply, code, _ = _direct_rpc_transport_error("account", payload["request_id"], exc)
+        reply, code, _ = _direct_rpc_transport_error("account", request_id, exc)
         _print_response(reply); return code
     if reply.get("type") != "account.ok": _print_response(reply); return 1
     accounts = [row for row in reply.get("accounts", []) if row.get("alias") == args.account
