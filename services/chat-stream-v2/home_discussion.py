@@ -380,6 +380,9 @@ def check_launch(conn, server, msg):
             or row["desk"] != msg.get("parent_stream_id") or msg.get("role") != "planner"
             or msg.get("idempotency_key") != row["send_key"].replace("home-input-", "home-chat-")):
         raise ValueError("home_discussion_authority_changed")
+    if row["mode"] == "auto":
+        import home_handover
+        home_handover.require_delivery_window(conn, row["stream_id"], row["input_id"])
     choice, _, _ = _selection_for_launch(conn, server, row["stream_id"], row["input_id"],
                                        auth["home_dispatch"], row["desk"], row["generation"])
     route = "/".join(str(msg[k]) for k in ("provider", "model", "effort", "account") if msg.get(k))
@@ -624,6 +627,9 @@ async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None,
             # Only finish registration of an already proven native turn.
             # A readback must never spawn or inject a second time.
             return _binding(row)
+        if auto_key is not None:
+            import home_handover
+            home_handover.require_delivery_window(conn, stream, key)
         selection = _selection_for_launch(conn, server, stream, key, dispatch, actor, generation, revision)
         conn.execute("""UPDATE v2_home_discussions SET desk=?,generation=?,claimed_at=?,selection_json=?,failure=NULL
             WHERE send_key=?""", (actor, generation, tags.timestamp(), json.dumps(selection[0]), row["send_key"]))
@@ -668,6 +674,9 @@ async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None,
         _staged(conn, _opening(conn, stream, key))
 
     def guard(conn, target, request, *, claim=False):
+        if auto_key is not None:
+            import home_handover
+            home_handover.require_delivery_window(conn, stream, key)
         opening = current(conn)
         _staged(conn, opening)
         if target != opening["target"] or request != send_key or not _first(conn, opening, claim=claim):

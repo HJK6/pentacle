@@ -136,7 +136,9 @@ def admit(conn, stream, key, entry):
     for identity in ids:
         thread = conn.execute(registry.CURRENT + " AND t.thread_id=? AND " + thread_home.VISIBLE_THREAD,
                               (stream, identity)).fetchone()
-        if not thread or thread["state"] != "open":
+        # A direct reply keeps its fixed discussion. If it has since
+        # closed, the missing binding returns just this input to the desk.
+        if not thread or thread["state"] != "open" and identity != fixed:
             raise ValueError("home_discussion_open_thread_required")
     routing._save_about(conn, stream, key, sequence, ids, revision + 1)
     now = tags.timestamp()
@@ -173,9 +175,21 @@ def pending(conn, stream, dispatch):
     return [part for key, data in rows for part in _public(conn, stream, key, json.loads(data)["parts"])]
 
 
+def deadline(mark):
+    return tags.instant(mark["decided_at"]).timestamp() + routes.WAIT_S
+
+
+def require_delivery_window(conn, stream, key):
+    """Admission and the final pre-paste check both run after possible waits."""
+    mark = routes.saved(conn, stream, key)
+    if mark and time.time() >= deadline(mark):
+        raise ValueError("home_discussion_timeout")
+
+
 def _validate(conn, server, stream, key, part):
     if not active(conn, stream, key):
         raise ValueError("home_discussion_not_pending")
+    require_delivery_window(conn, stream, key)
     saved = read(conn, stream, key)
     pin, principal, chosen = discussion.source(conn, stream, key)
     discussion.require_principal(server, principal)
@@ -285,7 +299,7 @@ def _answer(conn, part, source, receipt):
     event = json.loads(final["event_json"])
     if event.get("kind") != "ASSIST_TEXT" or not event.get("text", "").strip():
         raise ValueError("home_answer_unverified")
-    return event["text"]
+    return row["event_id"], event["text"]
 
 
 def _publish(conn, ledger, key, data, part, text, *, post=None):
@@ -348,6 +362,10 @@ def _landed(conn, ledger, key, data, part):
             or json.loads(receipt["meta_json"]).get("_home_opening" if part["new"] else "_home_forward")
                != part["request_id"]):
         raise ValueError("home_landing_unverified")
+    # Never credit an admission made after the delivery window. A later
+    # confirmation of a timely admission still uses the native reply clock.
+    if tags.instant(receipt["created_at"]).timestamp() >= deadline(routes.saved(conn, stream, key)):
+        raise ValueError("home_discussion_timeout")
     # Native filing dates a late proof to its claim. A new Chat files its
     # own opening receipt when registered. Follow the same clock on recovery.
     from store import _send_late_proof
@@ -373,7 +391,7 @@ def _advance(conn, ledger, key, now, failed=None):
         return [], [], []
     landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
     sends, results = [], []
-    delivery_expired = now >= tags.instant(row["decided_at"]).timestamp() + routes.WAIT_S
+    delivery_expired = now >= deadline(row)
     if not active(conn, stream, key):
         withdraw(conn, ledger, key, "route_off")
         return [], [], []
@@ -391,18 +409,24 @@ def _advance(conn, ledger, key, now, failed=None):
             _stop(conn, stream, key, part, "lead_unavailable")
             continue
         try:
-            text = _landed(conn, ledger, key, data, part)
-        except ValueError:
-            _stop(conn, stream, key, part, "unverified")
+            answer = _landed(conn, ledger, key, data, part)
+        except ValueError as exc:
+            _stop(conn, stream, key, part, "timeout" if str(exc) == "home_discussion_timeout" else "unverified")
             continue
-        if text is not None:
-            results.append(_publish(conn, ledger, key, data, part, text))
+        if answer is not None:
+            results.append(_publish(conn, ledger, key, data, part, answer[1]))
         elif part["state"] == "landed":
             # Native filing validates final event time and sole membership.
             # Check for its committed answer before expiring on a delayed tick.
             from thread_filing import REPLY_WINDOW
             if now >= (tags.instant(part["landed_at"]) + REPLY_WINDOW).timestamp():
                 _stop(conn, stream, key, part, "timeout")
+        elif (delivery_expired and part["new"] and failed != part["request_id"]
+              and (opening := discussion._opening(conn, stream, key)) and opening["claimed_at"]
+              and discussion._confirmed(conn, opening)):
+            # The receipt preceded a crash in registration. The claimed
+            # branch of open_auto can only expose this proven input.
+            sends.append(part)
         elif delivery_expired or failed == part["request_id"]:
             _stop(conn, stream, key, part, "timeout" if delivery_expired else "unconfirmed")
         elif part["new"] and part["state"] == "sending":
@@ -424,11 +448,13 @@ def _advance(conn, ledger, key, now, failed=None):
 async def drain(ledger, *, now=None):
     """Existing duty tick. Reserve under the writer lock, perform sends outside it."""
     stream = ledger.composite_stream
-    now = time.time() if now is None else now
+    def clock():
+        return time.time() if now is None else max(now, time.time())
+
     keys = await ledger.store.read_feature(lambda c: outstanding(c, stream))
     for key in keys:
         async def advance(failed=None):
-            sends, results, affected = await discussion._write(ledger, lambda c: _advance(c, ledger, key, now, failed))
+            sends, results, affected = await discussion._write(ledger, lambda c: _advance(c, ledger, key, clock(), failed))
             for stored in results:
                 await publish.fanout(ledger.composite, stored)
             if affected != []:

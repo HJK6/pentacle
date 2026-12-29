@@ -1158,7 +1158,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
                                       or not ordinary_scope(conn, ledger, thread) for thread in hints)):
                 raise ValueError("assistant_classify_tags_invalid")
             entry["status_by_thread"] = hints
-        if "places" in spec:
+        prior = (previous or {}).get(input_id)
+        if correction and prior and "places" in prior:
+            # Tag edits keep the admitted decision. A new discussion cannot
+            # be created by a correction or inferred from an about-link.
+            entry.update({k: prior[k] for k in ("places", "ongoing", "inline") if k in prior})
+        elif "places" in spec:
             import home_handover
             if (set(spec) - {"tags", "places", "inline", "ongoing"} or not replay and
                     not native):
@@ -1172,6 +1177,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
                 if entry["places"] or spec["inline"] != "completed":
                     raise ValueError("home_places_invalid")
                 entry["inline"] = "completed"
+        if "places" in entry:
             if not entry["places"] and ("idea" in entry["tags"] or
                     "issue" in entry["tags"] and "inline" not in entry):
                 raise ValueError("home_work_requires_thread")
@@ -1185,7 +1191,6 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
             entry.update(thread_home_route.answer_fields(spec))
         if input_id in required and not correction:
             thread_home_route.require_mark(conn, stream, input_id, spec, unavailable=unavailable)
-        prior = (previous or {}).get(input_id)
         if replay:
             if "home_decision" in spec:
                 entry["home_decision"] = spec["home_decision"]
@@ -1340,8 +1345,10 @@ def sync_pending_correction_conn(conn, subject, proposed, none_reason):
     decision = {"tags": [thread_tags.tag_text(target) for target in proposed]}
     if none_reason is not None:
         decision["none_reason"] = none_reason
-    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True)
-    previous = json.loads(row["classification_json"])[identity].get("status_by_thread")
+    saved = json.loads(row["classification_json"])
+    validated = _validate_classification_inputs(conn, {identity: decision}, stream=stream_id, correction=True,
+                                                previous=saved)
+    previous = saved[identity].get("status_by_thread")
     if previous:
         hints = {thread: label for thread, label in previous.items() if ("thread", thread) in proposed}
         if hints:

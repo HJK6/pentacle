@@ -56,12 +56,12 @@ def _proof(conn, ledger, key, data, part):
     """Recheck the actual opening, live audience, assignment and sole native answer."""
     try:
         checked = part.copy()
-        text = handover._landed(conn, ledger, key, data, checked)
-        if text and checked["receipt_id"] == part["receipt_id"]:
-            return True
+        answer = handover._landed(conn, ledger, key, data, checked)
+        if answer and checked["receipt_id"] == part["receipt_id"]:
+            return answer[0]
     except ValueError:
         pass
-    return False
+    return None
 
 
 def link(conn, ledger, identity, lead, request, stored):
@@ -75,7 +75,10 @@ def link(conn, ledger, identity, lead, request, stored):
     data = json.loads(mark["handover_json"])
     part = next((p for p in data["parts"] if p["request_id"] == request and p["thread_id"] == identity), None)
     if (not part or part["state"] != "answered" or part.get("result_return")
-            or part["receipt_id"] != claim["receipt_id"] or not _proof(conn, ledger, key, data, part)):
+            or part["receipt_id"] != claim["receipt_id"]):
+        raise ValueError(UNAVAILABLE)
+    native_final = _proof(conn, ledger, key, data, part)
+    if not native_final:
         raise ValueError(UNAVAILABLE)
     event = stored["event_id"]
     if part.get("result"):
@@ -83,7 +86,8 @@ def link(conn, ledger, identity, lead, request, stored):
             raise ValueError("thread_post_conflict")
         stored["home_event_id"] = part["result"]["event_id"]
         return
-    if event <= part["event_id"] or stored["stream_id"] != lead["stream_id"]:
+    # A local post can precede the deferred copy to Home.
+    if event <= native_final or stored["stream_id"] != lead["stream_id"]:
         raise ValueError(UNAVAILABLE)
     if stored["duplicate"] and conn.execute("""SELECT 1 FROM v2_home_route_marks m,
             json_each(m.handover_json,'$.parts') p WHERE m.stream_id=?

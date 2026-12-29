@@ -246,7 +246,7 @@ def register(subparsers, handler):
     taking.add_argument("message_id")
     taking.add_argument("--thread-id", help="Take back only this thread's outstanding result")
     taking.add_argument("--reason", required=True, choices=("wrong_mark", "lead_unreachable", "cross_lane_ruling"))
-    post = verb(threads, "post", "Post to the assistant chat as this thread's lead", "thread.post")
+    post = verb(threads, "post", "Post to this thread as its lead", "thread.post")
     post.add_argument("thread_id")
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
     post.add_argument("--message", required=True, help="Text to post")
