@@ -44,12 +44,12 @@ from typing import Any, Callable, NamedTuple
 import unicodedata
 import uuid
 
-from retention import (HistoryConnection, prepare_history_schema, history_query,
+from retention import (HistoryConnection, prepare_history_schema, history_query, nonblocking_history,
                        next_receipt_rowid, bind_history_archive, default_archive_path,
                        migrate_route_batch_archive, ROUTE_ADDITIVE_COLUMNS, DELIVERY_PROOF_VALID,
                        DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
                        RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
-                       committed_history_binding, _history_identity_conflict)
+                       committed_history_binding, _history_identity_conflict, ArchivedEvents)
 from send_metadata import (SUMMARY_REQUEST_CUE, has_summary_request, message_reference, normalize_send_meta,
                            summary_request_block)
 from loop_watchdog import StoreProgress, request_timing
@@ -3514,6 +3514,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # (stream_id, session_created_at) -> the stream's other event lifecycles;
         # read and written only on the store thread.
         self._other_event_lifecycles: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._archived_events = ArchivedEvents()
         # The version table + triggers are created on the first lineage read,
         # not at init (only question/asset scope read lineage), so most Stores
         # never pay the DDL. Store-thread only.
@@ -4718,14 +4719,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """A proven operator remains owner across later excluded inputs."""
         if not isinstance(transcript, str) or not transcript:
             return "unknown"
-        from tell_proof import input_origin, delivery_wire
+        from tell_proof import turn_input_origin, delivery_wire
         excluded = False
         for row in self._assistant_turn_inputs_conn(conn, source_stream_id, session_created_at,
                                                     source_event_id, transcript):
             event = json.loads(row["event_json"])
             if not str(delivery_wire(event) or "").strip():
                 continue
-            origin = input_origin(conn, event, row["event_id"])
+            origin = turn_input_origin(conn, event, row["event_id"])
             if origin["kind"] == "operator":
                 return "operator"
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
@@ -4741,14 +4742,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         recorded_at: float,
     ) -> tuple[int, str] | None:
         """Project the proven operator dispatch across later excluded peer inputs."""
-        from tell_proof import input_origin, operator_dispatch, delivery_wire
+        from tell_proof import turn_input_origin, operator_dispatch, delivery_wire
         route = None
         for candidate in self._assistant_turn_inputs_conn(conn, source_stream_id, session_created_at,
                                                           source_event_id, transcript, window_start):
             event = json.loads(candidate["event_json"])
             if not str(delivery_wire(event) or "").strip():
                 continue
-            origin = input_origin(conn, event, candidate["event_id"])
+            origin = turn_input_origin(conn, event, candidate["event_id"])
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
@@ -4902,7 +4903,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # unclassified older assistant row must not lend its input to this turn.
         boundary = self._assistant_turn_boundary_conn(conn, source_stream_id, source["created_at"],
                                                       event_id, transcript, record)
-        from tell_proof import delivery_wire, input_origin, operator_dispatch
+        from tell_proof import delivery_wire, turn_input_origin, operator_dispatch
         for candidate in self._assistant_turn_inputs_conn(conn, source_stream_id, source["created_at"],
                                                           event_id, transcript,
                                                           boundary["event_id"] if boundary else 0):
@@ -4910,7 +4911,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             wire = delivery_wire(item)
             if not str(wire or "").strip():
                 continue
-            origin = input_origin(conn, item, candidate["event_id"])
+            origin = turn_input_origin(conn, item, candidate["event_id"])
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
@@ -9077,6 +9078,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         keeps the row and reports it as not new, so it is neither broadcast as
         a live event nor mirrored again. The other lifecycles of a stream are
         fixed once a lifecycle starts appending, so they are listed once.
+
+        Retention may have moved the record, and may move it while we look: it
+        commits the archive copy before it deletes the live row, so the live
+        table is read first and the archive second. The caller releases
+        `_archived_events` when its transaction is over.
         """
         if identity is None:
             return False
@@ -9088,10 +9094,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 _EVENT_LIFECYCLES + "SELECT created FROM lifecycles WHERE created IS NOT NULL",
                 (stream_id,),
             ).fetchall()
-            others = tuple(str(r[0]) for r in rows if str(r[0]) != session_created_at)
-            if len(self._other_event_lifecycles) >= 4096:
-                self._other_event_lifecycles.clear()
-            self._other_event_lifecycles[key] = others
+            archived = self._archived_events.lifecycles(conn, stream_id)
+            others = tuple(dict.fromkeys(
+                created for created in [*(str(r[0]) for r in rows), *(archived or ())]
+                if created != session_created_at))
+            if archived is not None:  # an outage must not hide a lifecycle for good
+                if len(self._other_event_lifecycles) >= 4096:
+                    self._other_event_lifecycles.clear()
+                self._other_event_lifecycles[key] = others
         for other in others:
             if conn.execute(
                 "SELECT 1 FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
@@ -9099,15 +9109,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 (stream_id, other, identity, event_id),
             ).fetchone():
                 return True
-        return False
+        return any(self._archived_events.holds(conn, stream_id, other, identity) for other in others)
 
     def recorded_in_other_run_conn(
         self, conn: sqlite3.Connection, stream_id: str, session_created_at: str, event_id: int,
     ) -> bool:
         """The same check for a stored row. It compares record identities, never the clocks of two hosts."""
         row = conn.execute("SELECT identity FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
-        return row is not None and self._recorded_by_other_lifecycle_conn(
-            conn, stream_id, session_created_at, row[0], event_id)
+        if row is None:
+            return False
+        try:
+            return self._recorded_by_other_lifecycle_conn(conn, stream_id, session_created_at, row[0], event_id)
+        finally:
+            # Routing reads stored records outside the append transactions.
+            self._archived_events.release()
 
     async def prepare_native_input_events(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from tell_proof import split_native_input
@@ -9398,6 +9413,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                self._archived_events.release()
 
         trace = next((e["send_trace"] for e in entries if e.get("send_trace")), None)
         inserted, committed_at, fates = await self.submit(_op, **({"send_trace": trace} if trace else {}))
@@ -10399,6 +10416,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                self._archived_events.release()
         event_id = await self.submit(transaction)
         if mirror_fates is not None:
             mirror_fates.append(None)
@@ -10417,8 +10436,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         an ingest envelope alone never establishes delivery.
         """
         from queue_map import header_markers
-        from tell_proof import (delivery_wire, is_structured_claude_queued_user, queued_peer_wire_matches,
-                                retained_proof, send_proofs)
+        from tell_proof import (delivery_wire, is_native_input_event, is_structured_claude_queued_user,
+                                queued_peer_wire_matches, retained_proof, send_proofs)
 
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
@@ -10442,7 +10461,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             occurrence_wire = candidate
                             break
             scope = _history_lifecycle_conn(conn, target, None)
-            candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            # Even a quoted reply can help bind an earlier native input. Keep
+            # trying on replay, but never let this optional read strand a
+            # committed output before broadcast. Native proof stays mandatory.
+            owned = not conn.in_transaction
+            optional = owned and conn.history_archive_path is not None and not is_native_input_event(event)
+            try:
+                with nonblocking_history(conn, enabled=optional):
+                    candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            except RetentionError as exc:
+                if owned and conn.in_transaction:
+                    conn.rollback()
+                if not optional:
+                    raise
+                self._archived_events.record_lookup("receipts", exc)
+                return
+            self._archived_events.record_lookup("receipts")
             deliveries = [payload["delivery"] for payload, _ in candidates]
             for payload, row in candidates:
                 delivery = payload["delivery"]
