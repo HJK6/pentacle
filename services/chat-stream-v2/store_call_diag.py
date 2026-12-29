@@ -31,6 +31,8 @@ SUMMARY_INTERVAL_S = 3600.0
 TOP_N = 5
 UNGROUPED_TOP_N = 10
 WIRE_HISTORY_PAGE = "Store.fetch_wire_history_page"
+HISTORY_PHASE_KEYS = frozenset(("thread_cpu", "process_cpu", "lifecycle", "rows", "lookup",
+                                "projection_inclusive", "delivery_rebuild"))
 EPISODE_CALLBACK = "WorkLaneEpisodesStoreMixin.reconcile_work_lane_episodes.locals.evaluate"
 # These are fixed, aggregate wall times. Lane-row and observation fetch include
 # SQLite iteration and Python row/JSON work; they are nested within lane_rows.
@@ -99,12 +101,33 @@ def _safe_episode_samples(name, phases):
         return {}
 
 
-def _safe_episode_phases(name, phases):
-    if name != EPISODE_CALLBACK or not isinstance(phases, dict):
+def history_sample(worker, name, fn):
+    if worker == "history" and name == WIRE_HISTORY_PAGE:
+        try:
+            phases = getattr(fn, "_history_phase_ms", None)
+            if type(phases) is dict:
+                return phases
+        except Exception:
+            pass
+    return None
+
+
+def history_cpu(phases, *, start):
+    # No CPU clocks for unrelated calls. One missing clock must not lose the other.
+    for key, clock in (("thread_cpu", "thread_time"), ("process_cpu", "process_time")):
+        try:
+            now = getattr(time, clock)()
+            phases[key] = now if start else (now - phases[key]) * 1000
+        except Exception:
+            phases.pop(key, None)
+
+
+def _safe_phases(phases, keys):
+    if not isinstance(phases, dict):
         return {}
     try:
         return {key: round(value, 3) for key, value in phases.items()
-                if key in EPISODE_PHASE_KEYS and type(value) in (int, float)
+                if key in keys and type(value) in (int, float)
                 and 0 <= value <= 86400000 and math.isfinite(value)}
     except Exception:
         return {}
@@ -275,7 +298,7 @@ class StoreCallDiag:
         self._tasks: set[asyncio.Task] = set()
 
     def record(self, name: str, quiet: bool, loop, queued: float, started: float, finished: float,
-               caller: str = UNKNOWN, episode_phases=None) -> None:
+               caller: str = UNKNOWN, episode_phases=None, history_phases=None) -> None:
         try:
             if self._window_start is None:
                 if self._window_origin is None:
@@ -305,9 +328,14 @@ class StoreCallDiag:
             if execution > SLOW_LINE_S:
                 line = {"name": name, "caller": caller, "queue_ms": round(queue_wait * 1000, 3),
                         "execution_ms": round(execution * 1000, 3), "worker": self.worker}
-                phases = _safe_episode_phases(name, episode_phases)
-                if phases:
-                    line["episode_phase_ms"] = phases
+                if name == EPISODE_CALLBACK:
+                    phases = _safe_phases(episode_phases, EPISODE_PHASE_KEYS)
+                    if phases:
+                        line["episode_phase_ms"] = phases
+                if self.worker == "history" and name == WIRE_HISTORY_PAGE:
+                    phases = _safe_phases(history_phases, HISTORY_PHASE_KEYS)
+                    if phases:
+                        line["history_phase_ms"] = phases
                 samples = _safe_episode_samples(name, episode_phases)
                 if samples:
                     line["episode_sample_rows"] = samples

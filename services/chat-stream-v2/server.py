@@ -7262,6 +7262,7 @@ class Server:
         sent_frame = False
         sent_chunks = False
         origins_incomplete = False
+        request_started = _monotonic()
         timing = RequestTiming()
         pages = events = wire_bytes = 0
         frame_s = 0.0
@@ -7381,6 +7382,7 @@ class Server:
             log.info("wire_history_timing %s", json.dumps({
                 "request_hash": request_hash, "client_kind": client_kind, "pages": pages,
                 "events": events, "bytes": wire_bytes, "frame_ms": round(frame_s * 1000, 3),
+                "elapsed_ms": round((_monotonic() - request_started) * 1000, 3),
                 **timing.fields(),
             }, separators=(",", ":")))
 

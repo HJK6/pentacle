@@ -4264,6 +4264,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
                 else:
                     callback = _READER_CALLBACK.set(reader)
+                    phases = store_call_diag.history_sample(reader.diag.worker, name, fn)
+                    if phases is not None:
+                        store_call_diag.history_cpu(phases, start=True)
                     try:
                         if conn is None:
                             conn = sqlite3.connect(self._database + "?mode=ro", uri=True, factory=HistoryConnection)
@@ -4294,7 +4297,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         complete = _set_result
                     _READER_CALLBACK.reset(callback)  # so alert tasks from `record` do not inherit it
                     finished = time.monotonic()
-                    reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    if phases is None:
+                        reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    else:
+                        store_call_diag.history_cpu(phases, start=False)
+                        reader.diag.record(name, quiet, loop, queued, started, finished, caller, None, phases)
                     if timing is not None:
                         with suppress(RuntimeError):
                             loop.call_soon_threadsafe(timing.add, queued, started, finished)
@@ -10750,20 +10757,31 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if read is None and not (history and limit <= 0):
             return []
 
+        # The snapshot owns one sample. Do not capture the snapshot itself in
+        # its closure or leave a reference on the connection's delivery cache.
+        sample = {} if history and history_name == store_call_diag.WIRE_HISTORY_PAGE else None
+
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
-                created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
-                newest_first = read(conn) if read is not None else None
+                phases = sample if conn.history_reader else None
+                with store_call_diag.episode_phase(phases, "lifecycle"):
+                    created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
+                with store_call_diag.episode_phase(phases, "rows"):
+                    newest_first = read(conn) if read is not None else None
                 if newest_first is None:
                     return SessionEventPage(session_created_at=created_at,
                                             session_generation=session_generation)
-                deliveries = self._history_deliveries(conn, shared)
+                with store_call_diag.episode_phase(phases, "lookup"):
+                    deliveries = self._history_deliveries(conn, shared)
                 try:
-                    return SessionEventPage(reversed(_project_session_events_conn(
-                        conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
-                        session_created_at=created_at, session_generation=session_generation)
+                    if phases is not None:
+                        deliveries.reuse.rebuild_timer = lambda: store_call_diag.episode_phase(phases, "delivery_rebuild")
+                    with store_call_diag.episode_phase(phases, "projection_inclusive"):
+                        return SessionEventPage(reversed(_project_session_events_conn(
+                            conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
+                            session_created_at=created_at, session_generation=session_generation)
                 finally:
                     deliveries.reuse = None
             finally:
@@ -10771,6 +10789,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         if history:
             snapshot.__qualname__ = history_name
+            if sample is not None:
+                snapshot._history_phase_ms = sample
             return await self.read_history(snapshot)
         return await self.submit(snapshot)
 
