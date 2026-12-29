@@ -7,7 +7,7 @@ import pytest
 
 import home_profiles
 from smoke.test_connection_logging_socket import _connection
-from test_advisor_rule_forward import operator, seat
+from test_advisor_rule_forward import closed_as_revoked, operator, seat
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, _run
 from test_home_profiles import paired, profile
 from test_question_contract_d3 import _ask
@@ -73,11 +73,11 @@ def test_revocation_stops_queued_and_new_person_updates(tmp_path, monkeypatch):
             await h.server.broadcast({"type": "notification", "notification": {
                 "notification_id": "personal-card", "home_people": ["Brook"],
             }})
-            for client in (retired, live):
-                # Order the barrier behind all broadcasts in this client's writer queue.
-                h.server._enqueue(client.peer, "pong", '{"type":"pong"}')
-                while (await client.recv())["type"] != "pong":
-                    pass
+            # Order the barrier behind all broadcasts in this client's writer queue.
+            h.server._enqueue(live.peer, "pong", '{"type":"pong"}')
+            while (await live.recv())["type"] != "pong":
+                pass
+            await closed_as_revoked(retired)
 
             def updates(client):
                 return [f for f in map(json.loads, client.received)
@@ -127,16 +127,17 @@ def test_retirement_during_live_home_projection(tmp_path, monkeypatch):
             finally:
                 resume.set()
 
-            async def replies(client):
-                h.server._enqueue(client.peer, "pong", '{"type":"pong"}')
-                while (await client.recv())["type"] != "pong":
-                    pass
+            def replies(client):
                 return [frame["event"] for frame in map(json.loads, client.received)
                         if frame["type"] == "chat.event" and frame["event"].get("message_id") == key]
 
-            delivered, = await replies(live)
+            h.server._enqueue(live.peer, "pong", '{"type":"pong"}')
+            while (await live.recv())["type"] != "pong":
+                pass
+            await closed_as_revoked(retired)
+            delivered, = replies(live)
             assert delivered["raw"]["home_people"] == ["Brook"]
-            assert await replies(retired) == [], "retired login received projected Home reply"
+            assert replies(retired) == [], "retired login received projected Home reply"
 
     paired(tmp_path, monkeypatch, check)
 

@@ -133,6 +133,16 @@ opts out of the snapshot and the server replies `ready`. With a snapshot
 subscription, a successful handshake sends the correlated `hello` and then a
 separate `snapshot` of the caller's visible sessions.
 
+The service sends updates only after sign-in, that is from the accepted `hello`
+on, over every way in. Before that a connection receives the greeting and the
+answers to its own requests. Updates stop when the sign-in ends, also those that
+already wait to be sent: a seat whose session closed receives none, and a
+connection whose credential was revoked is closed with code 1008 at the next
+update. A connection that does not sign in, and has no request served either, is
+closed after 60 seconds, but not while a request is being answered. `ping` does
+not extend that time. A satellite proves itself with its first push and sends no
+`hello`. One that is switched off pushes nothing and reconnects each minute.
+
 ## Event backfill
 
 `request_stream_events` returns existing `request_stream_events.chunk` frames

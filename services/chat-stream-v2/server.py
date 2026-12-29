@@ -550,6 +550,14 @@ def _thread_summary(frame_type, frame):
 # coalesces full state; append-only chat events on a stuck client disconnect it.
 CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "256"))
 CLIENT_SEND_QUEUE_WARN_RATIO = 0.80
+#: How long a connection may stay without a sign-in and without a request that was served.
+SIGN_IN_LIMIT_S = 60.0
+#: Answered without any proof, so they do not keep a connection open.
+_OPEN_VERBS = frozenset({"ping", "hello", "screen.lease.status"})
+#: A satellite sends no hello. These answers alone say that its secret was not accepted; after any other one, like that
+#: its version has to change first, it stays connected.
+_SATELLITE_VERBS = frozenset({"event.push", "host.stats"})
+_SATELLITE_REFUSED = frozenset({"event_push_unconfigured", "unauthorized"})
 COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
     "host.status", "session.inventory", "working.state",
     "schedule.inventory", "work_lanes.inventory",
@@ -623,6 +631,10 @@ class _EncodedFrame:
 
 class _LivePublication(str):
     """Plain encoded chat event eligible for projection by its socket writer."""
+
+
+class _Refusal(str):
+    """Encoded answer to a request. Unlike an update it may go to a connection that has not signed in."""
 
 
 def _strip_thread_origin_facts(event):
@@ -1058,7 +1070,14 @@ class Server:
         #: Assigned by `main.py` after construction. Lifecycle audit is
         #: read-only and intentionally absent from unit-only Server instances.
         self.lifecycle: Any = None
+        #: The connections that get updates: those whose hello was accepted, for as long as its proof holds.
         self._clients: set[Any] = set()
+        #: Signed in with a seat token alone. They leave `_clients` with it, and only the token brings them back.
+        self._client_seat_sign_ins: set[Any] = set()
+        #: Connections that a request which needs some proof or a local peer was served on.
+        self._client_served: set[Any] = set()
+        #: The credential registry as it was when its revoked credentials were last looked for.
+        self._registry_seen: tuple[int, ...] | None = None
         self._connection_diagnostics: dict[Any, _ConnectionDiagnostic] = {}
         self._operator_rejected: set[Any] = set()
         #: Broadcasts stay bounded behind one writer per client. RPC replies
@@ -2084,9 +2103,6 @@ class Server:
                     await asyncio.gather(ready, closed, return_exceptions=True)
                 if getattr(websocket, "close_code", None) is not None:
                     return
-            # No yield between fanout membership and the welcome send lock.
-            # Pending sockets cannot receive a broadcast ahead of the greeting.
-            self._clients.add(websocket)
             await self._handle_client_inner(websocket)
             state = self._connection_diagnostics.get(websocket)
             if state is not None and state.welcome_complete:
@@ -2138,7 +2154,7 @@ class Server:
         if (self._admission_principal(websocket) != ("shared", "preauth")
                 and websocket not in self._operator_rejected and websocket not in self._client_dot_connections):
             refused_before_input(frame)
-        self._enqueue(websocket, frame["type"], json.dumps(frame))
+        self._enqueue(websocket, frame["type"], _Refusal(json.dumps(frame)))
 
     async def _handle_client_inner(self, websocket: Any) -> None:
         # v1 parity: speak first. It uses the same send lock as RPC results, so
@@ -2153,6 +2169,7 @@ class Server:
         if state is not None:
             state.welcome_complete = True
         inflight: set[asyncio.Task] = set()
+        limit = asyncio.create_task(self._limit_sign_in(websocket))
         hello_barrier: asyncio.Task | None = None
         try:
             async for raw in websocket:
@@ -2224,6 +2241,7 @@ class Server:
             if state is not None:
                 state.close_exception = exc
         finally:
+            limit.cancel()
             for task in inflight:
                 task.cancel()
             # Drain the cancelled request tasks before tearing blob uploads down:
@@ -2296,6 +2314,8 @@ class Server:
         if send_started is not None and not (operator_at_ingress or self._operator_authenticated(websocket)):
             send_started = None
         result = await self._dispatch(raw, websocket=websocket)
+        if isinstance(request, dict) and websocket in self._client_send_locks and self._was_served(request, result):
+            self._client_served.add(websocket)
         await asyncio.sleep(0)
         sent = False
         try:
@@ -2338,6 +2358,76 @@ class Server:
                                  or question.get("notification_id") or request.get("notification_id"),
                                  frame.get("type"), "completed" if sent else "failed",
                                  extra={"subsystem": "server", "bug_ref": "notification_answer_disconnect_delivery_2026_09"})
+
+    @staticmethod
+    def _was_served(request: dict[str, Any], result: Any) -> bool:
+        """Whether this answer shows that the connection may be here. Open requests and refusals do not."""
+        verb = request.get("type")
+        if verb in _OPEN_VERBS:
+            return False
+        if hasattr(result, "__aiter__"):
+            return True
+        errors = [frame for frame in result if isinstance(frame, dict) and str(frame.get("type") or "").endswith(".error")]
+        if verb in _SATELLITE_VERBS:
+            return not any(frame.get("error", frame.get("error_code")) in _SATELLITE_REFUSED for frame in errors)
+        return not errors
+
+    def _signed_in(self, websocket: Any) -> bool:
+        return websocket in self._client_snapshot_requested and websocket not in self._operator_rejected
+
+    def _sign_in(self, websocket: Any, auth: dict[str, Any]) -> None:
+        """The hello is accepted. From here on, with no await in between, updates reach this connection."""
+        if (websocket not in self._client_send_locks or websocket in self._client_system_producers
+                or not (self._is_loopback_client(websocket) or self._operator_authenticated(websocket)
+                        or websocket in self._client_authenticated_streams)):
+            return
+        if auth.get("token_verified") and not self._operator_authenticated(websocket):
+            self._client_seat_sign_ins.add(websocket)
+        else:
+            self._client_seat_sign_ins.discard(websocket)
+        self._clients.add(websocket)
+
+    async def _limit_sign_in(self, websocket: Any) -> None:
+        """Close a connection that never signs in and never has a request served. One that waits for an answer stays."""
+        while True:
+            await asyncio.sleep(SIGN_IN_LIMIT_S)
+            if self._signed_in(websocket) or websocket in self._client_served:
+                return
+            if not any(credit.websocket is websocket for pool in self._admission_pools.values()
+                       for credit in pool.credits.values()):
+                await self._close_ws(websocket, 1008, "sign_in_timeout")
+                return
+
+    def _close_revoked(self) -> None:
+        """Close what was signed in with a credential that is revoked now. Reads the registry only after it changed."""
+        try:
+            found = os.stat(self.operator_credential_registry.path)
+            seen = (found.st_ino, found.st_mtime_ns, found.st_size)
+            if seen == self._registry_seen:
+                return
+            credentials = self.operator_credential_registry.load().credentials
+        except (AttributeError, OSError, ValueError):
+            return
+        self._registry_seen = seen
+        for websocket, trust in tuple(self._connection_trust.items()):
+            if (credentials.get(trust.credential_id) or {}).get("revoked_at"):
+                self._unregister_client(websocket)
+                asyncio.create_task(self._close_ws(websocket, 1008, "operator_credential_revoked"))
+
+    def _gets_updates(self, websocket: Any) -> bool:
+        """Asked with no await before an update leaves: it may have waited while its sign-in ended."""
+        self._close_revoked()
+        return websocket in self._clients
+
+    async def _still_signed_in(self, websocket: Any) -> bool:
+        """A remote seat proves its token for every update, a local one as soon as its session is no longer open."""
+        if self._operator_authenticated(websocket):
+            return True
+        if self._is_loopback_client(websocket) and (
+                websocket not in self._client_seat_sign_ins or self.sessions is None
+                or self.sessions.has_open(self._client_authenticated_streams.get(websocket))):
+            return True
+        return bool((await self._auth_context(websocket, {})).get("token_verified"))
 
     def _admit_hello(self, websocket: Any, result: list[Any]) -> list[Any]:
         """Admit host-stats fanout beside a fresh replay; no await, so no newer merge can interleave."""
@@ -2406,6 +2496,8 @@ class Server:
         if frame_type == 'notification' and str((frame.get('notification') or {}).get('producer') or '').startswith('consent.'):
             await self._publish_consent()
             return
+        if self._clients:
+            self._close_revoked()
         recipients = self._host_stats_clients if frame_type == "hosts.stats" else self._clients
         if not recipients:
             return
@@ -2434,10 +2526,8 @@ class Server:
                     continue
                 if (websocket in self.work_lanes.update_clients) != ("updates_new" in frame):
                     continue
-            if not self._is_loopback_client(websocket) and not self._operator_authenticated(websocket):
-                auth = await self._auth_context(websocket, {})
-                if not auth.get("token_verified"):
-                    continue
+            if not await self._still_signed_in(websocket):
+                continue
             key = (
                 bool(self._client_include_subagents.get(websocket, False)),
                 self._client_opened_by_host_ids.get(websocket),
@@ -2460,7 +2550,7 @@ class Server:
             # Proof rejection is connection-bound, unlike the shared projection.
             # Recheck after grouping's awaited auth checks and before choosing a
             # representative, so neither member order can bypass or poison it.
-            clients = [client for client in clients if client not in self._operator_rejected]
+            clients = [client for client in clients if client in self._clients and client not in self._operator_rejected]
             if not clients:
                 continue
             projected = self._frame_for_client(clients[0], frame_type, frame, origin_credentials=origin_credentials)
@@ -2562,7 +2652,6 @@ class Server:
         self._client_writer_tasks[websocket] = task
 
     def _activate_client(self, websocket: Any) -> None:
-        self._clients.add(websocket)
         self._host_stats_clients.add(websocket)
 
     def _unregister_client(self, websocket: Any) -> None:
@@ -2570,6 +2659,8 @@ class Server:
             websocket._pentacle_registration_live = False
         self._diag_snapshot(websocket)
         self._clients.discard(websocket)
+        self._client_seat_sign_ins.discard(websocket)
+        self._client_served.discard(websocket)
         self._client_identities.pop(websocket, None)
         self._contact_proof_clients.discard(websocket)
         self._contact_proof_consumed.discard(websocket)
@@ -2651,13 +2742,16 @@ class Server:
                             # Projection may predate a proof rejection while
                             # this queued frame waits for the send lock.
                             if (websocket in self._operator_rejected or
+                                    not isinstance(frame, _Refusal) and not (
+                                        await self._still_signed_in(websocket) and self._gets_updates(websocket)) or
                                     not self._home_delivery_authorized(websocket, _frame_type) or
                                     ((_frame_type in ORIGIN_FRAMES or _thread_summary(_frame_type, frame))
                                      and not self._origin_invalidation_authorized(websocket))):
                                 continue
                             if isinstance(frame, _LivePublication):
                                 frame = await self._publication_for_client(websocket, frame)
-                                if websocket in self._operator_rejected or not self._home_delivery_authorized(websocket, _frame_type):
+                                if (websocket in self._operator_rejected or not self._gets_updates(websocket)
+                                        or not self._home_delivery_authorized(websocket, _frame_type)):
                                     continue
                             with self._diag_send(websocket, frame, _frame_type, broadcast=True):
                                 await websocket.send(frame)
@@ -2749,7 +2843,7 @@ class Server:
         return len(kept_reversed) < len(items)
 
     def _enqueue(self, websocket: Any, frame_type: str, frame: str) -> bool:
-        if websocket not in self._clients:
+        if websocket not in self._clients and not isinstance(frame, _Refusal):
             return False
         queue = self._client_send_queues.get(websocket)
         if queue is None:
@@ -2814,9 +2908,7 @@ class Server:
             probes = [{"event": {"stream_id": s}} for s in stream_ids]
             for websocket in tuple(self._clients):
                 # The recipients `broadcast` would choose; the sync filter after the await rechecks rejection.
-                if websocket in self._client_system_producers or not (
-                        self._is_loopback_client(websocket) or self._operator_authenticated(websocket)
-                        or (await self._auth_context(websocket, {})).get("token_verified")):
+                if websocket in self._client_system_producers or not await self._still_signed_in(websocket):
                     continue
                 if any(self._frame_for_client(websocket, "chat.event", p) is not None for p in probes):
                     self._drop_slow_consumer(websocket, "broadcast_failed")
@@ -2870,7 +2962,7 @@ class Server:
     ) -> bool:
         """Write greeting or results without entering broadcast fanout."""
         lock = self._client_send_locks.get(websocket)
-        if websocket not in self._clients or lock is None:
+        if lock is None:
             return False
 
         async def send_frame(frame):
@@ -2893,7 +2985,7 @@ class Server:
                     with self._diag_wait(websocket) as measurement:
                         async with lock:
                             self._diag_acquired(websocket, measurement)
-                            if websocket not in self._clients:
+                            if websocket not in self._client_send_locks:
                                 return False
                             if not await send_frame(frame):
                                 return False
@@ -3283,7 +3375,7 @@ class Server:
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
                         return [self._auth_error_frame(verb, request_id, "authentication_required")]
-                    if (handler == self._on_report and websocket in self._clients
+                    if (handler == self._on_report and websocket in self._client_send_locks
                             and is_advisor_rule_report(dispatch_msg)):
                         reply = await self._on_report(dispatch_msg, connected_seat=True)
                     else:
@@ -3324,7 +3416,7 @@ class Server:
         if not begun:
             for frame in frames:
                 refused_before_input(frame)
-        if (websocket in self._clients and verb == "thread_ledger.assistant.home.history"
+        if (websocket in self._client_send_locks and verb == "thread_ledger.assistant.home.history"
                 and frames and frames[0].get("type") == "thread_ledger.assistant.home.history.ok"):
             self._client_home_history.add(websocket)
         # Record blob ownership when a scoped credential completes an upload, so a
@@ -3609,12 +3701,16 @@ class Server:
                 if getattr(websocket, "_pentacle_registration_live", True):
                     self._client_authenticated_streams[websocket] = owner
                     self._client_token_hashes[websocket] = token_hash
+                    if websocket in self._client_seat_sign_ins:
+                        self._clients.add(websocket)
 
         if reason_code == TOKEN_REASON_VERIFIED:
             checked = {"reason_code": TOKEN_REASON_VERIFIED, "stream_id": owner or claim}
         else:
             self._client_authenticated_streams.pop(websocket, None)
             self._client_token_hashes.pop(websocket, None)
+            if websocket in self._client_seat_sign_ins:
+                self._clients.discard(websocket)
             checked = {"reason_code": reason_code or TOKEN_REASON_INTERNAL_ERROR, "stream_id": ""}
         self.hooks.on_token_checked(**checked, operation=operation)
         token_verified = reason_code == TOKEN_REASON_VERIFIED
@@ -4437,7 +4533,7 @@ class Server:
     def _registered_operator_admission(self, websocket, auth):
         """Mint an in-process capability whose socket must still be trusted at INSERT."""
         trust = self._connection_trust.get(websocket)
-        if (websocket not in self._clients or not self._operator_authenticated(websocket)
+        if (websocket not in self._client_send_locks or not self._operator_authenticated(websocket)
                 or trust is None or not trust.credential_id
                 or auth.get("token_verified") or auth.get("service_attempted")
                 or auth.get("local_admin_verified")):
@@ -4447,7 +4543,7 @@ class Server:
             return None
 
         def current_principal():
-            if (websocket in self._clients and self._operator_authenticated(websocket)
+            if (websocket in self._client_send_locks and self._operator_authenticated(websocket)
                     and self._connection_trust.get(websocket) is trust):
                 return principal
             return None
@@ -4523,6 +4619,7 @@ class Server:
             )
         except operator_auth.OperatorAuthError:
             self._operator_rejected.add(websocket)
+            self._clients.discard(websocket)
             self._connection_trust.pop(websocket, None)
             self._diag_auth_failure(websocket, "operator_auth_invalid", "operator_v2")
             return "operator_auth_invalid"
@@ -4706,6 +4803,7 @@ class Server:
                     self.work_lanes.update_clients.add(websocket)
                 else:
                     self.work_lanes.update_clients.discard(websocket)
+            self._sign_in(websocket, auth)
             self._diag_admitted(websocket, msg, events_mode, snapshot_requested)
             # v1 (parent ruling f4e6c3cf): a Dot connection's hello discloses no
             # fleet data, whatever it subscribed to. Return exactly
@@ -7308,7 +7406,7 @@ class Server:
                 connections.setdefault(credit.websocket, []).append(credit)
                 principals.setdefault(credit.principal, []).append(credit)
             connection_rows = [dict(
-                connection_id=held[0].connection_id, active=websocket in self._clients,
+                connection_id=held[0].connection_id, active=websocket in self._client_send_locks,
                 principal_ids=sorted({principal_id(c.principal) for c in held}),
                 tasks=len(held), bytes=sum(c.size for c in held), held_verbs=verbs(held),
             ) for websocket, held in connections.items()]

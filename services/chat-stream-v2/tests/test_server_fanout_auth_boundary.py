@@ -33,10 +33,10 @@ async def sensitive_frames(daemon):
 
 
 async def flush(daemon):
-    for _ in range(100):
-        await asyncio.sleep(0)
-        if all(q.empty() for q in daemon._client_send_queues.values()):
-            await asyncio.sleep(0)
+    for _ in range(1000):
+        await asyncio.sleep(0.001)
+        # An empty queue is not enough: its writer may still be asking the store about the last frame.
+        if all(q.empty() and q._getters for q in daemon._client_send_queues.values()):
             return
     raise AssertionError("writer queues did not drain")
 
@@ -73,12 +73,7 @@ def test_application_fanout_auth_matrix(daemon, monkeypatch, transport, stage):
                     await daemon.broadcast(frame)
                 await flush(daemon)
                 delivered = sent_since(socket, start)
-                eligible = transport == "native" and stage != "rejected_proof"
-                if eligible:
-                    assert [f["type"] for f in delivered] == [f["type"] for f in frames]
-                    assert delivered[0]["sessions"]
-                else:
-                    assert delivered == [], (transport, stage, delivered)
+                assert delivered == [], (transport, stage, delivered)
             finally:
                 if stage == "delayed_hello":
                     resume.set()
@@ -127,6 +122,7 @@ def test_queued_native_inventory_is_dropped_after_rejection_while_writer_waits(d
     async def run():
         frames = await sensitive_frames(daemon)
         async with connected(daemon, peer("native")) as (socket, welcome, _):
+            await socket.rpc({"type": "hello", "client": "native-tool", "subscribe": {"mode": "rpc"}}, kind="ready")
             dequeued, rejected = asyncio.Event(), asyncio.Event()
             queue = daemon._client_send_queues[socket]
             removed = daemon._diag_removed

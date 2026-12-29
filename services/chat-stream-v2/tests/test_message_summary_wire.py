@@ -12,7 +12,7 @@ from retention import RetentionJob, Schema, ensure_archive
 from server import ServerHooks
 from store import Store
 import test_send_semantics
-from test_advisor_rule_forward import input_row, operator
+from test_advisor_rule_forward import closed_as_revoked, input_row, operator
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_A, SEAT_B, SENDER, _run
 from test_assistant_thread_origins import history
 from test_message_summaries import reference_in
@@ -517,9 +517,12 @@ def test_connected_thread_summary_reader_must_still_be_registered(tmp_path, monk
                 if case == "queued":
                     server.operator_credential_registry.revoke(credential)
             assert queued == ([] if case == "before_fanout" else [frame])
-            # Ordinary chat frames follow the chat subscription, also on this connection.
+            # Ordinary chat frames follow the chat subscription, also on this connection. A revoked one gets neither.
             ordinary = {**frame, "stream_id": COMPOSITE_CHAT}
             await server.broadcast(ordinary)
+            if case != "current":
+                assert await closed_as_revoked(client) == []
+                return
             received = []
             async with asyncio.timeout(3):
                 while True:
@@ -528,5 +531,5 @@ def test_connected_thread_summary_reader_must_still_be_registered(tmp_path, monk
                         received.append(item)
                         if item == ordinary:
                             break
-            assert received == ([frame, ordinary] if case == "current" else [ordinary])
+            assert received == [frame, ordinary]
     _run(tmp_path, journey, front_desk=True)

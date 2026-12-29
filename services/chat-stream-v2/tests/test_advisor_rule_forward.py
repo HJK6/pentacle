@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import uuid
 
 import pytest
+from websockets.exceptions import ConnectionClosed
 
 import desk_stamp
 from _shared import operator_auth
@@ -114,6 +115,17 @@ async def operator(harness, envelope):
         }, capabilities={"assistant_composite_v1": True})
         assert ready[0]["type"] in {"ready", "hello"}
         yield socket
+
+
+async def closed_as_revoked(client):
+    """The frames that still reached a connection until it was closed because its credential was revoked."""
+    received = []
+    with pytest.raises(ConnectionClosed) as closed:
+        async with asyncio.timeout(3):
+            while True:
+                received.append(await client.recv())
+    assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (1008, "operator_credential_revoked")
+    return received
 
 
 @asynccontextmanager
