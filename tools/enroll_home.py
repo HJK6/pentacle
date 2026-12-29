@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VERB = "thread_ledger.home.enroll"
 REFUSALS = {
     "assistant_home_review_required": "Review Home history and its census before choosing a Home thread.",
-    "assistant_home_saved_choice": "A saved choice prevents enrollment. Review the Home settings.",
+    "assistant_home_saved_choice": "Home routing is off or a saved choice prevents enrollment. Review the Home settings.",
     "assistant_home_binding_changed": "The primary assistant changed or is unavailable. Check its binding.",
     "unsupported_in_v2": "Update the daemon before enrolling Home.",
 }

@@ -236,7 +236,7 @@ async def test_registered_upgrade_command(tmp_path, monkeypatch):
                     row, = [s for s in frame["sessions"] if s["stream_id"] == stream]
                     return row["capabilities"]
                 assert not flags(start[-1]).get("protected_home_v1")
-                with pytest.raises(ValueError, match="Review the Home settings"):
+                with pytest.raises(ValueError, match="Home routing is off or a saved choice prevents enrollment"):
                     await asyncio.to_thread(cli.enroll, url, credential)
                 assert await choices(h) == {}
                 await h.store.put(tags.HOME_ROUTE, "on")

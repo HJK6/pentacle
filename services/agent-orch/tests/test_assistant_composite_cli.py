@@ -293,3 +293,13 @@ def test_open_discussion_withdrawal_needs_reference_and_reason(monkeypatch, caps
 def test_open_discussion_requires_expected_revision():
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["assistant", "open-discussion", "--dispatch-id", "d1"])
+
+
+def test_classify_help_follows_each_home_input_template(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.build_parser().parse_args(["assistant", "classify", "--help"])
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Keep the required Home tag and any subject tags" in help_text
+    assert "If classification_template includes places for this input" in help_text
+    assert "Otherwise omit places and inline" in help_text
