@@ -403,6 +403,15 @@ def bind_history_archive(conn, path: Path) -> None:
     conn.commit()
 
 
+def _check_history_schema(conn, path, pair_id):
+    with closing(_open_archive(path, readonly=True)) as archive:
+        # A cold attachment validates the schema on a separate handle. Match
+        # a nonblocking lookup there too, or each record waits another 100 ms.
+        if conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
+            archive.execute("PRAGMA busy_timeout=0")
+        _archive_schema(conn, archive, initialize=False, pair_id=pair_id)
+
+
 def _attached_history(conn):
     reader = getattr(conn, "history_reader", False)
     if not reader:
@@ -422,8 +431,7 @@ def _attached_history(conn):
     if previous is not None and previous != identity:
         raise RetentionError("history archive replaced; reopen the Store after validating the pair")
     if attached is None:
-        with closing(_open_archive(path, readonly=True)) as archive:
-            _archive_schema(conn, archive, initialize=False, pair_id=pair_id)
+        _check_history_schema(conn, path, pair_id)
         conn.execute("ATTACH DATABASE ? AS receipt_archive", (Path(path).absolute().as_uri() + "?mode=ro",))
         if reader:
             try:
@@ -437,8 +445,7 @@ def _attached_history(conn):
         conn.history_attachment_identity = identity
     version = conn.execute("PRAGMA receipt_archive.schema_version").fetchone()[0]
     if version != getattr(conn, "history_schema_version", None):
-        with closing(_open_archive(path, readonly=True)) as archive:
-            _archive_schema(conn, archive, initialize=False, pair_id=pair_id)
+        _check_history_schema(conn, path, pair_id)
         conn.history_schema_version = version
     marker = conn.execute("SELECT version,pair_id FROM receipt_archive.v2_receipt_route_archive WHERE singleton=1").fetchone()
     if marker is None or tuple(marker) != (1, pair_id):
@@ -1017,11 +1024,19 @@ def _build_identity_index(conn: sqlite3.Connection, archive_path: Path, binding:
                     "using the unindexed probe this pass", archive_path, exc)
 
 
+def _release_history_reader(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    if getattr(conn, "history_attachment_identity", None) is not None:
+        conn.execute("DETACH DATABASE receipt_archive")
+        conn.history_attachment_identity = None
+        conn.history_schema_version = None
+
+
 def _attach_archive(conn: sqlite3.Connection, archive_path: Path, *, require_existing: bool) -> tuple:
     """ATTACH the archive as `arch` and return the binding to re-check before deletion."""
-    # ATTACH is illegal inside a transaction, and the daemon's store connection
-    # is long-lived and shared with every other write.
-    conn.commit()
+    # A proof lookup between batches can reattach the same file read-only.
+    # Release it in this writer job, before it can block our own archive commit.
+    _release_history_reader(conn)
     # Store enables URI handling, so mode=rw forbids creation even if the
     # archive disappears after preflight or table preparation.
     target = archive_path.absolute().as_uri() + '?mode=rw' if require_existing else str(archive_path.absolute())
@@ -1451,7 +1466,18 @@ class ArchivedEvents:
 
     def __init__(self) -> None:
         self._archive: sqlite3.Connection | None = None
-        self._opened = self._failed = self._reported = False
+        self._opened = self._failed = False
+        self._unavailable: set[str] = set()
+
+    def record_lookup(self, source: str, error: Exception | None = None) -> None:
+        """Share a warning across replay and receipt reads during the same outage."""
+        if error is None:
+            self._unavailable.discard(source)
+            return
+        if not self._unavailable:
+            log.warning("archived events unavailable, replay or receipt lookup incomplete (%s)",
+                        type(error).__name__)
+        self._unavailable.add(source)
 
     def lifecycles(self, hot: sqlite3.Connection, stream_id: str) -> list[str] | None:
         """The stream's archived lifecycles, or None when the archive cannot tell."""
@@ -1483,12 +1509,9 @@ class ArchivedEvents:
             rows = [] if self._archive is None else self._archive.execute(sql, parameters).fetchall()
         except (RetentionError, sqlite3.Error) as exc:
             self._failed = True
-            if not self._reported:
-                self._reported = True
-                log.warning("archived events unavailable, a resumed chat may repeat archived records: %s: %s",
-                            type(exc).__name__, exc)
+            self.record_lookup("events", exc)
             return None
-        self._reported = False
+        self.record_lookup("events")
         return rows
 
     @staticmethod
@@ -1717,16 +1740,7 @@ class RetentionJob:
                 result.routes_moved += batch["moved"]
             await asyncio.sleep(0)
 
-        # Existing session/event archival attaches the same file for writes.
-        # Release our read-only alias first; duplicate attachments to one SQLite
-        # file would otherwise contend with each other at commit.
-        def release_history_reader(conn):
-            conn.commit()
-            if conn.history_attachment_identity is not None:
-                conn.execute("DETACH DATABASE receipt_archive")
-                conn.history_attachment_identity = None
-                conn.history_schema_version = None
-        await self._submit(release_history_reader)
+        await self._submit(_release_history_reader)
 
         # Schedule durability shares this 6h cadence but has an independent
         # locked 500-row cap for each class.  One store-thread transaction keeps

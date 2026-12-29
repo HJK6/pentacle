@@ -10,7 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from submission_events import EventProof, provider_text_digest
-from retention import (history_query, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
+from retention import (RetentionError, history_query, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
                        DELIVERY_PROOF_VALID, DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE)
 from message_envelopes import strip_peer_delivery
 
@@ -944,12 +944,17 @@ def send_proofs(conn, target, text, *, scope=None, watermark_before=None):
     if watermark_before is not None:
         filters += " AND json_extract(meta_json,'$._input_proof.proof_watermark')<?"
         parameters.append(watermark_before)
-    rows = history_query(conn,
+    cursor = history_query(conn,
         "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
         "AND COALESCE(reason,'') NOT LIKE 'coalesced_replay:%' "
         f"AND {RECEIPT_PROOF_PREDICATE} "
         f"AND instr(?,{RECEIPT_PROOF_WIRE})>0{filters} ORDER BY rowid LIMIT 513",
-        parameters, receipt_stream=target).fetchall()
+        parameters, receipt_stream=target)
+    try:
+        rows = cursor.fetchall()
+    except sqlite3.Error as exc:
+        # SQLite can discover an archive error while stepping later rows.
+        raise RetentionError("incomplete send proof history") from exc
     if len(rows) > 512:
         return  # Unbounded/ambiguous history is never an origin grant.
     for row in rows:

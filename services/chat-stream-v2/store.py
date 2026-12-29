@@ -10428,8 +10428,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         an ingest envelope alone never establishes delivery.
         """
         from queue_map import header_markers
-        from tell_proof import (delivery_wire, is_structured_claude_queued_user, queued_peer_wire_matches,
-                                retained_proof, send_proofs)
+        from tell_proof import (delivery_wire, is_native_input_event, is_structured_claude_queued_user,
+                                queued_peer_wire_matches, retained_proof, send_proofs)
 
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
@@ -10453,7 +10453,28 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             occurrence_wire = candidate
                             break
             scope = _history_lifecycle_conn(conn, target, None)
-            candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            # Even a quoted reply can help bind an earlier native input. Keep
+            # trying on replay, but never let this optional read strand a
+            # committed output before broadcast. Native proof stays mandatory.
+            owned = not conn.in_transaction
+            optional = owned and conn.history_archive_path is not None and not is_native_input_event(event)
+            timeout = None
+            if optional:
+                timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                conn.execute("PRAGMA busy_timeout=0")
+            try:
+                candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            except RetentionError as exc:
+                if owned and conn.in_transaction:
+                    conn.rollback()
+                if not optional:
+                    raise
+                self._archived_events.record_lookup("receipts", exc)
+                return
+            finally:
+                if timeout is not None:
+                    conn.execute(f"PRAGMA busy_timeout={timeout}")
+            self._archived_events.record_lookup("receipts")
             deliveries = [payload["delivery"] for payload, _ in candidates]
             for payload, row in candidates:
                 delivery = payload["delivery"]
