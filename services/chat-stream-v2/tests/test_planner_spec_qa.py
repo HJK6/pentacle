@@ -466,3 +466,44 @@ def test_every_commission_phase_has_a_reachable_adjudicator(monkeypatch, phase):
             assert 'planner' in reachable
         assert {'lane_lead', 'desk_ruling'} <= set(reachable), reachable
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('valid', [True, False])
+def test_planner_settles_own_review_without_reviewer_phase(valid):
+    async def run():
+        store, _, _, comms, ledger, server = await state()
+        try:
+            await store.update_session('localhost', 'lead', role='planner')
+            assert (await comms.send(send_msg('qa1')))['delivery'] == 'landed'
+            await ledger.ingest(report_msg('qa1'))
+            result = await issue(server, 'adjudicate', report_id='reject-qa1',
+                                 adjudicated_valid=valid, reason='Checked the plan')
+            assert result['type'].endswith('.ok'), result
+            commission, = (await issue(server, 'show'))['commissions']
+            assert commission['phase'] == 'spec'
+            assert bool(commission['adjudicated_valid']) is valid
+            assert not (await store.fetch_session('localhost', 'qa1'))['phase']
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('caller_phase,reviewer_phase,assignment', [
+    ('implementation', None, SPEC), (None, 'qa', SPEC), (None, None, ''),
+])
+def test_planner_cannot_reclassify_other_reviews(caller_phase, reviewer_phase, assignment):
+    async def run():
+        store, _, _, comms, ledger, server = await state()
+        try:
+            await store.update_session('localhost', 'lead', role='planner', phase=caller_phase,
+                                       assigned_spec_id=assignment)
+            await store.update_session('localhost', 'qa1', phase=reviewer_phase)
+            await comms.send(send_msg('qa1'))
+            await ledger.ingest(report_msg('qa1'))
+            await store.update_session('localhost', 'lead', phase='spec', assigned_spec_id=SPEC)
+            result = await issue(server, 'adjudicate', report_id='reject-qa1',
+                                 adjudicated_valid=True, reason='Outside plan scope')
+            assert result['error_code'] == 'qa_unauthorized'
+        finally:
+            store.stop()
+    asyncio.run(run())
