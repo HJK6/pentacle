@@ -1998,6 +1998,8 @@ class AssistantLaneRulings:
             except Exception as exc:
                 if getattr(exc, "code", "") in {"spawn_frozen", "authority_retired", "authority_prepared"}:
                     return
+                if current["action"] == "spawn" and getattr(exc, "code", "") == "account_pool_busy":
+                    return
                 failed_state = ("approved_but_not_closed" if current["action"] in {"session_close", "composite_close"}
                                 and current["state"] == "approved" else "release_blocked")
                 await self._mark(rid, failed_state, {"error": str(exc)[:300],

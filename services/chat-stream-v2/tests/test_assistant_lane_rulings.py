@@ -1948,6 +1948,34 @@ def test_explicit_disable_releases_covered_pending_and_mirrors_once():
     asyncio.run(go())
 
 
+def test_approved_spawn_survives_busy_pool_check_with_same_key(monkeypatch):
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            root, advisor, server, spawned = await _rulings_rig(store, spawnctl=LinkCheckingSpawn())
+            held = await server._on_spawn(_spawn_msg(root, "busy-check"))
+            rid = held["ruling_request_id"]
+            keys = []
+
+            async def busy(msg, host):
+                keys.append(msg["idempotency_key"])
+                raise VerbError("account_pool_busy", retryable=True, action_committed=False)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(spawned, "spawn", busy)
+                await server._on_assistant_ruling({"ruling_request_id": rid, "request_id": "busy-approve",
+                    "ruling": "approve", "_auth_context": {"token_verified": True, "stream_id": ADVISOR,
+                    "session_generation": advisor["session_generation"]}})
+                assert (await server.lane_rulings._fetch(rid))["state"] == "approved"
+            await server.lane_rulings.tick()
+            assert (await server.lane_rulings._fetch(rid))["state"] == "done"
+            assert len(spawned.calls) == 1 and keys == [spawned.calls[0][0]["idempotency_key"]]
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 def test_unrelated_approved_work_continues_while_another_is_pending():
     async def go():
         store = Store(":memory:"); store.start()

@@ -140,6 +140,8 @@ class AdvisorSessions:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if isinstance(exc, VerbError) and exc.code == "account_pool_busy":
+                return exc.code
             if isinstance(exc, VerbError) and admission_denial(exc.code):
                 await self.finish(record, HARD_DENIAL + exc.code, failed=True, mark_only=True)
                 return
@@ -304,6 +306,10 @@ class AdvisorSessions:
             if task is None:
                 self.tasks[key] = asyncio.create_task(self._spawn(record), name=key)
             elif task.done():
+                if not task.cancelled() and task.exception() is None and task.result() == "account_pool_busy":
+                    # No admission or seat. Keep this attempt and key for the next tick.
+                    self.tasks.pop(key)
+                    return
                 await self.finish(record, "spawn_refused", failed=True)
 
     async def failed_notice(self, request, kind="failed"):

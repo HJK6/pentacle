@@ -3544,6 +3544,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._feature = _StoreReader("feature", window_origin)
         # Slow feature reads. They need the archive too, but must never hold up an opening chat.
         self._slow = _StoreReader("slow", window_origin)
+        # Lane reads can outlast launch admission. A stalled preflight must
+        # also leave greeting reads alone. Like other readers, start on demand.
+        self._admission = _StoreReader("admission", window_origin)
+        self._feature_readers = (self._feature, self._slow, self._admission)
+        self._readers = (self._advisory, self._history, *self._feature_readers)
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
         self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
         self._history_binding = None
@@ -3604,7 +3609,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if self._closing:
                     raise RuntimeError("store is still stopping: its worker still owns the database")
             else:
-                for reader in (self._advisory, self._history, self._feature, self._slow):
+                for reader in self._readers:
                     if reader.thread is not None and reader.thread.is_alive():
                         raise RuntimeError("store is still stopping: its reader still owns a connection")
                     reader.thread = None
@@ -3669,7 +3674,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return False
         try:
             thread = self._thread
-            workers = [thread, *(r.thread for r in (self._advisory, self._history, self._feature, self._slow))]
+            workers = [thread, *(r.thread for r in self._readers)]
             if thread is None:
                 return True
             if not self._closing:
@@ -3683,7 +3688,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 except queue.Full:
                     pass
             # Feature reads not yet started fail now, not behind a stuck in-flight read.
-            for reader in (self._feature, self._slow):
+            for reader in self._feature_readers:
                 while reader.queue:
                     fut, loop = reader.queue.popleft()[1:3]
                     with suppress(RuntimeError):
@@ -3702,7 +3707,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             try:
                 if self._thread is thread:
                     self._thread = None
-                    for reader in (self._advisory, self._history, self._feature, self._slow):
+                    for reader in self._readers:
                         reader.thread = None
                     self._closing = False
             finally:
@@ -4353,13 +4358,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         results (no cursor or iterator), manages no transaction, and never waits on
         another read: a read submitted from inside the reader's callback, on its thread
         or bridged to an event loop, raises."""
+        reader = self._slow if slow and self._history_binding is not None else self._feature
+        return await self._read_feature(reader, fn, deadline_s)
+
+    async def read_admission(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Read the current account pool off the writer, with one second including queue time."""
+        return await self._read_feature(self._admission, fn, 1.0)
+
+    async def _read_feature(self, reader, fn, deadline_s):
         if deadline_s is None:
             deadline_s = FEATURE_READ_DEADLINE_S
         elif not deadline_s <= FEATURE_READ_DEADLINE_S:
             raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
                              f"got {deadline_s!r}")
         submitted = time.monotonic()
-        reader = self._slow if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
@@ -4439,10 +4451,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if only_idle and (reader.active or reader.queue):
                 raise StoreReadBusy("store reader has other work")
             # Reserve the head for execution even before an idle worker pops it.
-            if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
+            if reader in (self._advisory, self._admission) and len(reader.queue) >= 4 + (not reader.active):
                 raise StoreReadBusy("store reader queue is full")
             # A feature reader loop that died outside its per-job catch is replaced, never queued into.
-            if reader.thread is None or reader in (self._feature, self._slow) and not reader.thread.is_alive():
+            if reader.thread is None or reader in self._feature_readers and not reader.thread.is_alive():
                 thread = threading.Thread(target=self._run_reads, args=(reader,),
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()

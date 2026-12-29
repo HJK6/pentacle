@@ -192,6 +192,28 @@ async def test_feature_reads_wait_on_their_own_reader_and_make_no_writer_submit(
     assert (line["worker"], line["queue_depth_max"]) == ("feature", 8)
 
 
+async def test_admission_reader_is_bounded_and_stops_with_the_store(db):
+    entered, release, pause = rendezvous()
+    ran = []
+    active = asyncio.create_task(db.read_admission(lambda conn: pause()))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        queued = [await queue_read(db, lambda conn: ran.append(1), db.read_admission) for _ in range(4)]
+        with pytest.raises(store_module.StoreReadBusy):
+            await db.read_admission(lambda conn: ran.append(2))
+        assert not db.stop(timeout=0)
+        for task in queued:
+            with pytest.raises(RuntimeError, match="store stopped before this read ran"):
+                await task
+    finally:
+        release.set()
+    await active
+    assert not ran
+    assert db.stop()
+    db.start()
+    assert await db.read_admission(lambda conn: conn.execute("PRAGMA query_only").fetchone()[0]) == 1
+
+
 async def test_stop_fails_queued_feature_reads_while_a_stuck_read_is_held(db):
     entered, release, pause = rendezvous()
     ran = []

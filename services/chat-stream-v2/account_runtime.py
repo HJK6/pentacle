@@ -524,22 +524,20 @@ class AccountRuntime:
                         "actor":actor,"reason":message["pool_override_reason"],"authority_ref":message["pool_authority_ref"]}
             override=await self.run(make)
             message["_pool_spawn_override"]=override
-        # Keep the read-only preflight off the writer used by hello auth.
-        # Late results are discarded. admit_launch still rechecks the pool
-        # atomically before committing any new launch.
-        from store import FeatureReadTimeout
+        # Lane details can occupy the feature reader for several seconds.
+        # Use the bounded admission queue, off the hello writer. Only admit_launch
+        # can commit a launch, after checking the pool again in its transaction.
+        from store import FeatureReadTimeout, StoreReadBusy
 
         def preflight(conn):
             return self._pool_decision(AccountStore(conn, self.policy, initialize=False),
                                        binding, message, override)
 
         try:
-            await self.store.read_feature(preflight, deadline_s=1.0)
-        except FeatureReadTimeout as exc:
-            error = AccountError("account_pool_meter_unavailable", provider=binding.provider,
-                                 pool_id=binding.pool_id, reason="pool_check_timeout")
-            error.detail = "The account pool check timed out. No launch was admitted."
-            raise error from exc
+            await self.store.read_admission(preflight)
+        except (FeatureReadTimeout, StoreReadBusy) as exc:
+            raise VerbError("account_pool_busy", "Account usage check is busy. Try again.",
+                            retryable=True, action_committed=False) from exc
         except AccountError as exc:
             await self.record_spawn_refusal(message, exc)
             raise
