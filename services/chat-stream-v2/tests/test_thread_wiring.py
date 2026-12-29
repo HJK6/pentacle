@@ -6,6 +6,7 @@ from datetime import datetime
 import hashlib
 import json
 import logging
+import sqlite3
 import threading
 import time
 
@@ -249,6 +250,32 @@ def test_running_reply_probe_defers_one_writer_pass(tmp_path, monkeypatch, resta
         assert await filing._ask_replies(now) == 1
         assert await h.store.submit(waiting) == []
 
+    run(tmp_path, body)
+
+
+def test_a_look_for_new_finals_reads_only_the_newest_events(tmp_path):
+    async def body(h):
+        schema = await h.store.submit(lambda conn: [row[0] for row in conn.execute(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name='session_event_tail' AND type IN ('table','index') AND sql IS NOT NULL "
+            "ORDER BY type DESC")])
+        conn = sqlite3.connect(":memory:")
+        conn.execute("ATTACH ':memory:' AS receipt_archive")
+        for statement in schema:
+            conn.execute(statement)
+        conn.execute(schema[0].replace("session_event_tail", "receipt_archive.session_event_tail", 1))
+        final = json.dumps(dict(kind="ASSIST_TEXT", raw=dict(stop_reason="end_turn")))
+        for table, rows in (("main", {3: "old", 5: "a", 7: "a", 8: "b"}), ("receipt_archive", {2: "old", 6: "b", 9: "c"})):
+            conn.executemany(f"""INSERT INTO {table}.session_event_tail
+                (event_id,stream_id,session_created_at,identity,event_key,event_json,recorded_at) VALUES (?,?,1,?,?,?,1)""",
+                             [(event, stream, str(event), str(event), final) for event, stream in rows.items()])
+        asked = []
+        conn.set_trace_callback(asked.append)
+        assert thread_filing._finals_after(conn, 4, "receipt_archive.session_event_tail") == dict(a=7, b=8, c=9)
+        conn.set_trace_callback(None)
+        assert len(asked) == 2
+        for statement in asked:
+            plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + statement)]
+            assert plan[0].endswith("USING INTEGER PRIMARY KEY (rowid>?)"), plan
     run(tmp_path, body)
 
 
