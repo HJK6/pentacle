@@ -1,0 +1,33 @@
+[
+  {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "example.txt",
+      "content": "alpha"
+    },
+    "cwd": "/work"
+  },
+  {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "tool_input": {
+      "replace_all": false,
+      "file_path": "example.txt",
+      "old_string": "alpha",
+      "new_string": "beta"
+    },
+    "cwd": "/work"
+  },
+  {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "NotebookEdit",
+    "tool_input": {
+      "notebook_path": "example.ipynb",
+      "cell_id": "intro",
+      "new_source": "beta",
+      "edit_mode": "replace"
+    },
+    "cwd": "/work"
+  }
+]

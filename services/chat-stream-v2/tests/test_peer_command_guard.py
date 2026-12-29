@@ -36,7 +36,8 @@ def helper_tree(root):
 
 
 def hook_of(argv):
-    (entry,) = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
+    entries = json.loads(argv[argv.index("--settings") + 1])["hooks"]["PreToolUse"]
+    entry, = [e for e in entries if e["matcher"] == "Bash"]
     return entry["hooks"][0]["command"]
 
 
@@ -170,7 +171,11 @@ def test_seat_without_connectors_keeps_the_guard_of_its_own_machine(tmp_path, mo
             assert locked.count("--settings") == 1  # a second one would replace the guard
             settings = json.loads(value("--settings"))
             assert settings.pop("disableClaudeAiConnectors") is True
-            assert settings == json.loads(plain[plain.index("--settings") + 1])
+            ordinary = json.loads(plain[plain.index("--settings") + 1])
+            for config, route in ((settings, "no-connectors"), (ordinary, "peer")):
+                edit = config["hooks"]["PreToolUse"].pop()
+                assert shlex.split(edit["hooks"][0]["command"])[-2] == route
+            assert settings == ordinary
             assert shlex.split(hook_of(locked)) == ["test", "-f", guard, "&&", "exec", helper["python"], "-I", guard]
             assert (hook_exit(hook_of(locked), REFUSED, tmp_path), hook_exit(hook_of(locked), ALLOWED, tmp_path)) == (2, 0)
             assert "ENABLE_CLAUDEAI_MCP_SERVERS=false" in locked[:locked.index("--settings")]

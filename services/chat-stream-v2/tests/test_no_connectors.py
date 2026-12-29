@@ -73,22 +73,29 @@ def test_command_carries_all_four_locks(tmp_path, managed, resume):
     assert argv.count("--settings") == 1  # a second one would replace the managed settings
     settings = json.loads(value("--settings"))
     assert settings.pop("disableClaudeAiConnectors") is True
-    assert settings == (json.loads(launch.CLAUDE_SEAT_SETTINGS) if managed else {})
+    entries = settings.pop("hooks")["PreToolUse"]
+    edit = entries.pop()
+    assert edit["matcher"] == "Edit|Write|NotebookEdit"
+    assert [e["matcher"] for e in entries] == (["Bash"] if managed else [])
+    assert settings == ({"forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False}
+                        if managed else {})
     assert value("--resume" if resume else "--session-id") == plan.session_id
 
 
 def test_command_without_the_option_is_unchanged(tmp_path):
     machine = _machine(tmp_path)
     plan = _plan(tmp_path, managed=False, resume=False)
+    settings = shlex.split(plan.command)[shlex.split(plan.command).index("--settings") + 1]
+    assert list(json.loads(settings)) == ["hooks"]
     assert plan.command == (
         f"cd {shlex.quote(machine.cwd)} && export PATH=/bin:$PATH && "
         f"PENTACLE_STREAM_ID={HOST}:seat AGENT_ORCH_STREAM_ID={HOST}:seat "
         f"AGENT_ORCH_STREAM_TOKEN_FILE={shlex.quote(plan.stream_token_file)} "
-        f"exec {shlex.quote(machine.claude_bin)} --dangerously-skip-permissions "
+        f"exec {shlex.quote(machine.claude_bin)} --settings {shlex.quote(settings)} --dangerously-skip-permissions "
         "--permission-mode bypassPermissions --disallowed-tools AskUserQuestion "
         f"--model claude-opus-5-5 --effort high --session-id {plan.session_id}")
     managed = _plan(tmp_path, managed=True, resume=False).command
-    assert "--settings " + launch.CLAUDE_SEAT_SETTINGS in " ".join(shlex.split(shlex.split(managed)[-1]))
+    assert "--setting-sources user --settings " in " ".join(shlex.split(shlex.split(managed)[-1]))
     assert not any(word in managed for word in ("CLAUDEAI", "disableClaudeAi", "mcp", "WebFetch", "Artifact"))
 
 

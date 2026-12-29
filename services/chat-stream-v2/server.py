@@ -1010,6 +1010,10 @@ class Server:
             store.on_home_started = self._home_started
         self.sessions = sessions
         self.spawnctl = spawnctl
+        from work_edit_gate import EditGate
+        from _shared.specs_service import _resolve_specs_memory_root
+        self.edit_gate = EditGate(store, getattr(getattr(spawnctl, "specs", None), "memory_root", None)
+                                  or _resolve_specs_memory_root()[0])
         self.token_telemetry = token_telemetry or getattr(spawnctl, "token_telemetry", None)
         self.comms = comms
         # Attached by main after the durable store is available.  Keeping it
@@ -1300,6 +1304,7 @@ class Server:
             "work.unattended": self._on_work_unattended,
             "work.report.get": self._on_work_report_get,
             "work.item.seats": self._on_work_item_seats,
+            "work.edit.check": self.edit_gate.check,
             "work.lane.state": self._on_work_lane_state,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
@@ -7341,6 +7346,7 @@ class Server:
         stats = {
             "unsupported_in_v2": self._unsupported_stats_snapshot(),
             "seat_tokens": self.token_telemetry.snapshot(),
+            "edit_gate": dict(self.edit_gate.counts),
             "admission": self._admission_snapshot(),
         }
         boot_queue_depths = getattr(self.spawnctl, "boot_queue_depths", None)

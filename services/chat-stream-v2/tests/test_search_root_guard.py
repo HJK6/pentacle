@@ -126,7 +126,7 @@ def test_claude_seat_launch_carries_the_guard_hook(tmp_path):
     argv = shlex.split(shlex.split(plan.command)[-1])
     settings = json.loads(argv[argv.index("--settings") + 1])
     assert settings["autoMemoryEnabled"] is False and settings["forceLoginMethod"] == "claudeai"
-    (entry,) = settings["hooks"]["PreToolUse"]
+    entry, = [e for e in settings["hooks"]["PreToolUse"] if e["matcher"] == "Bash"]
     (hook,) = entry["hooks"]
     assert entry["matcher"] == "Bash" and hook["type"] == "command" and 0 < hook["timeout"] <= 10
     assert str(GUARD) in hook["command"] and os.path.isabs(shlex.split(hook["command"])[-1])
