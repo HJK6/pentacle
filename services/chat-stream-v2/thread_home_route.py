@@ -473,9 +473,9 @@ def withdraw_issue_posts(conn, stream, message):
 
 
 def issue_answered(conn, stream, message, thread_id):
-    """The printed key identifies the answer even after the lead changes."""
+    """The unique thread and notice key follows a post across Home, the thread ledger and native Chat."""
     return conn.execute("""SELECT 1 FROM v2_home_route_copies c JOIN v2_assistant_composite_publications p
-        ON p.publication_key=? || c.notice_id AND p.stream_id=c.stream_id AND p.publish_kind='prose'
+        ON p.publication_key=? || c.notice_id AND p.publish_kind='prose'
         WHERE c.stream_id=? AND c.message_id=? AND c.thread_id=? AND c.duty=0""",
         (f"thread-post:{thread_id}:{ISSUE_POST}", stream, message, thread_id)).fetchone() is not None
 
