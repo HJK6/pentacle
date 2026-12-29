@@ -393,7 +393,7 @@ def test_a_held_message_keeps_its_hold(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("by_desk", [True, False])
+@pytest.mark.parametrize("by_desk", [True, False], ids=[pytest.HIDDEN_PARAM, "operator"])
 def test_the_desk_answers_an_idea_whose_planner_never_did(tmp_path, monkeypatch, by_desk):
     async def check(h, desk, dispatch, classify, publish):
         planner(h, tmp_path, monkeypatch)

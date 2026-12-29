@@ -243,7 +243,7 @@ def test_after_a_finish_the_desk_answers_what_passed_to_it(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("checked", [True, False])
+@pytest.mark.parametrize("checked", [True, False], ids=["checked", pytest.HIDDEN_PARAM])
 async def test_after_a_finish_the_desk_saves_while_something_is_on_its_list(tmp_path, checked):
     import thread_duties
     from thread_items import items
