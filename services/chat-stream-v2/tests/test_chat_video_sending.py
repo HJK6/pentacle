@@ -359,3 +359,55 @@ def test_the_service_says_whether_it_takes_films(tmp_path):
             assert set(h.videos.wire_handlers()) <= set(h.server.handlers)
             assert {"chat_video.read", "chat_video.get"} <= h.server.lock_free_reads
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+def test_automatic_video_admission_checks_desk_tools_and_limits(tmp_path, monkeypatch, upgrade):
+    from chat_video_settings import PREFIX, SWITCH
+
+    async def run():
+        for name in ("ffmpeg", "ffprobe"):
+            tool = tmp_path / name
+            tool.write_text("#!/bin/sh\n")
+            tool.chmod(0o755)
+            monkeypatch.setenv(PREFIX + name.upper(), str(tool))
+        monkeypatch.delenv(SWITCH, raising=False)
+        root = tmp_path / "videos"
+        async with publication_fixture(tmp_path) as (blobs, store, server, _):
+            server.broadcast = AsyncMock()
+            if upgrade:
+                async with assembled(server, blobs, root) as previous:
+                    film = await store_film(previous)
+            for mode in ("off", "missing", "automatic"):
+                with monkeypatch.context() as patch:
+                    if mode == "off":
+                        patch.setenv(SWITCH, "0")
+                    elif mode == "missing":
+                        patch.setenv(PREFIX + "FFPROBE", str(tmp_path / "absent"))
+                    videos = assemble_chat_videos(server, blobs, root, preparer=CopyPreparer())
+                    await videos.start()
+                    try:
+                        videos.place.free_bytes = AsyncMock(return_value=100_000_000_000)
+                        if upgrade:
+                            data = await call(videos, "read", video_id=film["upload_id"], offset=0, length=9)
+                            assert data["data_b64"]
+                        if mode != "automatic":
+                            assert not videos.takes_films
+                            continue
+                        with patch.context() as unbound:
+                            unbound.setattr(server, "assistant_composite", None)
+                            assert not videos.takes_films
+                        assert (await call(videos, "limits"))["upload"]
+                        with pytest.raises(VerbError) as large:
+                            await call(videos, "begin", name="film.mp4", size_bytes=200_000_001)
+                        assert large.value.code == "chat_video_too_big"
+                        videos.place.free_bytes.return_value = 25_000_000_000
+                        assert not (await call(videos, "limits"))["upload"]
+                        with pytest.raises(VerbError) as full:
+                            await call(videos, "begin", name="film.mp4", size_bytes=1)
+                        assert full.value.code == "chat_video_no_room"
+                        videos.place.free_bytes.return_value = 100_000_000_000
+                        assert (await store_film(videos))["upload_id"]
+                    finally:
+                        await videos.stop()
+    asyncio.run(run())

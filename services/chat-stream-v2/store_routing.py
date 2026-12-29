@@ -3504,6 +3504,7 @@ class _RoutingStoreMixin:
         defer_tag_filing: bool = False,
         desk_binding=None,
         owed_flags: dict | None = None,
+        owes_supported: bool = False,
         owed_authorize=None,
         public_home: bool = False,
         publication_ledger=None,
@@ -3638,7 +3639,7 @@ class _RoutingStoreMixin:
                 else:
                     stored.update(publication_effects(conn,stream_id,publication_key,saved_payload,
                         owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False),
-                        primary=public_home))
+                        primary=public_home, owes_supported=owes_supported))
                 if thread_tags_enabled:
                     from thread_lead_delivery import first_tags
                     with first_tags(conn, stream_id):

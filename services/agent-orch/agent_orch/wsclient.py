@@ -1506,6 +1506,7 @@ async def _connect_rpc_ready(
     require_seat_token: bool = False,
     lane_updates: bool = False,
     no_connectors: bool = False,
+    assistant_owes: bool = False,
 ):
     keepalive = _websocket_keepalive_from_env()
     ws = await websockets.connect(
@@ -1523,6 +1524,9 @@ async def _connect_rpc_ready(
         hello["capabilities"] = {"work_lanes_v1": True, "work_lane_updates_v1": True}
     if no_connectors:
         hello["capabilities"] = {"seat_no_connectors_v1": True}
+    if assistant_owes:
+        # Older daemons ignore new hello capabilities but reject unknown publication fields.
+        hello.setdefault("capabilities", {})["assistant_owes_v1"] = True
     try:
         await send_frame(ws, hello, config=config)
         if no_connectors:
@@ -1706,7 +1710,9 @@ async def _one_shot_rpc(
     refusal: dict[str, Any] | None = None  # the last definite daemon_stopping refusal
     last_message: str | None = None
     transport_loss = False
-    no_connectors = {"no_connectors": True} if payload.get("no_connectors") else {}
+    hello_options = {"no_connectors": True} if payload.get("no_connectors") else {}
+    if verb == "assistant.publish":
+        hello_options["assistant_owes"] = True
     while True:
         attempts += 1
         transmitted = [False]  # this attempt's frame may have reached the daemon
@@ -1723,12 +1729,12 @@ async def _one_shot_rpc(
             elif payload.require_seat_token:
                 ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id,
                                               infer_from_env=infer_from_env, require_seat_token=True,
-                                              **no_connectors)
+                                              **hello_options)
             elif infer_from_env:
-                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, **no_connectors)
+                ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, **hello_options)
             else:
                 ws = await _connect_rpc_ready(config, from_stream_id=from_stream_id, infer_from_env=False,
-                                              **no_connectors)
+                                              **hello_options)
             await send_frame(ws, payload, config=config, explicit_from_stream_id=from_stream_id,
                              on_handoff=lambda: transmitted.__setitem__(0, True))
             response_deadline = time.monotonic() + wait_timeout + response_timeout_extra

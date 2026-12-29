@@ -860,7 +860,7 @@ from its tracks when it has to be, and stored under its own id. Each setting has
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `PENTACLE_CHAT_VIDEOS` | off | take new films; stored films play either way |
+| `PENTACLE_CHAT_VIDEOS` | automatic | Accept uploads when a desk is bound and both tools are available. Use `0` to disable uploads or `1` to allow them without a desk. Stored films still play. |
 | `PENTACLE_CHAT_VIDEO_MAX_BYTES` | 200000000 | the largest film |
 | `PENTACLE_CHAT_VIDEO_FREE_FLOOR_BYTES` | 25000000000 | free space of the disk that a new film must leave |
 | `PENTACLE_CHAT_VIDEO_NOTICE_BYTES` | 20000000000 | room of all films at which the front desk is told once |

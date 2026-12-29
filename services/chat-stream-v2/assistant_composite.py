@@ -2451,6 +2451,8 @@ class AssistantComposite:
             reply_set=reply_set,
             defer_tag_filing=configured_primary and not ledger_ready, desk_binding=self.owed.binding,
             owed_flags=promises.fields(msg),
+            owes_supported=(self.config.direct_primary
+                            and (msg.get("_auth_context") or {}).get("assistant_owes_v1") is True),
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
             public_home=self.config.name == primary_assistant_name(),
             publication_ledger=self.thread_ledger if primary else None,

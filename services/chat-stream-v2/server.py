@@ -1122,6 +1122,7 @@ class Server:
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
         self._client_status_log_v1: set[Any] = set()
+        self._client_assistant_owes_v1: set[Any] = set()
         self._client_assistant_input_results_v1: dict[Any, bool] = {}
         #: Per-client last-sent digest, keyed by coalescing key, of the most
         #: recent COALESCIBLE broadcast frame handed to that client. A frame
@@ -2675,6 +2676,7 @@ class Server:
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
         self._client_status_log_v1.discard(websocket)
+        self._client_assistant_owes_v1.discard(websocket)
         self._client_assistant_input_results_v1.pop(websocket, None)
         if self.work_lanes is not None:
             self.work_lanes.update_clients.discard(websocket)
@@ -3531,6 +3533,8 @@ class Server:
                                      and self._is_loopback_client(websocket)
                                      and await asyncio.to_thread(local_admin.verify, msg.get("local_admin_token"))),
         }
+        if msg.get("type") == "assistant.publish" and websocket in self._client_assistant_owes_v1:
+            context["assistant_owes_v1"] = True
         trust_scope = getattr(trust, "scope", None) if trust is not None else None
         if trust_scope:
             # A stream-scoped credential (Cosmo).  It authenticates as a valid v2
@@ -4808,6 +4812,10 @@ class Server:
                 self._client_status_log_v1.add(websocket)
             else:
                 self._client_status_log_v1.discard(websocket)
+            if isinstance(caps, dict) and caps.get("assistant_owes_v1") is True:
+                self._client_assistant_owes_v1.add(websocket)
+            else:
+                self._client_assistant_owes_v1.discard(websocket)
             self._client_assistant_input_results_v1[websocket] = self._client_wants_assistant_input_results(msg)
             if self.work_lanes is not None:
                 if (self._work_lanes_capable_for_message(msg) and isinstance(caps, dict)

@@ -585,3 +585,68 @@ def test_brief_changed_files_restore_and_deferred_compaction(tmp_path, monkeypat
         assert (await service._read_record('front_desk'))['pending_reason']=='compaction'
         assert len(calls)==4
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
+def test_installed_public_guidelines_default_to_verified_delivery(tmp_path, monkeypatch, upgrade):
+    import hashlib
+    from unittest.mock import AsyncMock
+
+    memory = tmp_path / "memory"
+    record = tmp_path / "rules.json"
+    monkeypatch.setenv("AGENT_ORCH_MEMORY_REPO", str(memory))
+    monkeypatch.setattr(ag, "RULES_RECORD", record, raising=False)
+    release = Path(__file__).resolve().parents[3] / "process"
+    hashes = {}
+    for name in ("assistant", "assistant_authority", "assistant_conversation", "planner"):
+        relative = f"agents/{name}_baseline.md"
+        body = (release / relative).read_bytes()
+        hashes[relative] = hashlib.sha256(body).hexdigest()
+        path = memory / relative
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(body)
+    advisor = memory / ag.DEFAULT_ADVISOR[0]
+    private = memory / "agents/private/desk.md"
+    private.parent.mkdir()
+    private.write_text("My preferences.\n")
+    env = {"PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES":
+           os.pathsep.join((*ag.DEFAULT_FRONT_DESK, "agents/private/desk.md"))}
+    installed = json.dumps({"commit": "b" * 40, "hashes": hashes})
+
+    async def run():
+        store, comp, comms = Store(), Composite(), RecordingComms()
+        store.submit = AsyncMock(return_value=None)
+        comp.config = SimpleNamespace(name="primary", enabled=True, direct_primary=True)
+        def service(**extra):
+            return ag.AssistantGuidelines(store, comp, Rulings(), comms, env={**env, **extra})
+
+        if upgrade:
+            await service().front_desk()
+            record.write_text("broken")
+            await service().front_desk()
+            assert not comms.sent
+        record.write_text(installed)
+        await service(PENTACLE_ASSISTANT_GUIDELINES_ENABLED="0").front_desk()
+        assert not comms.sent
+        active = service()
+        comp.config.direct_primary = False
+        await active.front_desk()
+        assert not comms.sent and await active.advisor_for_target("host:advisor") is None
+        comp.config.direct_primary = True
+        assert await active.front_desk()
+        assert await active.front_desk()
+        assert len(comms.sent) == 1 and "My preferences." in comms.sent[0]["text"]
+        assert (await active.inspect("host:desk"))["matches_current"]
+        generation, identity, text = await active.advisor_for_target("host:advisor")
+        assert generation == "a1" and identity == ag.read_set(ag.DEFAULT_ADVISOR)[0]
+        assert "My preferences." not in text
+        advisor.write_text("changed")
+        assert await active.advisor_for_target("host:advisor") is None
+        assert not (await active.inspect("host:desk"))["matches_current"]
+        comp.current["generation"] = "g2"
+        await active.front_desk()
+        assert len(comms.sent) == 1
+        hashes[ag.DEFAULT_ADVISOR[0]] = hashlib.sha256(advisor.read_bytes()).hexdigest()
+        record.write_text(json.dumps({"commit": "b" * 40, "hashes": hashes}))
+        assert await active.advisor_for_target("host:advisor") is None
+    asyncio.run(run())

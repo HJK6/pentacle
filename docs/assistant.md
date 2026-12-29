@@ -31,16 +31,18 @@ files committed on `main` and set `PENTACLE_MEMORY_ROOT` to the same directory.
 For a plain directory, leave `PENTACLE_MEMORY_ROOT` unset. It can supply
 guidelines but the daemon cannot file spec changes from it.
 
-Before enabling delivery, check that both files in each list exist. If your
+Check that both files in each list exist. If your
 installation predates private templates, set `AGENT_ORCH_MEMORY_REPO` in the
 owner's shell as well. From the installed checkout, run
 `bin/pentacle update --install-rules` to create the missing templates.
 Review any difference it reports before proceeding.
 
 Set the [ordered file lists](reference/assistant.md#guideline-delivery) in the daemon environment.
-Set `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` and restart the daemon with
-its existing stores and assistant binding. This switch delivers instructions.
-It does not create an assistant or advisor.
+Restart the daemon with its existing stores and assistant binding.
+A bound desk and its advisor receive the verified rules automatically,
+including after an upgrade. An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0`
+keeps delivery off. Remove it to use the default. This does not create an
+assistant or advisor.
 
 ### 2. Check your installation
 
@@ -223,8 +225,8 @@ The machine-readable receipt separates `composite_stream_id` (`local:assistant`)
 # Load shared instructions before private preferences.
 export PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES=agents/assistant_baseline.md:agents/private/desk.md
 export PENTACLE_ASSISTANT_GUIDELINES_ADVISOR_FILES=agents/assistant_authority_baseline.md:agents/private/advisor.md
-# Uncomment the next line only if you want guideline delivery.
-# export PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1
+# To opt out of automatic delivery, uncomment this line.
+# export PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0
 # Repeat the exact daemon command above with unchanged stores/registry.
 # In a separate shell, repeat the bootstrap invocation above using
 # --readback in place of --dry-run. It is read-only and checks exact binding,

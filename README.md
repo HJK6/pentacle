@@ -93,7 +93,7 @@ chmod 700 "$HOME/.config/pentacle"
 
 Setup installs the shared role rules and creates only missing private
 templates. It uses your configured agent-orch memory directory, or
-`$HOME/.config/pentacle/memory` by default. Assistant delivery stays opt-in.
+`$HOME/.config/pentacle/memory` by default. A bound assistant receives verified rules automatically.
 
 **Starting with Zephyr?** After step 1, follow the
 [assistant setup guide](docs/assistant.md#bootstrap-your-own-assistant)
