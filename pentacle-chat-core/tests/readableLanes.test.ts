@@ -202,14 +202,15 @@ test('hours left belong to open items only, whatever estimate a finished or drop
   }
 });
 
-type CheckCase = { name: string; member: Omit<WorkLaneMember, 'spec_id'>; shown: { bar: string | null; summary: string | null; warning: string | null; notice: string | null; groups: Array<[string, number | null, string[]]>; passed: string[] } };
+type CheckCase = { name: string; member: Omit<WorkLaneMember, 'spec_id'>; shown: { bar: string | null; summary: string | null; warning: string | null; notice: string | null; groups: Array<[string, number | null, string[]]>; passed: string[]; recent: string[] } };
 const checkCases: CheckCase[] = JSON.parse(readFileSync(join(__dirname, 'fixtures/item-check-cases.json'), 'utf8'));
 
 test('checks: the bar stands only on results that agree with the list, a waiver is no pass, and a gap is said', () => {
   for (const { name, member, shown } of checkCases) {
     const checks = readable.readableChecks({ spec_id: 'sample', ...member })!;
     const { bar, summary, warning, notice, groups, passed } = checks;
-    assert.deepEqual({ bar: bar && `${bar.done}/${bar.total}`, summary, warning, notice, groups: groups.map(g => [g.name, g.count, g.titles.map(title => `${g.mark}  ${title}`)]), passed }, shown, name);
+    assert.deepEqual({ bar: bar && `${bar.done}/${bar.total}`, summary, warning, notice, groups: groups.map(g => [g.name, g.count, g.titles.map(title => `${g.mark}  ${title}`)]), passed,
+      recent: (member.recent ?? []).map(entry => readable.readableCheckEvent(entry as { count?: number })) }, shown, name);
   }
   const loading = readable.readableChecks({ spec_id: 'a', ac_checked: 1, ac_total: 3 }, true)!;
   assert.deepEqual([loading.bar, loading.summary, loading.notice], [null, '3 checks', 'Loading checks']);
@@ -249,9 +250,9 @@ test('checks: every reading the daemon can send is shown whole, with its own num
   }
 });
 
-test('activity: a waiver is never a pass, and an entry that cannot tell them apart says resolved', () => {
+test('activity: a waiver is never a pass, and an entry that cannot tell them apart claims neither', () => {
   for (const [entry, text] of [[{ count: 2, waived: 0 }, '2 checks passed'], [{ count: 1, waived: 1 }, '1 check passed · 1 check waived'],
-    [{ count: 0, waived: 1 }, '1 check waived'], [{ count: 3 }, '3 checks resolved'], [{ count: 1 }, '1 check resolved'], [{ count: 0, waived: 0 }, null]] as const)
+    [{ count: 0, waived: 1 }, '1 check waived'], [{ count: 3 }, 'Checklist updated'], [{ count: 1 }, 'Checklist updated'], [{ count: 0, waived: 0 }, null]] as const)
     assert.equal(readable.readableCheckEvent(entry), text);
 });
 

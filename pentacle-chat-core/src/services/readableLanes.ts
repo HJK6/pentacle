@@ -343,10 +343,10 @@ export function readableChecks(member: WorkLaneMember, loading = false): Readabl
       : rows.length < total ? `Showing ${rows.length} of ${checksOf(total)}` : 'Results not confirmed',
   };
 }
-/** A rise in resolved checks. Without the waived number the entry cannot tell a pass from a waiver. */
+/** What an entry says about the checks. Without the waived number an older daemon may have counted an open check, so it claims nothing. */
 export function readableCheckEvent(entry: { count?: number; waived?: number }): string | null {
   const count = entry.count ?? 0, waived = entry.waived;
-  if (waived === undefined) return `${checksOf(count)} resolved`;
+  if (waived === undefined) return 'Checklist updated';
   return [count ? `${checksOf(count)} passed` : null, waived ? `${checksOf(waived)} waived` : null].filter(Boolean).join(' · ') || null;
 }
 export function readableTrouble(member: WorkLaneMember, now = Date.now()): string[] {

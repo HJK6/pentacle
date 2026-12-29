@@ -14,7 +14,8 @@
    "warning": "Checks unverified",
    "notice": "Check details unavailable",
    "groups": [],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -62,7 +63,8 @@
      ]
     ]
    ],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -111,7 +113,8 @@
    "passed": [
     "Page opens",
     "Data loads"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -160,7 +163,8 @@
    "passed": [
     "Page opens",
     "Data loads"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -208,7 +212,8 @@
     "Page opens",
     "Data loads",
     "Changes save"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -249,7 +254,8 @@
     "Page opens",
     "Data loads",
     "Changes save"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -279,7 +285,29 @@
     "tracked": 0,
     "parked": 0,
     "open": 0
-   }
+   },
+   "recent": [
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 1,
+     "waived": 1
+    },
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 1,
+     "waived": 0
+    },
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 1
+    }
+   ]
   },
   "shown": {
    "bar": "3/3",
@@ -303,6 +331,11 @@
    "passed": [
     "Page opens",
     "Data loads"
+   ],
+   "recent": [
+    "1 check passed · 1 check waived",
+    "1 check passed",
+    "Checklist updated"
    ]
   }
  },
@@ -380,7 +413,8 @@
    ],
    "passed": [
     "Page opens"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -429,7 +463,8 @@
    "passed": [
     "Page opens",
     "Data loads"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -467,7 +502,8 @@
      ]
     ]
    ],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -700,7 +736,8 @@
     "Check 38",
     "Check 39",
     "Check 40"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -933,7 +970,8 @@
     "Check 38",
     "Check 39",
     "Check 40"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -1153,7 +1191,8 @@
     "Check 38",
     "Check 39",
     "Check 40"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -1176,6 +1215,14 @@
      "title": "Explain `(waived: reason)` in the guide",
      "disposition": "open"
     }
+   ],
+   "recent": [
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 1
+    }
    ]
   },
   "shown": {
@@ -1195,6 +1242,9 @@
    "passed": [
     "Page opens",
     "Data loads"
+   ],
+   "recent": [
+    "Checklist updated"
    ]
   }
  },
@@ -1237,7 +1287,8 @@
    "passed": [
     "Page opens",
     "Data loads"
-   ]
+   ],
+   "recent": []
   }
  },
  {
@@ -1259,6 +1310,20 @@
     {
      "title": "Changes save",
      "disposition": "waived"
+    }
+   ],
+   "recent": [
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 2
+    },
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 1
     }
    ]
   },
@@ -1284,6 +1349,10 @@
    "passed": [
     "Page opens",
     "Data loads"
+   ],
+   "recent": [
+    "Checklist updated",
+    "Checklist updated"
    ]
   }
  },
@@ -1302,7 +1371,8 @@
    "warning": null,
    "notice": "Check details unavailable",
    "groups": [],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -1343,7 +1413,8 @@
      ]
     ]
    ],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -1373,7 +1444,16 @@
     "tracked": 0,
     "parked": 0,
     "open": 2
-   }
+   },
+   "recent": [
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 1,
+     "waived": 0
+    }
+   ]
   },
   "shown": {
    "bar": null,
@@ -1392,6 +1472,9 @@
    ],
    "passed": [
     "Page opens"
+   ],
+   "recent": [
+    "1 check passed"
    ]
   }
  },
@@ -1409,7 +1492,8 @@
    "warning": null,
    "notice": "Check details unavailable",
    "groups": [],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -1420,7 +1504,15 @@
    "ac_checked": null,
    "ac_total": null,
    "criteria": [],
-   "acceptance_error": "repeated"
+   "acceptance_error": "repeated",
+   "recent": [
+    {
+     "at": "2026-12-01T10:00:00Z",
+     "spec_id": "spec-case",
+     "kind": "checks",
+     "count": 2
+    }
+   ]
   },
   "shown": {
    "bar": null,
@@ -1428,7 +1520,10 @@
    "warning": null,
    "notice": "Checks cannot be read: this item has two checklists",
    "groups": [],
-   "passed": []
+   "passed": [],
+   "recent": [
+    "Checklist updated"
+   ]
   }
  },
  {
@@ -1447,7 +1542,8 @@
    "warning": "Checks unverified",
    "notice": "Checks cannot be read: this item has two checklists",
    "groups": [],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  },
  {
@@ -1466,7 +1562,8 @@
    "warning": null,
    "notice": "Checks cannot be read",
    "groups": [],
-   "passed": []
+   "passed": [],
+   "recent": []
   }
  }
 ]
