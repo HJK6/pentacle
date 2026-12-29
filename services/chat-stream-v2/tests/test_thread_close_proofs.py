@@ -141,7 +141,10 @@ def test_filed_tell_outlives_its_delivery(tmp_path, monkeypatch, case):
         await h.ledger.request("tag.add", {"subject": "direct_message:tell:color", "stream": SEAT_B,
                                            "tag": "thread:" + h.thread}, OPERATOR)
         if case == "legacy-before":
-            await enforce(h)
+            # An old thread must still finish when counting starts with no close override.
+            await index(h)
+            await switch(h, tags.STATUS_ENFORCEMENT, "on")
+            assert await h.store.get(tags.CLOSE_CHECK) is None
             assert not await pending(h)
         else:
             assert await pending(h) == [source]
@@ -160,7 +163,9 @@ def test_filed_tell_outlives_its_delivery(tmp_path, monkeypatch, case):
             due = await command(h, "due", caller=h.desk)
             assert h.thread in {item["thread_id"] for item in due["unknown"]}
             with pytest.raises(ValueError, match="thread_ledger_source_unavailable"):
-                await finish(h, "ambiguous")
+                await command(h, "finish", h.thread, caller=h.desk)
+            assert (await finish(h, "ambiguous"))["state"] == "finished"
+            assert "closing evidence" in (await items(h))["review"]["label"]
             return
         if case in {"pending", "legacy-marked"}:
             assert await pending(h) == [source]

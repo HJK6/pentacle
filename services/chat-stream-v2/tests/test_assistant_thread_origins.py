@@ -336,6 +336,7 @@ def test_operator_page_only_proven_directions(tmp_path, monkeypatch):
                 assert direction(revoked) == {}
                 assert len(revoked) == len(base)
 
+                await h.store.put("thread.close.check", "off")  # Merge with classification still pending.
                 # A former thread's ID must never be silently redirected to its survivor.
                 first_show = await rpc(h, "thread.show", thread_id=first)
                 other_show = await rpc(h, "thread.show", thread_id=other)

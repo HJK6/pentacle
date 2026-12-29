@@ -291,6 +291,7 @@ list` with `source_kind: "thread"`. There is one entry for each source:
 |---|---|---|
 | Unanswered message | The message. One that a refusal holds keeps its hold. | It is answered. |
 | Answered but unsaved messages, unfiled points | One entry with every ID | They are saved and filed. |
+| Missing opening proof or closing evidence at an owner finish | One review entry for the thread | The desk records the outcome and closes the entry. |
 | Question or report | The same card and revision. Later answers, verdicts and comments go to the desk. | The card is settled. |
 | Work lane that needs a thread | The lane. Its state and its agent stay. | The lane is done or has a thread again. |
 | Promise | The same entry with its deadline and proof | It is kept or withdrawn. |
@@ -2181,19 +2182,30 @@ need no place, only a call after them. Messages and lifecycle events do not
 undo it. A new desk keeps the record. `review` shows the desk's own places as
 it saved them, also when a point behind one can no longer be seen.
 
-The setting `thread.close.check` is `off` by default. Set it to `on`, or to
-one or more thread IDs separated by commas for a trial. For a checked thread
+The setting `thread.close.check` defaults to `on` while counting is on.
+Missing proof of how a thread opened or a missing delivery record stops
+an agent or automatic finish. If the owner finishes the thread, the service
+records the gap and gives the desk one review entry. Without an assistant
+it records the gap locally. Retrying the same finish creates no second entry.
+The [usual waits and pending work](#finish-a-thread) still apply. A failed
+read of the work stops the finish. Renaming a thread preserves a failed
+review and its retry time.
+
+Earlier messages stay outside coverage. An upgrade keeps an explicit choice
+or a trial list of comma-separated thread IDs. An invalid value disables the
+check. For a checked thread
 the daemon refuses a merge with `thread_close_unsettled` while a point of
 either side has no statement, a counted message is pending, the thread is not
 placed or it is kept open, because the merged thread's statements are frozen
-from then on. The message names what is missing. A [finish](#finish-a-thread)
-does not need any of it. If a source cannot be read, both are refused with
-`thread_ledger_source_unavailable`. The same holds while a
-current counted message has lost its delivery record. A retired or untagged
+from then on. The message names what is missing. A finish transfers
+unsaved messages and unfiled points to the desk. A missing delivery record
+for a current counted message stops a merge with `thread_ledger_source_unavailable`. A retired or untagged
 message is not current. An operator tell counts only while its delivery row
 exists, and retention deletes delivered rows beyond the newest 1000. With
 coverage off nothing is refused.
-Turn the check off before turning coverage off.
+Stop rolling review before pausing a prerequisite. If you explicitly enabled
+the check or chose a trial, turn it off before turning coverage off.
+With no saved choice the check pauses and resumes with coverage.
 
 ```sh
 agent-orch thread-ledger thread due --json
@@ -2241,7 +2253,7 @@ Rolling review starts by default as soon as the question store is ready,
 coverage has a start boundary and all three settings are on. These are
 `thread.status.enforcement.enabled`, `thread.close.check` and
 `thread.close.notice`. This applies to fresh installations and upgrades
-with no saved choice. Restarts and upgrades preserve a saved on or off.
+with no saved choice. Automatic startup also requires a bound desk. Restarts and upgrades preserve a saved on or off.
 Leave review running during a compatible forward switch.
 
 The bound desk can switch review off to investigate a problem and back on

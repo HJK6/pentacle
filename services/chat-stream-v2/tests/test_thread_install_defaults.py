@@ -183,7 +183,7 @@ def test_a_new_installation_counts_messages_and_sends_the_closing_line(tmp_path,
         assert start and start["saved_at"]
         await ledger.initialize()
         assert await h.store.read_feature(enforcement.activation) == start
-        identity = (await ledger.request("thread.open", {"title": "First"}, OPERATOR))["thread_id"]
+        identity = (await ledger.request("thread.open", {"title": "First"}, seat(h, SEAT_A)))["thread_id"]
         await ledger.request("thread.finish", {"thread_id": identity, "reason": "All settled"}, seat(h, SEAT_A))
         assert sent == ["Thread closed: All settled"]
 
@@ -256,5 +256,61 @@ def test_first_native_exchange_reminds_the_lead_without_a_desk(tmp_path, monkeyp
             start = await h.store.read_feature(enforcement.activation)
             await ledger.initialize()
             assert start and await h.store.read_feature(enforcement.activation) == start
+
+    _run(tmp_path, journey)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("questions", [False, True])
+@pytest.mark.parametrize("stored", [None, "off"])
+def test_finish_answered_local_thread_without_desk(tmp_path, monkeypatch, questions, stored):
+    from _shared.notifications_store import NotificationStore
+    from spawnctl import SpawnCtl
+    from test_spawn_idempotency_key_honoring import _native_machine
+    from test_thread_direct import install_transcript, native_event
+    from test_thread_plus_manual import Pane
+    from test_thread_spawn import SPAWN, choice
+    from test_thread_status_enforcement import finish_turn
+    from thread_filing import ThreadLedgerFiling
+    import thread_review_events as events
+
+    async def journey(h):
+        h.server.assistant_composite = AssistantComposite(h.store, config=AssistantCompositeConfig.from_env({}))
+        ledger = h.server.thread_ledger
+        if stored:
+            await h.store.put(tags.CLOSE_CHECK, stored)
+        path = str(tmp_path / "questions.db")
+        with closing(NotificationStore(path)):
+            if questions:
+                ledger.questions_path = path
+            await ledger.initialize()
+            assert ledger.available, ledger.init_error
+            filing = ThreadLedgerFiling(ledger)
+            machine = _native_machine(tmp_path)
+            monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=Pane(), machine=machine))
+            async with clients(h, tmp_path) as ((_, desktop), _), operator(h, desktop) as client:
+                opened = await client.rpc(SPAWN, request_id="first-thread", **choice())
+                sid = opened["chat"]["stream_id"]
+                h.source = sid, opened["chat"]["generation"]
+                install_transcript(h, monkeypatch)
+                h.sessions.apply_live(sid, working=True)
+                await client.rpc("send", to_stream_id=sid, request_id="first", optimistic_id="first", text="Fix the page.")
+                await filing.tick()
+                await native_event(h, sid, "Fixed.", "assistant", "final-first")
+                await filing.tick()
+                await finish_turn(h)
+                h.sessions.apply_live(sid, working=False)
+                show = await client.rpc("thread_ledger.thread.show", thread_id=opened["thread_id"], include_context=True)
+                done = await client.rpc("thread_ledger.thread.finish", thread_id=opened["thread_id"], request_id="end",
+                                        reason="Done", evidence="Done", expected_revision=show["revision"])
+                assert done.get("state") == "finished", done
+                decision, duties = await h.store.read_feature(lambda c: (
+                    c.execute("SELECT json_extract(decision_json,'$.review_gap') FROM v2_thread_lifecycle_events "
+                              "WHERE request_id='end'").fetchone()[0],
+                    c.execute("SELECT COUNT(*) FROM v2_assistant_owed WHERE source_kind='thread'").fetchone()[0]))
+                assert decision == (None if stored else "no_desk")
+                assert duties == 0
+                assert not await h.store.read_feature(events.enabled)
+                assert await h.store.get(tags.CLOSE_CHECK) == stored
 
     _run(tmp_path, journey)

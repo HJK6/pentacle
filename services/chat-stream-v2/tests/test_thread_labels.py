@@ -65,6 +65,7 @@ class Scene:
 
 @asynccontextmanager
 async def scene(h, tmp_path, monkeypatch, *, prior_tag=False):
+    await h.store.put("thread.close.check", "off")  # Label changes include merging unsaved inputs.
     await prepare(h)
     h.composite.thread_ledger = h.ledger
     s = Scene()

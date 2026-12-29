@@ -210,7 +210,7 @@ def take_messages(conn, ledger, thread, title):
             take(conn, ledger.composite_stream, thread, item, owner)
 
 
-def gather(conn, ledger, thread, review):
+def gather(conn, ledger, thread, review, *, owner_decision):
     """Everything in this thread that has no end yet, one entry per source."""
     from thread_organization import waiting
     from thread_review_events import job
@@ -237,9 +237,23 @@ def gather(conn, ledger, thread, review):
         add("home:" + row["input_id"], "Give the first answer to the idea in the main chat", "home_discussion_answer_required")
     for item in messages(conn, identity, title):
         left.setdefault(item.work, item)
-    if ids := _unsaved(conn, ledger, identity, {split_message(work) for work in left}):
-        add("file:" + identity, "Save what the thread says about " + (
-            "one message or point" if len(ids) == 1 else f"{len(ids)} messages and points"), "thread_close_unsettled", ids=ids)
+    # Only the close check can become a follow-up. A failed read of the
+    # work itself, or a refusal anywhere else, still aborts the finish.
+    try:
+        ids = _unsaved(conn, ledger, identity, {split_message(work) for work in left})
+    except ValueError as exc:
+        gap = {thread_composite.UNAUTHORIZED: "opening proof", enforcement.UNAVAILABLE: "closing evidence",
+               "thread_review_no_desk": "no_desk"}.get(str(exc))
+        if owner_decision is None or not gap or exc.__cause__ is not None:
+            raise
+        owner_decision["review_gap"] = gap
+        if gap != "no_desk":
+            add("review:" + identity, "Check missing " + gap + " and record the outcome", str(exc))
+    else:
+        if ids:
+            add("file:" + identity, "Save what the thread says about " + (
+                "one message or point" if len(ids) == 1 else f"{len(ids)} messages and points"),
+                "thread_close_unsettled", ids=ids)
     row = job(conn, identity)
     if row and row["question_needed"]:
         add("ask:" + (row["question_source"] or identity), f"Ask the operator: {row['question_needed']}", "thread_question_required")
@@ -296,7 +310,11 @@ def _counted(conn, ledger, identity):
     """Whether this daemon asks for saved messages and filed points at all. Both switches belong to its owner."""
     from thread_review import _checked
 
-    return _checked(conn, identity) and enforcement.scoped(conn, ledger, identity, STATES)
+    if not _checked(conn, identity) or not enforcement.enabled(conn):
+        return False
+    if not ledger.composite.enabled or not ledger.composite.owed.binding(conn)["stream_id"]:
+        raise ValueError("thread_review_no_desk")
+    return enforcement.scoped(conn, ledger, identity, STATES)
 
 
 def _unsaved(conn, ledger, identity, open_messages):

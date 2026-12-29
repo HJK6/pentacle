@@ -880,6 +880,7 @@ def test_timeline_marks_only_an_operators_undelivered_message(tmp_path, monkeypa
         assert await marked(reader) == []
 
         # A merged thread's message keeps its mark in the surviving thread.
+        await h.store.put("thread.close.check", "off")  # Deliberately merge undelivered work.
         other = await turn(h, SENDER, "other")
         assert (await ledger.request("thread.append.v1", other, OPERATOR))["state"] == "admitted"
         await command(h, "lead.clear", other["thread_id"])
