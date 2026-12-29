@@ -636,6 +636,9 @@ class WorkLanesInventory:
         if not current():
             raise RuntimeError("work_index_changed")
         await self.observe_for_close()
+        if specs is None or not current():
+            from sessions import VerbError
+            raise VerbError("work_observation_changed", "Work index changed during refresh. Retry the command.")
         return True
 
     async def refresh_for_close(self):
@@ -647,16 +650,24 @@ class WorkLanesInventory:
 
     async def observe_for_close(self):
         """Apply the requested index observation without awaiting projection tails."""
-        self._index_dirty = True
-        try:
-            # Marks arriving during a scan require another applied observation.
-            # The caller owns the deadline and cancellation of this waiter.
-            while self._index_dirty:
-                await self.reconcile_index()
-                if self.specs is None:
-                    break
-        finally:
+        if self.specs is None:
+            # Standalone inventories only refresh their projection.
             self.refresh()
+            return
+        self._index_dirty = True
+        rejected = False
+        try:
+            # Marks arriving during an accepted scan need another pass. On
+            # rejection keep the mark for the next trigger without spinning.
+            while self._index_dirty:
+                if not await self.reconcile_index():
+                    from sessions import VerbError
+                    rejected = True
+                    raise VerbError("work_observation_changed",
+                                    "Work changed during refresh. Retry the command.")
+        finally:
+            if not rejected:
+                self.refresh()
 
     def refresh(self) -> None:
         """Coalesced, non-blocking: reconcile lanes from changed inputs, then emit if changed.
@@ -767,13 +778,14 @@ class WorkLanesInventory:
                     self._reconciles_done = self._reconciles_started
                     self._reconcile_done.set()
 
-    async def reconcile_index(self, *, force_sweep: bool = False, force_scan: bool = False) -> None:
+    async def reconcile_index(self, *, force_sweep: bool = False, force_scan: bool = False) -> bool:
+        """False means this pass was rejected. Another accepted pass can consume a queued mark."""
         if self.specs is None:
-            return
+            return False
         async with self._index_lock:
             sweep = force_sweep or time.monotonic() - self._last_sweep >= self.sweep_interval_s
             if not sweep and not self._index_dirty and not force_scan:
-                return
+                return True
             store, specs, epoch = self.store, self.specs, self._epoch
             worker = getattr(store, "_thread", None)
             self._index_dirty = False
@@ -799,22 +811,27 @@ class WorkLanesInventory:
                 # belongs only to the Store/lifecycle that requested it.
                 if (store is not self.store or specs is not self.specs or epoch != self._epoch
                         or worker is not getattr(store, "_thread", None)):
-                    return
+                    self._index_dirty = True
+                    return False
                 started = time.monotonic()
                 result = await store.reconcile_work_observations(scan, settle_s=self.settle_s, sweep=sweep)
-                if result and result.get("skipped"):
+                if (not result or result.get("stale_scan") or epoch != self._epoch
+                        or store is not self.store or specs is not self.specs
+                        or worker is not getattr(store, "_thread", None)):
                     self._index_dirty = True
-                if (result and not result.get("stale_scan") and epoch == self._epoch
-                        and store is self.store and specs is self.specs and worker is getattr(store, "_thread", None)):
-                    self._item_memo = memo
-                    if guard:
-                        specs._observed_declarations = memo.declarations if memo else {}
+                    return False
+                if result.get("skipped"):
+                    self._index_dirty = True
+                self._item_memo = memo
+                if guard:
+                    specs._observed_declarations = memo.declarations if memo else {}
                 log.info("work index phase=work_observation_apply duration_s=%.6f", time.monotonic() - started)
             except BaseException:
                 self._index_dirty = True
                 raise
             if sweep:
                 self._last_sweep = time.monotonic()
+            return True
 
     def start(self, interval_s: float = 60.0) -> None:
         if self._periodic is not None:

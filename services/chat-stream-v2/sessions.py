@@ -1925,7 +1925,10 @@ class Sessions:
                     ids = attendance_ids(source) | {value for value in (effective_assignment(source), target) if value}
                 return await asyncio.wait_for(narrow(ids, view=view), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
             await asyncio.wait_for(refresh(), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
-        except Exception:
+        except Exception as exc:
+            # An explicit rejection must stop the departure. Other read failures keep their warning policy.
+            if isinstance(exc, VerbError) and exc.code == "work_observation_changed":
+                raise
             return False
         return True
 

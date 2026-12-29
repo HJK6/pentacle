@@ -142,7 +142,10 @@ runs. These reads check current folder membership and identity, including
 explicit grants and unresolved close obligations. Admission and the reply
 checkpoint still verify the named documents. A changed spec can require a
 strict identity capture. Missing, conflicting, unsettled or ambiguous input
-and changed goals require the ordinary full refresh.
+and changed goals require the ordinary full refresh. If the writer rejects
+that refresh as stale, the command stops with `work_observation_changed`.
+The next request or scheduled scan can refresh the index once the clock
+catches up.
 
 Each accepted item read advances only its own observation clock. The writer
 orders reads by their start sequence. A late sweep skips newer items and

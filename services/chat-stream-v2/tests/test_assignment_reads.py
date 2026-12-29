@@ -515,3 +515,53 @@ async def test_same_declared_target_edit_requires_a_complete_probe(tmp_path, mon
             assert r.specs._admission_seal.captured_at == seal.captured_at
     finally:
         r.store.stop()
+
+
+@pytest.mark.parametrize('verb', ['close', 'unassign'])
+@pytest.mark.parametrize('future_item', [ITEM, NEXT])
+async def test_stale_full_fallback_keeps_the_only_owner(tmp_path, monkeypatch, verb, future_item):
+    import time
+    from _shared import specs_service
+
+    r = await rig(tmp_path)
+    try:
+        # Only the scanner clock jumps forward for one accepted item read.
+        # The durable row still says completed when the clock returns.
+        with monkeypatch.context() as clock:
+            clock.setattr(specs_service, 'time', SimpleNamespace(time=lambda: time.time() + 10))
+            assert await r.inv.observe_items({future_item}) == {future_item}
+        r.first.rename(tmp_path/'work'/'in_progress'/r.first.name)
+        if future_item == NEXT:
+            r.inv._item_memo = None  # force fallback with an unrelated later timestamp
+
+        outcomes = []
+        apply = r.store.reconcile_work_observations
+        async def record(scan, **kwargs):
+            result = await apply(scan, **kwargs)
+            outcomes.append((scan['candidates'][ITEM][0]['facts']['status'], result['stale_scan']))
+            return result
+        r.store.reconcile_work_observations = record
+        from unittest.mock import Mock
+        refresh = Mock(wraps=r.inv.refresh)
+        monkeypatch.setattr(r.inv, 'refresh', refresh)
+
+        with pytest.raises(VerbError) as refused:
+            await asyncio.wait_for(command(r, verb), 2)
+        assert refused.value.code == 'work_observation_changed'
+        assert outcomes == [('in_progress', True)] and r.inv._index_dirty
+        refresh.assert_not_called()
+        row = await r.store.fetch_session(HOST, r.row['session_name'])
+        assert row['status'] == 'open' and row['assigned_spec_id'] == ITEM and not r.tmux.kills
+
+        # Once time catches up the ordinary full path can prove the actual
+        # last-owner refusal again, without sleeping or resetting the store.
+        with monkeypatch.context() as clock:
+            clock.setattr(specs_service, 'time', SimpleNamespace(time=lambda: time.time() + 20))
+            r.inv._item_memo = None
+            with pytest.raises(VerbError) as active:
+                await asyncio.wait_for(command(r, verb), 2)
+        assert active.value.code == 'work_last_owner'
+        assert outcomes == [('in_progress', True), ('in_progress', False)]
+        assert not r.inv._index_dirty and not r.tmux.kills
+    finally:
+        r.store.stop()
