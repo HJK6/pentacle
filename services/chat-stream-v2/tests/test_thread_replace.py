@@ -21,7 +21,7 @@ from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_account_handoff import PromptPane, named_accounts
 from test_thread_direct import install_transcript, native_event
 from test_thread_plus_manual import die, seat, show
-from test_thread_record import rpc
+from test_thread_record import opened, rpc
 from test_thread_registry import command
 from test_thread_spawn import HOST, SPAWN, SpawnCtl, _native_machine, choice, clients, enable, operator, prepare
 from test_thread_turns import reuse_name, says
@@ -708,6 +708,37 @@ def test_a_restart_in_any_state_finishes_the_one_decision(tmp_path, monkeypatch,
         await one_delivery(h, tid, winner, [other], {})
         assert (await send(client, tid))["dispatch_id"] == saved["dispatch_id"]
 
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_chat_the_desk_registered_passes_to_the_new_agent(tmp_path, monkeypatch):
+    """What the operator writes in it is a message of the thread again. The former Chat keeps what it received."""
+    async def body(h, client, pane, filing, tid, lead):
+        async def change(thread, agent, key, wanted):
+            assert "error_code" not in await ask(client, thread, agent, key=key, target=wanted)
+            await reach(h, thread, "confirming")
+            fresh = await successor(h, thread)
+            await pane.reply()
+            await reach(h, thread, "complete")
+            return fresh
+        # The Plus Chat of a thread stays with its first agent, so the next one is free for a Chat of the desk.
+        agent = await change(tid, lead, "first", another())
+        assert "chat" not in await show(client, tid)
+        await command(h, "lead.clear", tid, caller=seat(h, SEAT_A))
+        thread = await opened(h, "Of the desk")
+        await command(h, "lead.set", thread, stream=agent["stream_id"], caller=seat(h, SEAT_A))
+        assert (await show(client, thread))["chat"] == agent
+        await talk(h, client, filing, agent, "Before the change", "Answered")
+
+        fresh = await change(thread, agent, "second", target())
+        assert (await show(client, thread))["chat"] == fresh != agent
+        await client.rpc("send", to_stream_id=fresh["stream_id"], request_id="new", text="After the change")
+        await filing.tick()
+        assert "Before the change" in await reads(h, thread, fresh)
+        # Nobody has answered it when the desk finishes, so it is on the desk's list.
+        assert (await rpc(h, "thread.finish", seat(h, SEAT_A), thread_id=thread, reason="Done"))["state"] == "finished"
+        left = (await h.composite.owed.request("list", {}, seat(h, SEAT_A)))["items"]
+        assert [item for item in left if "new" in item["source_ids"]], left
     journey(tmp_path, monkeypatch, body)
 
 

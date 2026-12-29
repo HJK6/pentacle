@@ -738,6 +738,10 @@ def _settle(conn, row):
             import thread_chat
             import thread_lifecycle
             thread_chat.file_replaced(conn, row["thread_id"])
+            # A Chat the desk registered goes to the new agent. One the operator opened stays with its first agent.
+            if desk := conn.execute("SELECT t.stream_id FROM v2_threads t JOIN v2_thread_chats c USING(thread_id) WHERE c.spawn_key=?",
+                                    (thread_chat.DESK_CHAT + row["thread_id"],)).fetchone():
+                thread_chat.register_lead(conn, dict(thread_id=row["thread_id"], state="open", lead=lead, stream_id=desk[0]))
             _notify(conn, row, tuple(successor.values()), "yours",
                     f"Thread {row['thread_id']} is yours now. Continue from the handoff. Waiting messages follow this one. "
                     f"Read the whole conversation with {_whole(row['thread_id'])} "

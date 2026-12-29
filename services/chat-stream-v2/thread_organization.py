@@ -453,9 +453,9 @@ def _registered_route_operator(ledger, route):
             and _registered_operator(ledger, route["actor_stream_id"]))
 
 
-def told_here(conn, ledger, reference, actor, thread_id):
-    """Whether this is a verified message of the operator in this very thread, and their last word on it. A word in
-    another thread closes nothing here, and neither does one that they or the desk have taken back since."""
+def require_told_here(conn, ledger, reference, actor, thread_id):
+    """Only a verified message of the operator in this very thread, and only their last word on it. A word in another
+    thread closes nothing here, and neither does one that they or the desk have taken back since."""
     import thread_status
 
     entry = tags.resolve(conn, "direct_message", reference)
@@ -463,14 +463,26 @@ def told_here(conn, ledger, reference, actor, thread_id):
         "thread:" + source for source in registry.thread_source_ids(conn, thread_id)))]
     if entry and entry.author == "operator":
         subjects.append(entry.subject)
-    return bool(_operator_reference(conn, ledger, reference, actor, thread_id=thread_id)) and any(
-        thread_status.resolve_source(conn, ledger, thread_id, actor, subject) and _latest(conn, thread_id, subject)
-        for subject in subjects)
+    denied = "thread_cleanup_unauthorized"
+    if _operator_reference(conn, ledger, reference, actor, thread_id=thread_id):
+        for subject in subjects:
+            if thread_status.resolve_source(conn, ledger, thread_id, actor, subject):
+                if (why := _overtaken(conn, thread_id, subject)) is None:
+                    return
+                denied = f"thread_cleanup_unauthorized: {why}"
+    raise ValueError(denied)
 
 
-def _latest(conn, thread_id, subject):
-    """Nothing the operator wrote here and no word against finishing came after this message, in the order the service
-    received them. A message without a receipt has no place in that order, so its own second already counts as later."""
+#: What the agent reads when the message that it names is not, or not for certain, the operator's last word.
+FRESH = "Ask the operator again and name the new message."
+BEFORE = "That message is from before the last update of the service, so nobody can tell which word came last. " + FRESH
+AFTER = "Something was said or decided about this thread after that message, or may have been. " + FRESH
+
+
+def _overtaken(conn, thread_id, subject):
+    """None if nothing the operator wrote here and no word against finishing came after this message, in the order the
+    service received them, or else what the agent reads. A message without a receipt has no place in that order, so its
+    own second already counts as later."""
     from thread_native import chat_input
 
     sources = registry.thread_source_ids(conn, thread_id)
@@ -478,18 +490,22 @@ def _latest(conn, thread_id, subject):
     sent = f"SELECT input_request_id FROM {tags.ROUTE_TABLE} WHERE stream_id={{}} AND input_identity={{}}"
     route = conn.execute(sent.format("?", "?"), subject[1:]).fetchone()
     receipt = tags.receipt_rows(conn, route[0] if route else subject[2], subject[1]).fetchone()
-    if not receipt or receipt["receipt_rowid"] <= registry.lifecycle.spoken_against(conn, sources):
-        return False
+    if not receipt:
+        return AFTER
+    if receipt["receipt_rowid"] <= registry.lifecycle.spoken_against(conn, []):
+        return BEFORE
+    if receipt["receipt_rowid"] <= registry.lifecycle.spoken_against(conn, sources):
+        return AFTER
     if any(place > receipt["receipt_rowid"] for _, _, place, _ in chat_input(conn, sources)):
-        return False
-    return not conn.execute(f"""SELECT 1 FROM v2_thread_tags t LEFT JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)
+        return AFTER
+    return AFTER if conn.execute(f"""SELECT 1 FROM v2_thread_tags t LEFT JOIN v2_thread_entries e USING(subject_kind,subject_stream,subject_id)
         WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(:sources)) AND t.retired_at IS NULL
         AND t.subject_kind IN ('operator_message','direct_message') AND coalesce(e.author,'operator')='operator'
         AND (t.subject_stream,t.subject_id)<>(:stream,:key)
         AND coalesce((SELECT min(r.rowid) FROM {tags.RECEIPT_TABLE} r WHERE r.to_stream_id=t.subject_stream
                       AND r.request_id=coalesce(({sent.format("t.subject_stream", "t.subject_id")}),t.subject_id))>:place, {tags.second('e.happened_at')}>={tags.second(':at')}, 1) LIMIT 1""",
         dict(sources=json.dumps(sources), stream=subject[1], key=subject[2], place=receipt["receipt_rowid"],
-             at=receipt["created_at"])).fetchone()
+             at=receipt["created_at"])).fetchone() else None
 
 
 def _operator_reference(conn, ledger, reference, actor, *, thread_id=None, registered=False):

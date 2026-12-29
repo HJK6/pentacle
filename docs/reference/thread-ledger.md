@@ -327,9 +327,9 @@ the card that asks to close it, and an operator's order to change the agent, als
 when that change fails. A Delete, an approval or an
 instruction to the lead from before is refused, even if it arrives later.
 Merging the thread, undoing a merge and reopening it end them too, for both
-threads, and so does the operator's order to defer it. The end of a hold brings
-nothing back. An answer to a question or comments on a report are part of the
-work and end nothing.
+threads, and so does the operator's order to defer it or their approval when the
+desk proposes that. The end of a hold brings nothing back. An answer to a
+question or comments on a report are part of the work and end nothing.
 
 When the order is not certain, the thread stays open and needs a new request.
 That holds for a message in an agent's chat in the same second as a change of the
@@ -965,7 +965,9 @@ hidden or private lead leads without a Chat. Repeat the command once the seat
 is visible. When the desk replaces a lead, the new lead's Chat takes over in
 the same step. The former Chat keeps the messages it received before that:
 they are filed on the thread, stay in its history and hold it open until they
-are answered. An operator's Plus Chat keeps its registration.
+are answered. The same happens when a thread changes its agent with `thread
+replace`, if the desk had registered the former Chat. An operator's Plus Chat
+keeps its registration.
 
 An assignment by the operator registers nothing. In that case, to open an
 existing visible Chat from an ordinary thread on request, the current desk
@@ -2399,7 +2401,9 @@ and what the agent writes afterwards answers none of them. The same request
 with other words or other messages is refused with `thread_request_conflict`.
 One message of the operator closes a thread once, with or without a request ID,
 and only as long as it is their [last word](#finish-a-thread) on the thread. After
-a newer one it is refused with `thread_cleanup_unauthorized`. An agent that is refused when it closes itself reads this command.
+a newer one it is refused with `thread_cleanup_unauthorized`, and the agent reads that something was said after that
+message or that it is from before the last update, and that it needs a new one. An agent that is refused when it
+closes itself reads this command.
 
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine
