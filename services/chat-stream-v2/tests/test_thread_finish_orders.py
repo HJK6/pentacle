@@ -277,13 +277,17 @@ class World:
         now = datetime.fromtimestamp(self.clock, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         for name, value in {"time-of-letter": now, "Main letter": words, "letter": key}.items():
             text = text.replace(name, value)
-        route, receipt = json.loads(text)
+        route, receipt, event = json.loads(text)
+        # Allocate in this branch. The template's event ID comes from a different database.
+        event.pop("event_id")
+        event["event_key"] = hashlib.sha256(event["event_json"].encode()).hexdigest()
+        route["event_id"] = self.insert("session_event_tail", event)
         self.insert(tags.ROUTE_TABLE, route)
         self.insert(tags.RECEIPT_TABLE, receipt)
         tags.file_classification(self.conn, self.stream, {key: dict(tags=["thread:" + self.t])}, *self.desk, ledger=self.l)
 
     def insert(self, table, row):
-        self.sql(f"INSERT INTO {table}({','.join(row)}) VALUES ({','.join('?' * len(row))})", *row.values())
+        return self.sql(f"INSERT INTO {table}({','.join(row)}) VALUES ({','.join('?' * len(row))})", *row.values()).lastrowid
 
     def file(self):
         for stream, key in self.unfiled:
@@ -485,10 +489,12 @@ class Model:
 
     # -- the operator's words and other changes
 
-    def hear(self, *, close=None):
+    def hear(self, *, message=False, close=None):
         """A later word of the operator. Whatever was said before it closes nothing any more."""
         self.version += 1
         self.heard, self.lost, self.consent = True, (), close
+        if message or close:  # A new message releases the hold. Only an explicit close grants consent.
+            self.held = ""
 
     def hold(self, kind):
         self.hear()
@@ -705,10 +711,10 @@ async def step(w, m, e, key):
         await w.call(frame)
         m.log += (Request(frame),)
         m.inputs += ("later-" + key,)
-        m.hear()
+        m.hear(message=True)
     elif e == "b":
         w.tell_desk("later-" + key, "One more question")
-        m.hear()
+        m.hear(message=True)
     elif e in ("c", "z"):
         m.word, m.unused, m.unheard = "input-" + key, True, bool(m.swap)
         if e == "c":
@@ -725,7 +731,7 @@ async def step(w, m, e, key):
         if m.served == m.lead:
             m.inputs += ("later-" + key,)
             m.chat = True
-        m.hear()
+        m.hear(message=e == "n" and m.served == m.lead)
     elif e in ("S", "s"):
         frame = e, dict(thread_id=w.t, request_id=key, target=another(), prompt="Look again at " + key)
         await w.call(frame)
@@ -836,6 +842,9 @@ async def step(w, m, e, key):
         w.unfiled = late
         w.file()
         w.unfiled = rest
+        if e not in ("H", "T", "K") and any(identity in m.inputs for _, identity in late):
+            # Filing a delayed chat message releases only a hold older than its admission.
+            m.held = ""
     m.lag = bool(w.unfiled)
     return m, result
 
@@ -1024,7 +1033,8 @@ async def world(fix, start, monkeypatch):
         route = dict(source.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity='letter'",
                                     (h.composite.config.stream_id,)).fetchone())
         receipt = dict(source.execute(f"SELECT * FROM {tags.RECEIPT_TABLE} WHERE request_id='letter-sent'").fetchone())
-        text = json.dumps([route, receipt])
+        event = dict(source.execute("SELECT * FROM session_event_tail WHERE event_id=?", (route["event_id"],)).fetchone())
+        text = json.dumps([route, receipt, event])
         for name, value in {route["route_id"]: "route-of-letter", route["dispatch_id"] or "-none-": "dispatch-of-letter",
                             receipt["receipt_id"]: "receipt-of-letter", receipt["created_at"]: "time-of-letter"}.items():
             text = text.replace(name, value)
@@ -1077,6 +1087,29 @@ async def world(fix, start, monkeypatch):
         # The update changes every thread once, so no frame of before fits any more. No card or message of before closes either.
         model.consent, model.version, model.stale = None, 1, True
     return w, model
+
+
+@pytest.mark.parametrize("order", ["H n D", "K N D"])
+def test_printed_finish_after_a_message_releases_a_hold(tmp_path, monkeypatch, order):
+    from sessions import VerbError
+    from test_thread_task_commands import lines, run
+
+    async def scenario(fix):
+        w, model = await world(fix, "thread", monkeypatch)
+        hold, message, _ = order.split()
+        model, _ = await step(w, model, hold, "hold")
+        assert snapshot(w).held
+        staffing.require_task(w.conn, w.t, staffing.LOSS)
+        [finish] = [line for task in staffing.due(w.conn, w.l, SEAT_A) if task["thread_id"] == w.t
+                    for line in lines(task["text"], "finish")]
+        await step(w, model, message, "new")
+        after = snapshot(w)
+        assert not after.held and after.state == "open" and not after.slot
+        with pytest.raises(VerbError, match=CONFLICT):
+            await run(SimpleNamespace(ledger=w.l, gen=fix.h.gen), monkeypatch, finish)
+        assert snapshot(w) == after
+
+    case(tmp_path, monkeypatch, scenario, lead=False)
 
 
 #: Longer orders that the complete run of three cannot reach. Each of them was once wrong, in the service or in the model.
