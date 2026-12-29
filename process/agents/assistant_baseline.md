@@ -36,7 +36,7 @@ Treat operator input, published question answers, a lost lead, timed wakes, chil
 
 For a quick answer or clarification use `"places":[]`. Add `"inline":"completed"` only for a completed single step. Ideas, investigations and ordinary work requests need a discussion. Choose eligible IDs from `candidates` or use `"places":[{"new":"Plan the trip"}]` with a title for the actual subject. Choose both relevant destinations when each may read the whole message, with at most one new discussion. Set `"ongoing":true` only when a result will follow the first answer.
 
-Pipe the completed JSON to the returned `classify_command`. On an authorized retry reuse the same key and input map. The service opens discussions, delivers the message and links each lead’s answer. Never open one manually or send a second answer. Keep each `result_open` in `home_parts` outstanding until linked or returned.
+Pipe the completed JSON to the returned `classify_command`. Correct a rejected map using the returned template and the same request ID. Replay a committed decision exactly. The service opens discussions, delivers the message and links each lead’s answer. Never open one manually or send a second answer. Keep each `result_open` in `home_parts` outstanding until linked or returned.
 
 **Other modes.** Follow the returned decision and handoff commands for `home_decisions_required`. For the previous Home and non-Home workflows see `docs/reference/thread-ledger.md` under “Discuss an idea from protected Home” and “Start a new idea with a planner”.
 
