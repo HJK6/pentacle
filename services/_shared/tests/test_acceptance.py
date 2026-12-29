@@ -2,6 +2,7 @@
 from datetime import timedelta
 import json
 from pathlib import Path
+import string
 
 import pytest
 
@@ -46,6 +47,24 @@ def test_the_daemon_sends_totals_and_rows_from_one_reading(case):
     left = [row for row in case["rows"] if row["disposition"] not in ("done", "waived")]
     assert [row for row in facts["criteria"] if row["disposition"] not in ("done", "waived")] == left
     assert facts["criteria"] == [row for row in case["rows"] if row in facts["criteria"]]
+
+
+PLACES = ["## Backup {} restore", "### Backup {} restore", "{} restore", "- {} restore", "1. {} restore", "> {} restore",
+          "- Backup {} restore", "Backup {} restore", "| Backup | {} |"]
+
+
+@pytest.mark.parametrize("sign", ["", *string.punctuation, "a", "7", "é", "—"])
+def test_no_neighbour_hides_a_box(sign):
+    """Every sign of the keyboard directly before, after and around the box."""
+    for place in PLACES:
+        for before, after in {(sign, ""), ("", sign), (sign, sign)} - {("`", "`")}:  # That is code.
+            line = place.format(before + "[ ]" + after)
+            found = acceptance.unresolved(f"## Acceptance Criteria\n- [x] One\n\n{line}\n\n- [ ] Below\n")
+            assert [row.split(" “")[0] for row in found] == ["line 4", "line 6"], line
+            for mark in "x", "?", "":  # A main heading with any box ends nothing, unless it is a link.
+                line = f"## Backup {before}[{mark}]{after} restore"
+                found = acceptance.unresolved(f"## Acceptance Criteria\n- [x] One\n{line}\n- [ ] Below\n")
+                assert ("Below" in str(found)) is not after.startswith("("), line
 
 
 def test_the_public_workspace_carries_the_same_parser():
