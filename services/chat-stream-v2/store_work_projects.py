@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from _shared.atlas_names import PROJECT_MIN_OPEN_LANES
 from _shared.lane_icons import require_icon
 from _shared.work_goals import derive_lane_id
 from store_routing import _assistant_actor_conn
@@ -41,9 +42,6 @@ def project_rows_conn(conn, include_removed=False):
     return [_row(row) for row in conn.execute(
         'SELECT * FROM v2_work_projects ' + ('' if include_removed else 'WHERE removed_at IS NULL ') +
         'ORDER BY created_at, project_id')]
-
-
-PROJECT_MIN_OPEN_LANES = 2
 
 
 def counted_projects_conn(conn, include_removed=False):

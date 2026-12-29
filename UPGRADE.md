@@ -281,6 +281,7 @@ could not run or a checklist helper refused. Unexpected internal errors exit
 `bin/pentacle doctor --json` when requesting help; its fixed findings omit
 credentials, environment values, URLs and personal names. Keep raw config,
 tokens, plan files, launchers and provider transcripts private.
+Doctor lists long Atlas names in the terminal and shows only counts by kind in JSON.
 
 ## Managed Web
 
