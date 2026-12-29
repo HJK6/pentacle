@@ -71,7 +71,9 @@ agent-orch thread-ledger setting set thread.delivery.lead.mode on
 agent-orch thread-ledger setting set thread.lead.publish.mode reply
 ```
 
-Check which planner the assistant will request.
+Without a saved [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner),
+the service looks for a local Claude launcher first, then Codex with Astra.
+Check the selected profile and make sure that provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner

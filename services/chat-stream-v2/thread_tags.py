@@ -284,6 +284,26 @@ def setting_value(name, value):
     raise ValueError("thread_setting_invalid")
 
 
+def _planner_default():
+    """Use an installed local launcher and an advertised fresh model. Spawn owns account selection."""
+    import shutil
+    from _shared.spawn_profiles import catalog
+    from launch import _shell_executable
+    from machines import load_machines
+
+    local = next((m for m in load_machines() if m.is_local), None)
+    if local:
+        available = catalog()["available_models"]
+        for choice in (DEFAULTS[PLANNER], "codex/gpt-6.3-astra/high"):
+            provider, model, effort = choice.split("/")
+            if effort not in available.get(provider, {}).get(model, {}).get("efforts", ()):
+                continue
+            if shutil.which(_shell_executable(getattr(local, provider + "_bin"))):
+                return choice
+    # Preserve the original first-use guidance when neither launcher is ready.
+    return DEFAULTS[PLANNER]
+
+
 def setting(conn, name):
     if not isinstance(name, str) or name not in DEFAULTS:
         raise ValueError("thread_setting_invalid")
@@ -296,7 +316,7 @@ def setting(conn, name):
         except ValueError:
             # A damaged choice must never opt the operator in.
             return "off" if DEFAULTS[name] == "on" else DEFAULTS[name]
-    return DEFAULTS[name]
+    return _planner_default() if name == PLANNER else DEFAULTS[name]
 
 
 def require_legacy_writer(conn):

@@ -1248,7 +1248,11 @@ agent-orch thread-ledger setting get thread.new_idea.planner
 agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable-5-2/high
 ```
 
-The default is `claude/claude-fable-5-2/high`. Use
+Without a saved choice the service checks the local machine for an executable
+launcher and an advertised model. It prefers `claude/claude-fable-5-2/high`,
+then `codex/gpt-6.3-astra/high`. If neither is available, the setting still
+shows the original Claude default. Set up a supported provider before starting.
+This check does not sign in, choose an account or retry a failed launch. Use
 `provider/model/effort` or `provider/model/effort/account` with no blank
 fields. A write checks the host's fresh spawn catalog. A malformed or
 retired choice returns `thread_setting_invalid` and leaves the value intact.

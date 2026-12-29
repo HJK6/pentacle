@@ -308,19 +308,29 @@ def test_desk_off_retires_a_marked_home_decision(tmp_path, monkeypatch, mode):
     home(tmp_path, monkeypatch, journey)
 
 
-@pytest.mark.parametrize("route", [None, CODEX])
+@pytest.mark.parametrize("route", [None, CODEX, "codex-only"])
 def test_claim_race_and_delayed_filing(tmp_path, monkeypatch, route):
-    """Exercise the launch boundary with the default Claude and a configured Codex planner."""
+    """Exercise both installation defaults and a stored Codex choice."""
     import home_discussion as discussion
     from test_thread_direct import native_event
 
     async def journey(h, desk, dispatch, classify, publish):
+        if route != CODEX:
+            import machines
+            claude = str(tmp_path / "absent") if route == "codex-only" else "/bin/echo"
+            local = machines.MachineConfig("local", None, claude_bin=claude, codex_bin="/bin/echo")
+            monkeypatch.setattr(machines, "load_machines", lambda: (local,))
+            if route == "codex-only":
+                h.planner_provider = "codex"
         pane = planner(h, tmp_path, monkeypatch)
         open_one = await seeded_start(h, dispatch, classify, publish)
         launch = h.server._on_spawn
         competing = []
 
         async def race(msg):
+            if route == "codex-only":
+                assert (msg["provider"], msg["model"], msg["effort"]) == tuple(CODEX.split("/"))
+                assert not msg.get("account")
             with pytest.raises(ValueError, match="delivery_unconfirmed"):
                 await open_one("competing")
             competing.append(msg["idempotency_key"])
@@ -368,7 +378,7 @@ def test_claim_race_and_delayed_filing(tmp_path, monkeypatch, route):
             assert [r["subject_kind"] for r in page["entries"]].count("direct_message") == 2
             assert not await input_row(h, "public-followup")
 
-    home(tmp_path, monkeypatch, journey, planner_route=route)
+    home(tmp_path, monkeypatch, journey, planner_route=None if route == "codex-only" else route)
 
 
 @pytest.mark.parametrize("break_at", ["not_started", "claim", "spawn", "off"])
