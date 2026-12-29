@@ -489,6 +489,10 @@ class WorkIndexStoreMixin:
         await self.submit(mark)
 
     async def observe_work_items(self, scan, *, order, full_read, settle_s, current):
+        return await self.reconcile_work_observations(
+            scan, settle_s=settle_s, sweep=False, targeted=(order, full_read, current))
+
+    def _item_observation_writer(self, scan, settle_s, order, full_read, current):
         """Apply only fresh, already indexed rows under unchanged goal membership."""
         from work_owed import reconcile_dispositions_conn
         now = scan["scanned_at"]
@@ -542,10 +546,13 @@ class WorkIndexStoreMixin:
             finally:
                 if conn.in_transaction:
                     conn.rollback()
-        return await self.submit(apply)
+        return apply
 
-    async def reconcile_work_observations(self, scan: dict, *, settle_s: float, sweep: bool) -> dict:
-        """A serialized snapshot + history commit; membership is read in this transaction."""
+    async def reconcile_work_observations(self, scan: dict, *, settle_s: float, sweep: bool,
+                                          targeted=None) -> dict | str:
+        """Serialize both kinds of observation on the same work index writer."""
+        if targeted is not None:
+            return await self.submit(self._item_observation_writer(scan, settle_s, *targeted))
         order = scan.get("_read_order") or observation_order()
         now = float(scan["scanned_at"])
         fault = self._work_index_fault

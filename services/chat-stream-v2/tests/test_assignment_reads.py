@@ -89,8 +89,10 @@ async def test_late_scan_cannot_undo_newer_observation(tmp_path):
         started, release = asyncio.Event(), asyncio.Event()
         reconcile = r.store.reconcile_work_observations
         async def held(*a, **kw):
-            started.set()
-            await release.wait()
+            # Hold the full sweep only. Item reads now use the same writer.
+            if kw.get("targeted") is None:
+                started.set()
+                await release.wait()
             return await reconcile(*a, **kw)
         r.store.reconcile_work_observations = held
         full = asyncio.create_task(r.inv.reconcile_index(force_scan=True))
@@ -538,7 +540,8 @@ async def test_stale_full_fallback_keeps_the_only_owner(tmp_path, monkeypatch, v
         apply = r.store.reconcile_work_observations
         async def record(scan, **kwargs):
             result = await apply(scan, **kwargs)
-            outcomes.append((scan['candidates'][ITEM][0]['facts']['status'], result['stale_scan']))
+            if kwargs.get('targeted') is None:
+                outcomes.append((scan['candidates'][ITEM][0]['facts']['status'], result['stale_scan']))
             return result
         r.store.reconcile_work_observations = record
         from unittest.mock import Mock
