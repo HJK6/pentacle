@@ -843,8 +843,6 @@ def build_launch(
                 "--session-id", session_id, "--chat-id", native["chat_id"],
                 "--transcript", jsonl_path, "--cwd", native["cwd"], "--model", binding["model"],
                 "--cli-version", native["cli_version"], "--plan", plan_name]
-        if operator_facing and not resumed:
-            argv += ["--setup", VISIBLE_SESSION_METADATA_INSTRUCTION]
         command = (f"cd {shlex.quote(native['cwd'])} && "
                    + agent_orch_path_export(machine, provider_bin=native["agent"])
                    + stream_env_assignments(machine, tmux_session, stream_token_file)

@@ -94,18 +94,6 @@ def test_admission_and_launch_identity(tmp_path, fake_agent):
     assert ' exec ' in p.command
 
 
-def test_a_visible_session_gets_the_launch_text_and_a_hidden_or_resumed_one_does_not(tmp_path, fake_agent):
-    machine = launch.local_machine('local', cwd=str(tmp_path), cursor_agent_bin=str(fake_agent))
-    said = launch.VISIBLE_SESSION_METADATA_INSTRUCTION
-    assert 'make sure your work item is in progress and assigned to you' in said
-    visible = plan(machine, operator_facing=True)
-    words = shlex.split(visible.command)
-    assert words[words.index('--setup') + 1] == said
-    assert '--setup' not in plan(machine).command
-    resumed = {'cwd': str(tmp_path), 'chat_id': visible.cursor_binding['chat_id']}
-    assert '--setup' not in plan(machine, operator_facing=True, cursor_resume=resumed).command
-
-
 @pytest.mark.parametrize('state,code', [({'signed_in':False},'cursor_not_authenticated'),({'status':'bad'},'cursor_status_unreadable'),
     ({'status':'missing'},'cursor_status_unreadable'),({'status':'exit'},'cursor_status_unreadable'),
     ({'create':'bad'},'cursor_chat_create_failed'),({'version':'bad'},'cursor_version_mismatch')],
@@ -334,14 +322,14 @@ def test_cursor_turn_times_come_from_the_transcript():
 
 
 class Pane:
-    def __init__(self,tmp_path,fake_agent,socket,*,retain_shell=False,setup=''):
+    def __init__(self,tmp_path,fake_agent,socket,*,retain_shell=False):
         self.socket=socket
         self.calls=tmp_path/'stub-state'/'calls.jsonl'
         self.path=tmp_path/'.cursor/sessions'/f'{SID}.jsonl'
         self.args=[launch.cursor_python_executable(),str(Path(launch.__file__).with_name('cursor_repl.py')),
             '--agent',str(fake_agent),'--session-id',SID,'--chat-id',CHAT,
             '--transcript',str(self.path),'--cwd',str(tmp_path),'--model','auto',
-            '--cli-version','2026.10.22-27dcf5f',*(['--setup',setup] if setup else [])]
+            '--cli-version','2026.10.22-27dcf5f']
         self.command='CURSOR_STUB_DIR='+shlex.quote(str(self.calls.parent))+' exec '+shlex.join(self.args)
         self.run('new-session','-d','-x','240','-y','60','-s','cursor','sleep 300')
         self.run('set-option','-g','remain-on-exit','on')
@@ -637,19 +625,6 @@ def test_cursor_turn_without_an_echo_still_records_its_message(tmp_path,case,scr
     finally:pane.close()
     assert [(e['kind'],e['text'] if e['kind']=='USER' else e['raw']['subtype']) for e in events]==[
         *(('USER',text) for text in users),('SYSTEM',end)]
-
-
-def test_cursor_reads_the_launch_text_once_and_the_chat_never_shows_it(tmp_path,fake_agent):
-    pane=Pane(tmp_path,fake_agent,Path('/tmp')/('cursor-'+uuid.uuid4().hex+'.sock'),setup='Setup words.')
-    try:
-        for i,message in enumerate(['first','second'],1):
-            baseline=pane.capture();pane.paste(message)
-            pane.wait(lambda:len(pane.receipts())==i and cursor_prompt_ready(pane.capture()))
-            assert submission_proven_after(pane.capture(),baseline,message,'cursor')
-        shown=pane.capture();events=normalized(pane.records())
-    finally:pane.close()
-    assert [turn['prompt'] for turn in pane.receipts()]==['Setup words.\n\nfirst','second']
-    assert [e['text'] for e in events if e['kind']=='USER']==['first','second'] and 'Setup words' not in shown
 
 
 def test_cursor_turn_with_a_result_but_no_echo_records_its_message_before_the_answer(tmp_path):
