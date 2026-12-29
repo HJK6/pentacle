@@ -199,21 +199,23 @@ def test_remote_batch_retries_native_input_as_a_unit(mixed):
     from test_event_push import _ev, _push, _sink
 
     async def body(store):
-        await store.open_session("hostc", "v2-abc", visibility="visible", provider="claude", pane_pid="4271")
+        host, session = "archive-peer", "v2-abc"
+        stream_id = f"{host}:{session}"
+        await store.open_session(host, session, visibility="visible", provider="claude", pane_pid="4271")
         await assemble_retention(store, cfg()).run_pass()
         ep, frames, _ = _sink(store)
         kinds = ["ASSIST_TEXT", "USER" if mixed else "ASSIST_TEXT", "ASSIST_TEXT"]
-        batch = [dict(_ev(f"id-{i}", f"fixture {i}"), kind=kind) for i, kind in enumerate(kinds)]
+        batch = [dict(_ev(f"id-{i}", f"fixture {i}", stream_id=stream_id), kind=kind) for i, kind in enumerate(kinds)]
 
         async def push():
-            return await ep.handle_push(_push(ep, batch))
+            return await ep.handle_push(_push(ep, batch, host=host))
 
         restore = _without(_archive_of(store), "missing")
         try:
             first = await push()
             if mixed:
                 assert first["error"] == "ingest_failed"
-                assert not frames and not await store.fetch_session_event_tail("hostc:v2-abc", limit=100)
+                assert not frames and not await store.fetch_session_event_tail(stream_id, limit=100)
             else:
                 assert first["type"] == "event.push.ok", first
                 assert first["inserted"] == len(batch)
