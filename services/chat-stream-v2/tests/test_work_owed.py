@@ -325,6 +325,7 @@ def test_digest_uses_post_reconcile_debt_and_relevance_projection(monkeypatch):
             first = match_message_envelope((await notices(store))[0]["body"])
             assert first["owed_dispositions"] == await store.work_owed(root_binding=binding)
             work = await store.work_unattended(now=105)
+            assert work.pop("assignment_gaps") == {"available": False, "agents": []}
             assert first["unattended_work"] == {k: v for k, v in work.items() if k != "omitted"}
             assert work["count"] == 1 and work["omitted_count"] == 0
             await observe(store, "backlog", "settled", 106)

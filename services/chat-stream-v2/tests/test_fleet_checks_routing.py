@@ -341,3 +341,14 @@ def test_an_expected_wait_never_holds_coverage_of_working_items(tmp_path, case):
         await settle(feature, clock)
         assert len(await notices(h)) == 1
     run(tmp_path, body)
+
+
+@pytest.mark.parametrize("assignment", [SPEC, OTHER])
+def test_assigned_planner_covers_only_its_current_item(tmp_path, assignment):
+    async def body(h):
+        feature, clock = await start(h)
+        await closed_lane_lead(h)
+        await seat(h, "thread-planner", role="planner", specs=[SPEC] if assignment == SPEC else [OTHER, SPEC])
+        await settle(feature, clock)
+        assert len(await notices(h)) == int(assignment != SPEC)
+    run(tmp_path, body)

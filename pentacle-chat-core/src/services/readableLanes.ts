@@ -84,12 +84,12 @@ export function readableDots(lane: WorkLane, road = readableRoad(lane, { legacy:
   return { dots: def ? [...dots, readableDot(def)] : dots, more: 0 };
 }
 
-/** Lane class, first match wins. `working` is the app's live-seat signal for the lane. */
+/** Only older inventories without lane activity need live seats or goal letters to infer work. */
 export function readableLaneClass(lane: WorkLane, working = false): LaneClass {
   if (lane.parked) return 'parked';
   if (lane.state === 'paused') return 'paused';
   if (lane.activity === 'working') return 'working';
-  if (working || /w/.test(`${lane.goal_classes ?? ''}${lane.goal_road ?? ''}`)) return 'working';
+  if (lane.activity == null && (working || /w/.test(`${lane.goal_classes ?? ''}${lane.goal_road ?? ''}`))) return 'working';
   if (lane.goal_counts) return lane.goal_counts[0] > 0 ? 'moving' : 'idle';
   if (lane.goal_classes || lane.goal_road) return /m/.test(`${lane.goal_classes ?? ''}${lane.goal_road ?? ''}`) ? 'moving' : 'idle';
   return readableRoad(lane, { legacy: true }).some(stop => stop.goalClass === 'moving') ? 'moving' : 'idle';

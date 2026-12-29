@@ -107,7 +107,7 @@ def members_working(lane: dict[str, Any], sessions: list[dict[str, Any]] | None 
     return bool(working_spec_ids(lane, sessions))
 
 
-def working_spec_ids(lane: dict[str, Any], sessions: list[dict[str, Any]]) -> set[str]:
+def working_spec_ids(lane: dict[str, Any], sessions: list[dict[str, Any]], *, executing=None) -> set[str]:
     """Members with a working effectively assigned seat."""
     from store_specs import effective_assignment
     # Residual execution on terminal/unresolved work stays observable. It grants
@@ -115,7 +115,9 @@ def working_spec_ids(lane: dict[str, Any], sessions: list[dict[str, Any]]) -> se
     members = {member["spec_id"] for member in lane.get("_members") or []}
     external = {row["spec_id"] for row in (lane.get("_external_packets") or {}).get("packets", [])
                 if row["state"] == "working"}
-    return ({effective_assignment(row) for row in sessions if seat_working(row, descendants=False)} | external) & members
+    active = (set(executing.values()) if executing is not None else
+              {effective_assignment(row) for row in sessions if seat_working(row, descendants=False)})
+    return (active | external) & members
 
 
 def seat_live(row: dict[str, Any] | None) -> bool:

@@ -81,7 +81,7 @@ class WatchWake:
         self.store, self.sessions, self.clock = store, sessions, clock
         self.root_binding = root_binding
         if outbound is not None:
-            for kind in ("watch", "wake", "wake_urgent", "wake_missed", "report", "reconciler", "tree_idle", "lane_digest"):
+            for kind in ("watch", "wake", "wake_urgent", "wake_missed", "report", "reconciler", "tree_idle", "lane_digest", "assignment_gap"):
                 outbound.register_kind(kind, guard=self.delivery_guard, lock_factory=self.delivery_locks)
 
     def wire_handlers(self):
@@ -172,7 +172,7 @@ class WatchWake:
             yield
 
     async def delivery_guard(self, row):
-        if row.get("kind") in ("tree_idle", "lane_digest"):
+        if row.get("kind") in ("tree_idle", "lane_digest", "assignment_gap"):
             binding = self.root_binding() if callable(self.root_binding) else None
             metadata = row.get("metadata")
             if isinstance(metadata, str):
@@ -188,7 +188,7 @@ class WatchWake:
                         or target.get('session_generation') != metadata.get('root_generation')):
                     return NoticeDecision.defer("subscriber_generation_changed")
                 return None
-            if (metadata or {}).get('front_desk_digest'):
+            if (metadata or {}).get('front_desk_digest') or row["kind"] == "assignment_gap":
                 env = None
             else:
                 env = "PENTACLE_TREE_IDLE_S" if row["kind"] == "tree_idle" else "PENTACLE_LANE_DIGEST_S"

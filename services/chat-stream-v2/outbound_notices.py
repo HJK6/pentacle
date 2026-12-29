@@ -172,6 +172,7 @@ HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminde
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.
 GUARD_FENCES = {NOTICE_KIND_TREE_IDLE: "root_generation", NOTICE_KIND_LANE_DIGEST: "root_generation",
+                "assignment_gap": "root_generation",
                 "account_pool_cap_warning": "recipient_generation",
                 "account_pool_meter_problem": "recipient_generation",
                 "account_pool_meter_recovered": "recipient_generation",
@@ -805,7 +806,7 @@ class OutboundNoticeQueue:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
-            if kind in {"work_item_tracking", "operator_close_children", "agent_stop", "spec_completion_subscription",
+            if kind in {"assignment_gap", "work_item_tracking", "operator_close_children", "agent_stop", "spec_completion_subscription",
                         "thread_delivery", "thread_lead_return", "message_summary_reminder", "thread_review_notice"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN

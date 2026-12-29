@@ -334,6 +334,27 @@ class Snapshot:
             facts["live.reply"] = probe(self)
         return facts
 
+    def assignment_gaps(self):
+        if self.daemon is None:
+            return None
+        env = self.cli_environment()
+        env["PYTHONPATH"] = os.pathsep.join((str(self.root / "services"), str(self.root / "services/agent-orch")))
+        result = d.run([self.python, "-m", "agent_orch.cli", "work", "unattended", "--json", "--timeout", "5"],
+                       cwd=self.root, env=env, timeout=8)
+        if result.returncode:
+            return None
+        try:
+            gaps = json.loads(result.stdout)["unattended_work"]["assignment_gaps"]
+            if (type(gaps["available"]) is bool and isinstance(gaps["agents"], list)
+                    and all(isinstance(row, dict) and isinstance(row.get("stream_id"), str)
+                            and re.fullmatch(r"[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+", row["stream_id"])
+                            and type(row.get("age_s")) is int and row["age_s"] >= 0
+                            and row.get("reason") in ("missing", "ambiguous") for row in gaps["agents"])):
+                return gaps
+        except (KeyError, ValueError, TypeError):
+            pass
+        return None
+
     def atlas_names(self):
         # Isolate the installed client's credentials, dependencies and timeout.
         if self.daemon is None:
@@ -391,6 +412,16 @@ class Snapshot:
 
 def report(snapshot: Snapshot, *, live=False, show_titles=False):
     checks = evaluate(snapshot.facts(live=live), live=live)
+    gaps = snapshot.assignment_gaps()
+    if not gaps or not gaps["available"] or not gaps["agents"]:
+        complete = bool(gaps and gaps["available"])
+        checks.append({"id": "atlas.assignments", "status": "ok" if complete else "skip",
+                       "finding": "Check passed." if complete else "Agent activity could not be fully verified.",
+                       "fix": "", "blocked_by": []})
+    for index, agent in enumerate(gaps["agents"] if gaps else (), 1):
+        checks.append({"id": f"atlas.assignment.{index}", "status": "warn", "blocked_by": [],
+                       "finding": f"{agent['stream_id']} busy for {agent['age_s']}s ({agent['reason']} assignment).",
+                       "fix": "Confirm the agent’s current work item."})
     names = snapshot.atlas_names()
     if not names:
         checks.append({"id": "atlas.names", "status": "skip" if names is None else "ok",

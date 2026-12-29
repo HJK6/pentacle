@@ -23,6 +23,37 @@ class DoctorTest(unittest.TestCase):
     def facts(self):
         return {**{key: "ok" for key, *_ in CHECKS}, "transactions": []}
 
+    def test_busy_agents_without_clear_assignments_are_listed_once_each(self):
+        from pentacle.doctor import report
+        snapshot = object.__new__(Snapshot)
+        snapshot.daemon = None
+        snapshot.identity = {}
+        snapshot.facts = lambda **kwargs: self.facts()
+        snapshot.assignment_gaps = lambda: {"available": True, "agents": [
+            {"stream_id": "fixture:one", "age_s": 186, "reason": "missing"},
+            {"stream_id": "fixture:two", "age_s": 212, "reason": "ambiguous"},
+        ]}
+        rows = [c for c in report(snapshot)["checks"] if c["id"].startswith("atlas.assignment.")]
+        self.assertEqual(len(rows), 2)
+        self.assertIn("fixture:one", rows[0]["finding"])
+        self.assertIn("186", rows[0]["finding"])
+        self.assertIn("ambiguous", rows[1]["finding"])
+        self.assertEqual([r["status"] for r in rows], ["warn", "warn"])
+
+    def test_assignment_probe_uses_installed_client_and_rejects_untrusted_fields(self):
+        snap = Snapshot.__new__(Snapshot)
+        snap.python, snap.root, snap.daemon = sys.executable, Path.cwd(), {}
+        snap.cli_environment = lambda: {}
+        agent = {"stream_id": "fixture:qa", "age_s": 0, "reason": "missing"}
+        reply = unittest.mock.Mock(returncode=0)
+        with patch.object(d, "run", return_value=reply) as run:
+            for change in ({}, {"stream_id": "a:private\ntext"}, {"age_s": -1}, {"reason": "private"}):
+                gaps = {"available": False, "agents": [{**agent, **change}]}
+                reply.stdout = json.dumps({"unattended_work": {"assignment_gaps": gaps}})
+                self.assertEqual(snap.assignment_gaps(), None if change else gaps)
+            self.assertEqual(run.call_args.args[0][2:6], ["agent_orch.cli", "work", "unattended", "--json"])
+            self.assertIn(str(snap.root / "services/agent-orch"), run.call_args.kwargs["env"]["PYTHONPATH"])
+
     def test_every_check_failure_and_dependency_skip(self):
         for failed, *_ in CHECKS:
             if failed == "install.transaction":
@@ -301,6 +332,7 @@ class AtlasNamesTest(unittest.TestCase):
     def test_shared_json_counts_names_by_kind_and_only_terminal_prints_titles(self):
         from pentacle.cli import main
         snap = unittest.mock.Mock(identity={})
+        snap.assignment_gaps.return_value = None
         snap.facts.return_value = {key: 'ok' for key, *_ in CHECKS}
         titles = [['lane', 'A' * 21, 20], ['project', 'B' * 21, 20],
                   ['goal', 'C' * 33, 32], ['goal', 'D' * 34, 32]]
@@ -324,6 +356,7 @@ class AtlasNamesTest(unittest.TestCase):
     def test_warning_lists_only_long_names_and_never_fails_doctor(self):
         from pentacle.doctor import report
         snap = unittest.mock.Mock(identity={})
+        snap.assignment_gaps.return_value = None
         snap.facts.return_value = {key: 'ok' for key, *_ in CHECKS}
         snap.atlas_names.return_value = [['lane', 'A' * 21, 20], ['project', 'B' * 21, 20],
                                          ['goal', 'C' * 33, 32]]
@@ -348,7 +381,9 @@ class AtlasNamesTest(unittest.TestCase):
                 self.assertNotIn('private', json.dumps(result))
                 self.assertEqual(result['summary']['fail'], 0)
                 self.assertIn('atlas.names', [c['id'] for c in result['checks'] if c['status'] == 'skip'])
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual([call.args[0][2] for call in run.call_args_list],
+                             ['agent_orch.cli', '_shared.atlas_names'])
 
     def test_diagnostics_render_only_validated_titles_on_one_line(self):
         from pentacle.doctor import report

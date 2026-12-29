@@ -119,14 +119,18 @@ test('map lanes: more than six busy lanes choose questions, then working, then m
 import * as readable from '../src/services/readableLanes';
 const external = (state: 'working' | 'queued' | 'review', label = 'Dot') => ({ label, ref: `packet-${state}`, state, verified_at: '2026-11-10T10:00:00Z' });
 
-test('external lane activity changes only working and preserves parked/paused precedence', () => {
+test('lane activity overrides live seats and goal letters but preserves parked/paused precedence', () => {
   assert.equal(readableLaneClass(lane({ activity: 'working' })), 'working');
   assert.equal(readableLaneClass(lane({ activity: 'working', state: 'paused' })), 'paused');
   assert.equal(readableLaneClass(lane({ activity: 'working', parked: { at: null, reason: null } })), 'parked');
-  for (const activity of ['waiting_on_dot', 'waiting_on_you', 'blocked', 'idle', null, undefined] as const) {
-    for (const goal_classes of ['q-', 'm-', 'w-']) {
-      assert.equal(readableLaneClass(lane({ activity, goal_classes })), readableLaneClass(lane({ goal_classes })));
-    }
+  for (const activity of ['waiting_on_dot', 'waiting_on_you', 'blocked', 'idle'] as const) {
+    assert.equal(readableLaneClass(lane({ activity, goal_classes: 'm-' }), true), 'moving');
+    assert.equal(readableLaneClass(lane({ activity, goal_classes: 'w-' })), 'idle');
+    assert.equal(readableLaneClass(lane({ activity, goal_road: 'w', goal_counts: [1, 0, 0, 0] })), 'moving');
+  }
+  for (const activity of [null, undefined]) {
+    assert.equal(readableLaneClass(lane({ activity }), true), 'working');
+    assert.equal(readableLaneClass(lane({ activity, goal_classes: 'w-' })), 'working');
   }
 });
 

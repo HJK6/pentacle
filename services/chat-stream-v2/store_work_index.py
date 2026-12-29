@@ -472,8 +472,15 @@ class WorkIndexStoreMixin:
         return await self.submit(write)
 
     async def work_unattended(self, *, now: float | None = None) -> dict:
-        from work_unattended import unattended_work_conn
-        return await self.submit(lambda conn: unattended_work_conn(conn, now=now))
+        import time
+        from work_unattended import assignment_gaps, unattended_work_conn
+        def read(conn):
+            snapshot = effective_membership_ids_conn(conn)
+            work = unattended_work_conn(conn, now=now, snapshot=snapshot)
+            work["assignment_gaps"] = assignment_gaps(conn, self, time.time() if now is None else now,
+                                                      snapshot=snapshot)
+            return work
+        return await self.submit(read)
 
     async def work_index_status(self) -> dict[str, Any]:
         return await self.submit(index_status_conn)
