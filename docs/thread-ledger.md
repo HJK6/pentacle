@@ -5,12 +5,11 @@ read the replies and pick up where you left off.
 
 ## Let the assistant start one
 
-Automatic handover from the main chat is still in testing and is off by default.
-Ask your assistant to open a discussion or choose **New thread** yourself.
-For a new discussion, check that the [configured planner](assistant.md#supplying-assistant-guidelines)
-is available.
+The assistant routes messages to matching threads by default. For a new
+discussion, check that the [configured planner](assistant.md#supplying-assistant-guidelines)
+is available. The installation owner can disable automatic routing.
 
-1. Ask the assistant, “Open a thread to discuss how to organize my screenshots so I can find the right one later.”
+1. Send a new idea, such as “I want to think through how to organize my screenshots so I can find the right one later.”
 2. Look for a short reply from the assistant. Open **Threads** and select the new title. A second agent, the planner, should join the discussion.
 3. Reply in that thread. Check that the planner answers. Reload and open the same title to check that the conversation is still there.
 
