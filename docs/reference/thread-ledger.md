@@ -1537,7 +1537,7 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 ### Hand a Home message to its thread's lead
 
 `thread.home.route.mode` decides what a mark on a protected Home message
-does. It defaults to `on`. A write of `observe` or `on` by the desk or the
+does. It defaults to `off`. A write of `observe` or `on` by the desk or the
 operator names the operator's ruling message. The daemon checks that source.
 
 ```sh
