@@ -1,5 +1,5 @@
 """One reading of the acceptance checks, shared by the daemon, the public workspace and the clients."""
-from datetime import date
+from datetime import timedelta
 import json
 from pathlib import Path
 
@@ -26,7 +26,7 @@ def test_shared_cases(case):
     assert (not findings) is case["complete"]
     if findings:
         said = acceptance.explain("spec_demo__checks", findings)
-        assert "spec_demo__checks" in said and ("(waived: " in said or "## Acceptance Criteria" in said or "fence" in said)
+        assert "spec_demo__checks" in said and ("(waived: " in said or "## Acceptance Criteria" in said)
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
@@ -36,8 +36,7 @@ def test_the_daemon_sends_totals_and_rows_from_one_reading(case):
     counts, checks = case["counts"], facts.get("checks")
     if counts is None:  # Nobody can say what these checks are, so no number may look like progress.
         assert (facts["ac_checked"], facts["ac_total"], facts["criteria"], checks) == (None, None, [], None)
-        assert facts["acceptance_error"] == case["error"] and facts["checkpoint_state"] == "invalid"
-        assert facts["checkpoint_deficiencies"][-1]["code"] == "acceptance_" + case["error"]
+        assert facts["acceptance_error"] == case["error"]
         return
     listed = case["error"] != "missing"
     assert {key: checks[key] for key in counts} == counts
@@ -53,11 +52,13 @@ def test_the_public_workspace_carries_the_same_parser():
     assert (ROOT / "process/scripts/acceptance.py").read_bytes() == Path(acceptance.__file__).read_bytes()
 
 
-def test_the_rule_turns_off_with_one_setting(monkeypatch):
-    monkeypatch.delenv("PENTACLE_COMPLETION_CHECKS", raising=False)
-    assert acceptance.rule_start() == acceptance.RULE_START and isinstance(acceptance.RULE_START, date)
-    monkeypatch.setenv("PENTACLE_COMPLETION_CHECKS", "off")
-    assert acceptance.rule_start() is None
+def test_one_function_knows_day_and_setting(monkeypatch):
+    start = acceptance.RULE_START
+    for setting, day, holds in [("", start, True), ("", start - timedelta(days=1), False), ("", None, True),
+                                ("", "soon", True), ("off", start, False), ("off", None, False)]:
+        monkeypatch.setenv("PENTACLE_COMPLETION_CHECKS", setting)
+        assert acceptance.applies(day and str(day)) is holds
+        assert acceptance.judge("no checks", day and str(day))[not holds] != []
 
 
 def observe(previous, facts, digest, now):

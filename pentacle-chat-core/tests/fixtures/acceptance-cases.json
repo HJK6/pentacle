@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "How one Acceptance Criteria section reads. rows hold every check; a client gets at most 40, unresolved ones first, in file order. complete says whether the item may be completed. counts is null when nobody can say what the checks are (two sections, or a fence that never closes); the service then sends no checks, no rows and acceptance_error.",
+ "about": "How one Acceptance Criteria section reads. rows hold every check; a client gets at most 40, unresolved ones first, in file order. complete says whether the item may be completed. counts is null when nobody can say what the checks are (two sections); the service then sends no checks, no rows and acceptance_error.",
  "cases": [
   {
    "name": "none of three, flat",
@@ -849,15 +849,259 @@
    "complete": false
   },
   {
-   "name": "a fence that never closes",
+   "name": "a fence that never closes hides nothing",
    "status": "in_progress",
-   "text": "## Acceptance Criteria\n- [x] One\n```\n- [ ] Hidden\n",
-   "error": "unclosed",
-   "counts": null,
+   "text": "## Acceptance Criteria\n- [x] One\n```\n- [ ] Two\n- [x] Three\n## Later\n- [ ] Other\n",
+   "error": null,
+   "counts": {
+    "passed": 2,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 3
+   },
    "rows": [
     {
      "title": "One",
      "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    },
+    {
+     "title": "Three",
+     "disposition": "done"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a fence that only the next section's fence closes hides nothing",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n```\n- [ ] Two\n## Later\n```\ncode\n```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a fence may start on a list marker",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n- ```md\n  - [ ] Example\n  ```\n- [ ] Two\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "an indented check counts",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n\nText.\n\n    - [ ] Two\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a check between two indented samples counts",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n\nThis opens.\n\n    ```\n\n- [ ] Two\n\nThis closes.\n\n    ```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a nested check between two indented samples counts",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n\nThis opens.\n\n    ```\n\n- [x] Two\n    - [ ] Three\n\nThis closes.\n\n    ```\n",
+   "error": null,
+   "counts": {
+    "passed": 2,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 3
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "done"
+    },
+    {
+     "title": "Three",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "after an unclear fence nothing is hidden",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n\n    ```\n\n```\ncode\n```\n- [ ] Two\n```\ncode\n```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a heading in a fence ends nothing",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n```sh\n## note\nmake\n```\n- [ ] Two\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a deeply indented closer closes nothing",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n```\n    ```\n```\n- [ ] Two\n```\ncode\n```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a second opening shows that the first fence is unclosed",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n```\n- [ ] Two\n```sh\ncode\n```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
     }
    ],
    "complete": false
@@ -1038,6 +1282,31 @@
     },
     {
      "title": "Check 41",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "a list fence shows that the first fence is unclosed",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n```\n- [ ] Two\n- ```\n  code\n  ```\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 1,
+    "tracked": 0,
+    "parked": 0,
+    "total": 2
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
      "disposition": "open"
     }
    ],

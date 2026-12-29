@@ -176,10 +176,9 @@ first. `checks` counts the whole section as `passed`, `waived`, `open`,
 `tracked`, `parked` and `total`, with `listed` for the criteria sent. Both come
 from one reading of one file, so `ac_checked` is passed plus waived. A member
 without `checks` comes from an older daemon, whose criteria are the Custom rows
-only and prove nothing about the rest. When the section appears twice, or a code
-fence in the spec never closes, nobody can say what the checks are. The member
-then has `acceptance_error` (`repeated` or `unclosed`), no `checks`, empty
-criteria and null `ac_checked` and `ac_total`. The row rules are in
+only and prove nothing about the rest. When the section appears twice, nobody can
+say which one holds. The member then has `acceptance_error` (`repeated`), no
+`checks`, empty criteria and null `ac_checked` and `ac_total`. The row rules are in
 `services/_shared/acceptance.py`, with shared examples in
 `pentacle-chat-core/tests/fixtures/acceptance-cases.json`. Consumers may
 sort open criteria first. Transitions translate the source lifecycle's leaving

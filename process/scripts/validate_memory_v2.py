@@ -41,7 +41,7 @@ from memory_frontmatter import (
     validate_frontmatter,
 )
 from strict_memory_loader import StrictLoaderError
-from acceptance import explain, finished_findings, parse_acceptance
+from acceptance import explain, judge, parse_acceptance, visible_lines
 
 
 SCHEMA_PATH = ROOT / "schema" / "document.schema.json"
@@ -85,32 +85,11 @@ RETRO_LINT_WARN_START = date(2026, 7, 18)
 RETRO_LINT_ERROR_START = date(2026, 7, 25)
 # Markdown allows up to 3 leading spaces before an ATX heading.
 _RETRO_HEADER_RE = re.compile(r"^ {0,3}##\s+Retro\b")
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def _has_retro_header(text: str) -> bool:
-    """True iff the doc has a real ## Retro heading outside fenced code blocks.
-
-    CommonMark closure rules: a fence closes only on the same character with
-    at least the opener's run length and nothing but that run on the line.
-    """
-    fence_char = None
-    fence_len = 0
-    for line in text.splitlines():
-        if fence_char is None:
-            m = _FENCE_OPEN_RE.match(line)
-            # CommonMark: a backtick opener's info string may not contain a
-            # backtick; such a line is ordinary text, not a fence opener.
-            if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
-                fence_char = m.group(1)[0]
-                fence_len = len(m.group(1))
-                continue
-            if _RETRO_HEADER_RE.match(line):
-                return True
-        elif re.match(rf"^ {{0,3}}{fence_char}{{{fence_len},}}\s*$", line):
-            fence_char = None
-            fence_len = 0
-    return False
+    """True iff the doc has a real ## Retro heading outside fenced code blocks."""
+    return any(_RETRO_HEADER_RE.match(line) for line in visible_lines(text))
 
 
 def _check_nexus_domains(docs: dict) -> list[str]:
@@ -308,8 +287,8 @@ def _check_retro_lint(docs: dict, root: Path = ROOT) -> tuple[list, list]:
 def _check_acceptance_lint(docs: dict, root: Path = ROOT, listed: bool = False) -> tuple[list, list]:
     """A completed spec has every acceptance check resolved (see acceptance.py).
 
-    An error from the day the rule starts, by completed_at. Older records give
-    one warning with their number; `listed` names them.
+    Where the rule does not hold, for older records or while it is off, one
+    warning gives their number; `listed` names them.
     """
     errors, old = [], []
     for doc_id, doc in docs.items():
@@ -320,14 +299,14 @@ def _check_acceptance_lint(docs: dict, root: Path = ROOT, listed: bool = False) 
             text = (root / doc["path"]).read_text(encoding="utf-8")
         except OSError:
             continue
-        found, earlier = finished_findings(text, doc["metadata"].get("completed_at"))
+        found, earlier = judge(text, doc["metadata"].get("completed_at"))
         if found:
             errors.append(explain(doc_id, found))
         if earlier:
             old.append(explain(doc_id, earlier))
     warnings = []
     if old:
-        warnings.append(f"{len(old)} older completed item(s) have unresolved acceptance checks; "
+        warnings.append(f"{len(old)} completed item(s) outside the rule have unresolved acceptance checks; "
                         "they stay as they are. List them with --list-unresolved.")
     return errors, warnings + (old if listed else [])
 
@@ -636,7 +615,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "--list-unresolved", action="store_true",
-        help="Name the older completed items whose acceptance checks are not resolved",
+        help="Name the completed items outside the rule whose acceptance checks are not resolved",
     )
     args = parser.parse_args(argv)
 

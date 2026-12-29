@@ -72,7 +72,7 @@ def kit(tmp_path, monkeypatch):
 def test_an_open_item_is_refused_named_and_completed_after_the_repair(kit):
     spec = kit.item(OPEN)
     before = kit.tree()
-    refused = kit.run("complete_work_item.py", ITEM)
+    refused = kit.run("complete_work_item.py", ITEM, "--date", AFTER)
     assert refused.returncode == 1 and kit.tree() == before
     said = refused.stderr
     assert "Nothing was changed" in said and ITEM in said and "3 acceptance checks are not resolved" in said
@@ -93,8 +93,6 @@ def test_an_open_item_is_refused_named_and_completed_after_the_repair(kit):
 
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
 def test_the_command_and_the_validator_judge_every_shared_case_alike(kit, case):
-    if case["error"] == "unclosed":
-        pytest.skip("An open fence also hides the Retro section; the parser cases cover it.")
     kit.item(case["text"])
     before = kit.tree()
     result = kit.run("complete_work_item.py", ITEM, "--date", AFTER)
@@ -160,33 +158,42 @@ def test_a_stopped_run_keeps_the_whole_item_in_one_visible_place(kit, stop, acti
         assert "example_app__checked_change" in kit.validate().stderr
     done = kit.run("complete_work_item.py", ITEM)
     assert done.returncode == 0, done.stderr
+    assert not list(kit.root.glob(".completing-*"))
     assert bodies(kit.folder("completed")) == before and not kit.folder("in_progress").exists()
 
 
 @pytest.mark.parametrize("stop", [1, 2, 3])
-def test_an_edit_made_meanwhile_is_kept_and_judged(kit, stop):
-    """While the command runs, someone adds a file, writes a later word and at last reopens a check."""
+def test_an_edit_made_meanwhile_is_kept(kit, stop):
     kit.item(DONE)
     folder, name = str(kit.folder("in_progress")), "summary.md" if stop != 2 else "spec.md"
-    reopen = "q = f / 'spec.md'; q.write_text(q.read_text().replace('- [x] One', '- [ ] One')); " if stop == 3 else ""
-    late = halted(kit, stop, f"f = Path({folder!r}); f.joinpath('note.txt').write_text('mine'); p = f / {name!r}; {reopen}"
+    late = halted(kit, stop, f"f = Path({folder!r}); f.joinpath('note.txt').write_text('mine'); p = f / {name!r}; "
                              "p.write_text(p.read_text() + 'A later word.' + chr(10))")
+    assert late.returncode == 0, late.stderr
     target = kit.folder("completed")
     assert (target / "note.txt").read_text() == "mine" and not kit.folder("in_progress").exists()
     assert "A later word." in (target / name).read_text()
-    assert all("status: completed\n" in (target / name).read_text() for name in ("spec.md", "summary.md"))
-    if stop == 3:
-        assert late.returncode == 1 and "edited while it was completed" in late.stderr and "“One” is open" in late.stderr
-        assert "- [ ] One" in (target / "spec.md").read_text() and SPEC_ID in kit.validate().stderr
-    else:
-        assert late.returncode == 0, late.stderr
+
+
+@pytest.mark.parametrize("stop", [2, 3])
+def test_a_check_reopened_meanwhile_brings_the_item_back(kit, stop):
+    spec = kit.item(DONE)
+    before = bodies(spec.parent)
+    late = halted(kit, stop, f"q = Path({str(spec)!r}); q.write_text(q.read_text().replace('- [x] One', '- [ ] One'))")
+    assert late.returncode == 1 and "“One” is open" in late.stderr and "work/in_progress/" in late.stderr
+    assert not kit.folder("completed").exists() and not list(kit.root.glob(".completing-*"))
+    assert bodies(spec.parent) == {**before, "spec.md": before["spec.md"].replace("- [x] One", "- [ ] One")}
+    assert all("status: in_progress\n" in text and "completed_at" not in text.split("---\n")[1]
+               for text in (spec.with_name(name).read_text() for name in before))
+    assert kit.validate().returncode == 0
+    spec.write_text(spec.read_text().replace("- [ ] One", "- [x] One"))
+    assert kit.run("complete_work_item.py", ITEM, "--date", AFTER).returncode == 0
 
 
 def test_old_records_warn_and_later_ones_fail(kit):
     kit.item(OPEN)
     kit.move_by_hand(BEFORE)
     old = kit.validate()
-    assert old.returncode == 0 and "1 older completed item(s) have unresolved acceptance checks" in old.stderr
+    assert old.returncode == 0 and "1 completed item(s) outside the rule have unresolved acceptance checks" in old.stderr
     assert SPEC_ID not in old.stderr and SPEC_ID in kit.validate("--list-unresolved").stderr
     checkpoint = work_checkpoint(SPEC_ID, root=kit.root)
     assert SPEC_ID in checkpoint["warnings"][0] and "acceptance_unresolved" not in str(checkpoint["deficiencies"])
@@ -197,6 +204,43 @@ def test_old_records_warn_and_later_ones_fail(kit):
     checkpoint = work_checkpoint(SPEC_ID, root=kit.root)
     assert checkpoint["state"] == "invalid" and "warnings" not in checkpoint
     assert "acceptance_unresolved" in [row["code"] for row in checkpoint["deficiencies"]]
+
+
+REPEATED = DONE + "\n" + DONE
+
+
+@pytest.mark.parametrize("checks", [OPEN, REPEATED, "## Goal\nNo checks.\n"])
+@pytest.mark.parametrize("day, setting, holds", [(AFTER, "", True), (BEFORE, "", False), (AFTER, "off", False)])
+def test_command_validators_and_checkpoint_ask_one_rule(kit, monkeypatch, checks, day, setting, holds):
+    monkeypatch.setenv("PENTACLE_COMPLETION_CHECKS", setting)
+    env = {"PENTACLE_COMPLETION_CHECKS": setting}
+    kit.item(checks)
+    done = kit.run("complete_work_item.py", ITEM, "--date", day, **env)
+    assert done.returncode == int(holds) and SPEC_ID[5:].split("__")[1] in done.stderr
+    if holds:
+        kit.move_by_hand(day)
+    assert kit.validate(**env).returncode == int(holds)
+    assert SPEC_ID in kit.validate("--list-unresolved", **env).stderr
+    checkpoint = work_checkpoint(SPEC_ID, root=kit.root)
+    codes = [row["code"] for row in checkpoint["deficiencies"] if row["field"] == "acceptance"]
+    assert codes == ["acceptance_unresolved"] * holds and ("warnings" in checkpoint) is not holds
+
+
+@pytest.mark.parametrize("setting", ["", "off"])
+def test_a_repeated_section_in_an_open_item_follows_the_same_rule(kit, monkeypatch, setting):
+    monkeypatch.setenv("PENTACLE_COMPLETION_CHECKS", setting)
+    kit.item(REPEATED)
+    checkpoint = work_checkpoint(SPEC_ID, root=kit.root)
+    assert ("acceptance" in [row["field"] for row in checkpoint["deficiencies"]]) is not (setting == "off")
+    assert ("warnings" in checkpoint) is (setting == "off") and checkpoint["facts"]["acceptance_error"] == "repeated"
+
+
+@pytest.mark.parametrize("fence", ["- ```md\n  - [ ] Example\n  ```\n", "```\n- [x] Never closed\n"])
+def test_a_fence_in_the_checks_does_not_hide_the_retro(kit, fence):
+    kit.item(DONE + fence)
+    done = kit.run("complete_work_item.py", ITEM, "--date", AFTER)
+    assert done.returncode == 0, done.stderr
+    assert kit.validate().returncode == 0
 
 
 def test_the_stale_warning_reads_the_same_checks(kit):

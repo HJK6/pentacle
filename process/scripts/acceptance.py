@@ -13,12 +13,12 @@ from datetime import date
 
 # Raise when the same text can read differently, so stored results are read again.
 VERSION = 1
-# Work completed from this day on must have every check resolved. Older records only
-# warn. PENTACLE_COMPLETION_CHECKS=off, or None here, turns the rule off.
+# Work completed from this day on must have every check resolved (see `applies`).
 RULE_START = date(2026, 12, 31)
 
-# A fence may sit inside a list, so its indentation does not matter.
-_FENCE = re.compile(r"^\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)*(`{3,}|~{3,})(.*)$")
+# A fence may sit inside a list or start on its marker.
+_FENCE = re.compile(r"^(\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)*)(`{3,}|~{3,})(.*)$")
+_HEADING = re.compile(r"^#{1,2}[ \t]")
 _SECTION = re.compile(r"^##[ \t]+Acceptance Criteria[ \t]*$", re.I)
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
 # Whatever one word stands in the brackets, the row is a check: an unknown mark stays open
@@ -28,12 +28,50 @@ _EXAMPLE = re.compile(r"(`+).*?\1|(?<!\w)([\"']).*?\2(?!\w)", re.S)
 _TRACKED = re.compile(r"\btracked:\s*spec_[A-Za-z0-9_-]+\s*\((?:external_event|operator_action|new_scope)\)[\s.*_]*\Z")
 _TEMPLATE = re.compile(r"(?:\*\*[^*]+\*\*\s*[—–:-]*\s*)?<[^<>]+>[\s.]*")
 _EMPTY_REASONS = {"reason", "why", "why it does not apply", "tbd", "todo", "example"}
-FIX = "Check it once it is verified, or end the row with (waived: <reason>) and your reason in it."
+FIX = ("Check it once it is verified, or end the row with (waived: <reason>) and your reason in it. "
+       "An example belongs in a closed code fence.")
 
 
-def rule_start() -> date | None:
-    """The first completion day the rule holds for, or None while it is off."""
-    return None if os.environ.get("PENTACLE_COMPLETION_CHECKS", "").strip().lower() == "off" else RULE_START
+def applies(completed_at=None) -> bool:
+    """Whether the rule holds for work completed on that day. Everything that enforces it asks here.
+
+    PENTACLE_COMPLETION_CHECKS=off turns it off. Without a readable day the work counts as new.
+    """
+    if os.environ.get("PENTACLE_COMPLETION_CHECKS", "").strip().lower() == "off":
+        return False
+    try:
+        return date.fromisoformat(str(completed_at).strip("'\"")[:10]) >= RULE_START
+    except ValueError:
+        return True
+
+
+def visible_lines(text: str) -> list[str]:
+    """Every line, blank where it belongs to a code fence. A fence that never closes hides nothing.
+
+    A fence is in doubt when a line stands further left than it, or a heading or another
+    fence mark stands in it. From there to the next section every check stays visible:
+    a wrong refusal costs one edit, a hidden check would pass unseen.
+    """
+    lines, shown, close, clear = text.expandtabs(4).splitlines(), [], -1, True
+    for at, line in enumerate(lines):
+        opened = _FENCE.match(line)
+        if at <= close:
+            line = line if not clear and _BOX.match(line) else ""
+        elif opened and not (opened[2][0] == "`" and "`" in opened[3]):  # That is code within one line.
+            column, line = len(opened[1]), ""
+            for end in range(at + 1, len(lines)):
+                mark = _FENCE.match(lines[end])
+                same = mark and mark[2].startswith(opened[2])
+                closes = same and not (mark[1] + mark[3]).strip() and len(mark[1]) < column + 4
+                if lines[end][:column].strip() or not closes and (same or _HEADING.match(lines[end])):
+                    clear = False
+                if closes:
+                    close = end
+                    break
+        elif _HEADING.match(line):
+            clear = True
+        shown.append(line)
+    return shown
 
 
 def _waiver(text: str) -> tuple[int, int] | None:
@@ -91,11 +129,10 @@ def _row(mark: str, body: str, line: int, parked: bool) -> dict:
 def parse_acceptance(text: str, *, parked: bool = False) -> dict:
     """``{rows, counts, error}`` for the whole Acceptance Criteria section of a spec.
 
-    A row runs over its wrapped lines. ``error`` is None, ``missing``, ``empty``,
-    ``repeated`` (two sections) or ``unclosed`` (a code fence hides the rest).
-    ``counts`` is None for the last two: nobody can say what those checks are.
+    A row runs over its wrapped lines. ``error`` is None, ``missing``, ``empty`` or
+    ``repeated``; then ``counts`` is None, nobody can say which section holds.
     """
-    rows, fence, sections, inside, group, current = [], None, 0, False, "", None
+    rows, sections, inside, group, current = [], 0, False, "", None
 
     def finish():
         nonlocal current
@@ -104,19 +141,9 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
             rows.append(_row(mark, body, line, parked and custom))
         current = None
 
-    for number, line in enumerate(text.splitlines(), 1):
-        marker = _FENCE.match(line)
-        if marker and marker[1][0] == "`" and "`" in marker[2]:
-            marker = None  # Code within one line, no fence.
-        if fence:
-            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                fence = None
-            continue
-        if marker:
-            finish()
-            fence = marker[1]
-            continue
+    for number, line in enumerate(visible_lines(text), 1):
         heading = re.match(r"^(#{1,6})[ \t]+(.*?)[ \t]*$", line)
+        box = _BOX.match(line)
         if heading:
             finish()
             if len(heading[1]) <= 2:
@@ -124,11 +151,7 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
                 sections += inside
             elif len(heading[1]) == 3:
                 group = heading[2]
-            continue
-        if not inside:
-            continue
-        box = _BOX.match(line)
-        if box:
+        elif inside and box:
             finish()
             current = [box[1], box[2], number, group == "Custom"]
         elif current and line.strip() and not _ITEM.match(line) and line.lstrip()[0] not in ">|":
@@ -140,16 +163,15 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
     for row in rows:
         counts["passed" if row["disposition"] == "done" else row["disposition"]] += 1
     counts["total"] = len(rows)
-    error = ("unclosed" if fence else "missing" if not sections else "repeated" if sections > 1
-             else "empty" if not rows else None)
-    return {"rows": rows, "counts": None if error in ("repeated", "unclosed") else counts, "error": error}
+    error = "missing" if not sections else "repeated" if sections > 1 else "empty" if not rows else None
+    return {"rows": rows, "counts": None if error == "repeated" else counts, "error": error}
 
 
 _ERRORS = {
-    "missing": "spec.md has no `## Acceptance Criteria` section. Add it with `- [x] <what was verified>` rows.",
+    "missing": "spec.md has no `## Acceptance Criteria` section outside a code fence. "
+               "Add it with `- [x] <what was verified>` rows.",
     "empty": "`## Acceptance Criteria` has no checks. Add `- [x] <what was verified>` rows.",
     "repeated": "spec.md has more than one `## Acceptance Criteria` section. Keep one.",
-    "unclosed": "A code fence in spec.md is never closed, so checks may be hidden. Close it.",
 }
 
 
@@ -172,16 +194,8 @@ def explain(identity: str, findings: list[str]) -> str:
             if findings and findings[0].startswith("line ") else f"{identity}: {shown}")
 
 
-def finished_findings(text: str, completed_at) -> tuple[list[str], list[str]]:
-    """``(errors, warnings)`` for a spec already filed as completed.
-
-    A record finished before the rule started only warns, and nobody rewrites it.
-    One without a readable completion date counts as new.
-    """
-    start = rule_start()
-    findings = unresolved(text) if start else []
-    try:
-        old = start is not None and date.fromisoformat(str(completed_at).strip("'\"")[:10]) < start
-    except ValueError:
-        old = False
-    return ([], findings) if old else (findings, [])
+def judge(text: str, completed_at=None) -> tuple[list[str], list[str]]:
+    """``(errors, warnings)`` for a spec completed on that day. Where the rule does not
+    hold everything only warns, and nobody rewrites an older record."""
+    findings = unresolved(text)
+    return (findings, []) if applies(completed_at) else ([], findings)

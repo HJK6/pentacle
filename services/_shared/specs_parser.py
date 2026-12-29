@@ -8,7 +8,7 @@ from datetime import date
 import yaml
 from pathlib import Path
 
-from .acceptance import VERSION as ACCEPTANCE_VERSION, parse_acceptance, unresolved
+from .acceptance import VERSION as ACCEPTANCE_VERSION, parse_acceptance
 from .summary_prose import field_line
 
 DEFAULT_STATUSES = [
@@ -272,10 +272,6 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
     status_text, next_text = label("Status"), label("Next action")
     from .checkpoint_policy import parse_checkpoint, bounded_prose
     checkpoint = parse_checkpoint(summary, status)
-    if acceptance["counts"] is None:
-        checkpoint = {**checkpoint, "checkpoint_state": "invalid", "checkpoint_deficiencies": [
-            *checkpoint["checkpoint_deficiencies"], {"field": "acceptance", "code": "acceptance_" + acceptance["error"],
-                                                     "fix": unresolved(spec_text)[0]}]}
     goal = bounded_prose(_section(spec, "Goal"))
     organization = {}
     if "epic" in fm or "epic" in summary_fm:

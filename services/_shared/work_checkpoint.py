@@ -16,7 +16,7 @@ import subprocess
 import time
 from typing import Any
 
-from .acceptance import explain, finished_findings
+from .acceptance import explain, judge
 from .specs_parser import _section, _without_fences, load_frontmatter, parse_work_facts
 from .specs_service import SOURCE_READ_ERRORS, _decode_identity_bytes, _input_token
 
@@ -125,8 +125,8 @@ def work_checkpoint(spec_id: str, *, root: str | Path | None = None, report_stat
     facts, found = checkpoint_deficiencies(spec_text, summary_text, status)
     facts["source_changed_at"] = datetime.fromtimestamp(changed, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     warnings = []
-    if status == "completed":
-        errors, warnings = finished_findings(spec_text, load_frontmatter(spec_text).get("completed_at"))
+    if status == "completed" or facts["terminal"] is None and "acceptance_error" in facts:
+        errors, warnings = judge(spec_text, load_frontmatter(spec_text).get("completed_at"))
         if errors:
             found.append({"field": "acceptance", "code": "acceptance_unresolved", "fix": explain(spec_id, errors)})
     result = {"state": "invalid" if found else "valid", "spec_id": spec_id, "facts": facts,
