@@ -1102,7 +1102,7 @@ class SpawnCtl:
         if not self.hosts.known(host):
             raise VerbError("unsupported_host", f"{host} is not a configured peer for v2 {what}")
 
-    async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str) -> dict[str, Any] | None:
+    async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str, view=None) -> dict[str, Any] | None:
         """A5: report the assignment's display deficiencies; never a refusal."""
         if not new_work_commission(msg, resume=False) or ":" not in stream_id:
             return None
@@ -1111,7 +1111,8 @@ class SpawnCtl:
         if not spec_id:
             return None
         from _shared.work_checkpoint import work_checkpoint
-        return await asyncio.to_thread(work_checkpoint, spec_id, root=getattr(self.specs, "memory_root", None))
+        return await asyncio.to_thread(work_checkpoint, spec_id, root=getattr(self.specs, "memory_root", None),
+                                       view=view if hasattr(view, "checkpoint_index") else None)
 
     def _tmux_for(self, host: str) -> tmux_transport.Tmux:
         """Local tmux, or a peer's ssh-scoped tmux when `hosts` knows it."""

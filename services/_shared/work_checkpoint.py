@@ -102,11 +102,11 @@ def _status_publication(root, path, content, status, line):
     return None
 
 
-def work_checkpoint(spec_id: str, *, root: str | Path | None = None, report_status: bool = False) -> dict[str, Any]:
+def work_checkpoint(spec_id: str, *, root: str | Path | None = None, report_status: bool = False, view=None) -> dict[str, Any]:
     """Return ``{state: valid|invalid|unverifiable, facts, deficiencies, error}`` from the current files."""
     from .spec_reader import SpecReader
     try:
-        reader = SpecReader(root, identity_only=True)
+        reader = SpecReader(root, identity_only=True, view=view)
         status, folder, _identity, spec_text = reader.read(spec_id)
         summary_path = Path(folder) / "summary.md"
         summary = reader.service._read_identity_input(summary_path)

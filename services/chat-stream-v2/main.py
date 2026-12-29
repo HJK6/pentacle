@@ -1159,6 +1159,7 @@ async def run(args: argparse.Namespace) -> int:
     work_lanes = WorkLanesInventory(store, sessions, server.broadcast, specs=specs,
                                    episode_sink=WorkLaneAlertSink(alerts))
     sessions.refresh_work_for_close = work_lanes.observe_for_close
+    sessions.refresh_work_items = work_lanes.observe_items
     sessions.refresh_work_for_report = work_lanes.refresh
     sessions.request_lane_reconcile = work_lanes.refresh
     server.work_lanes = work_lanes

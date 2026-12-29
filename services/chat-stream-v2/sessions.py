@@ -1446,8 +1446,16 @@ class Sessions:
         self, host: str, session_name: str, role: str, *,
         auth_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        available = await self.refresh_attendance() if role not in {"lead", "nexus"} else True
+        from store_qa import spec_binding_source
+        source = None
+        available = True
+        if role not in {"lead", "nexus"}:
+            source = await self.store.fetch_session(host, session_name)
+            available = await self.refresh_attendance(source=source)
         async with self._graph_lock:
+            if isinstance(available, frozenset) and spec_binding_source(source) != spec_binding_source(
+                    await self.store.fetch_session(host, session_name)):
+                raise VerbError("work_observation_changed", "Seat changed during refresh. Retry the role change.")
             return await _finish_despite_cancel(
                 self._set_role_locked(host, session_name, role, auth_context=auth_context, observation_available=available))
 
@@ -1878,10 +1886,10 @@ class Sessions:
             restored = self._cache(row)
             return {"restored": True, "already_open": False, "liveness": "alive", "session": restored}
 
-    async def _guard_lead_disposition(self, row, close_kind):
+    async def _guard_lead_disposition(self, row, close_kind, ids=None):
         if close_kind not in {"session_close", "manager_close", "idle_reap"}:
             return True
-        return await self.refresh_attendance()
+        return await self.refresh_attendance(ids=ids)
 
     async def _close_attendance_ids(self, sid, generation, close_kind):
         if close_kind not in {"session_close", "manager_close", "idle_reap"}:
@@ -1904,13 +1912,23 @@ class Sessions:
             return frozenset(obligations)
         return await self.store.submit(read)
 
-    async def refresh_attendance(self):
+    async def refresh_attendance(self, *, ids=None, source=None, target=None, view=None):
         refresh = getattr(self, "refresh_work_for_close", None)
         if refresh is None:
             return True
         try:
+            narrow = getattr(self, "refresh_work_items", None)
+            if narrow and (ids is not None or source is not None):
+                if ids is None:
+                    from work_attendance import attendance_ids
+                    from store_specs import effective_assignment
+                    ids = attendance_ids(source) | {value for value in (effective_assignment(source), target) if value}
+                return await asyncio.wait_for(narrow(ids, view=view), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
             await asyncio.wait_for(refresh(), timeout=LEAD_CLOSE_REFRESH_TIMEOUT_S)
-        except Exception:
+        except Exception as exc:
+            # An explicit rejection must stop the departure. Other read failures keep their warning policy.
+            if isinstance(exc, VerbError) and exc.code == "work_observation_changed":
+                raise
             return False
         return True
 
@@ -1922,6 +1940,8 @@ class Sessions:
             return [{"kind": "disposition", "spec_id": context["spec_id"],
                      "status": context["status"], "observed_at": context["observed_at"],
                      "next_commands": disposition_commands(context)} for context in contexts]
+        except VerbError:
+            raise
         except Exception:
             return [{"kind": "disposition", "status": "unknown"}]
 
@@ -2021,7 +2041,7 @@ class Sessions:
                 try:
                     preflight_row = await self.store.fetch_session(host, session_name)
                     observation_available = await asyncio.wait_for(
-                        self._guard_lead_disposition(preflight_row or {}, close_kind),
+                        self._guard_lead_disposition(preflight_row or {}, close_kind, identities),
                         timeout=max(0.001, deadline - time.monotonic()))
                 except asyncio.TimeoutError:
                     observation_available = False

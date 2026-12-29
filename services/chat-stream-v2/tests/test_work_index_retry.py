@@ -315,9 +315,30 @@ def test_only_applied_publisher_sweeps_can_arm(tmp_path, monkeypatch, case):
         if case == "stale":
             scan = s.specs.scan_work_observations
             s.specs.scan_work_observations = lambda: dict(scan(), scanned_at=0)
-        await s.inv.reconcile_index(force_scan=case == "force")
+        accepted = await s.inv.reconcile_index(force_scan=case == "force")
         assert s.applies == [(case != "change", case == "stale")]
-        assert not s.timers and not s.inv._index_dirty
+        # A rejected ordinary scan retains its mark for the next caller.
+        # It must neither arm the publisher retry nor publish a fresh memo.
+        assert not s.timers and accepted is (case != "stale")
+        assert s.inv._index_dirty is (case == "stale")
+        if case == "stale":
+            assert s.inv._item_memo is None
         if case == "no_root":
             assert not s.probes and "publisher_missed_sweeps" not in await s.state()
     exercise(tmp_path, monkeypatch, scenario, publisher=case != "no_root")
+
+
+def test_close_observation_and_verified_retry_share_the_latest_memo(tmp_path, monkeypatch):
+    async def scenario(s):
+        await s.inv.observe_for_close()
+        await s.drain()
+        first = s.inv._item_memo
+        assert first.order == s.env.store._full_read and not s.inv._index_dirty
+        s.release()
+        s.wake()
+        await s.drain()
+        latest = s.inv._item_memo
+        assert latest.order == s.env.store._full_read > first.order
+        assert s.applies == [(True, False), (False, False)]
+        assert not s.inv._index_dirty and not s.timers
+    exercise(tmp_path, monkeypatch, scenario)

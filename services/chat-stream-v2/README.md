@@ -138,6 +138,23 @@ each scan, and removed folders leave the cache. Missing/ambiguous observations
 retain the existing 300-second settle default (`WORK_INDEX_SETTLE_S`). Sweep
 duration is logged as `work index phase=worktree_sweep duration_s=...`.
 
+After a successful sweep, assignment, detachment, unassignment, role changes
+and closure can read the affected spec and summary pairs while another sweep
+runs. These reads check current folder membership and identity, including
+explicit grants and unresolved close obligations. Admission and the reply
+checkpoint still verify the named documents. A changed spec can require a
+strict identity capture. Missing, conflicting, unsettled or ambiguous input
+and changed goals require the ordinary full refresh. If the writer rejects
+that refresh as stale, the command stops with `work_observation_changed`.
+The next request or scheduled scan can refresh the index once the clock
+catches up.
+
+Each accepted item read advances only its own observation clock. The writer
+orders reads by their start sequence. A late sweep skips newer items and
+requests another pass. Boot disables reuse until a complete scan succeeds.
+To roll back, restore the previous daemon with its database intact and verify
+one successful full sweep before relying on observations.
+
 ## Periodic maintenance
 
 Pin drift, capacity retries, account checks, queued sends and configured desk

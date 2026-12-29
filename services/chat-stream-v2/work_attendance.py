@@ -387,13 +387,15 @@ def departure_conn(conn, stream, generation, changes, gate, *, observation_avail
         if other:
             continue
         observation = _observation(conn, state, spec)
-        if observation_available and observation["known"] and observation["status"] != "in_progress":
+        from work_owed import observation_covers
+        available = observation_covers(observation_available, spec)
+        if available and observation["known"] and observation["status"] != "in_progress":
             continue
-        if allow_last_owner and observation_available and observation["known"] and not recovery:
+        if allow_last_owner and available and observation["known"] and not recovery:
             warnings.append({"kind": "attendance", "spec_id": spec, "generation": generation, "gate": gate,
                              "status": "warning", "cause": "last_owner"})
             continue
-        unread = not observation_available or not observation["known"]
+        unread = not available or not observation["known"]
         cause = None if automatic and unread else recovery
         if cause is None and deadline is not None and time.monotonic() >= deadline:
             cause = "store_timeout"
