@@ -115,10 +115,12 @@ async def main():
                 # permanent no-KV-read guard; no live application data is read.
                 service = AssistantGuidelines(GuidelineStore(), composite, Rulings(), GuidelineComms(),
                     env={"PENTACLE_ASSISTANT_GUIDELINES_ENABLED": "0" if mode == "disabled" else "1"})
+                # Model a recent receipt wait and a full elapsed window separately.
+                now = time.time()
                 await service._write_record("front_desk", {
                     "stream_id": SID, "generation": "fixed-generation", "identity": service.load("front_desk")[0],
-                    "delivered_at": time.time() if mode == "cooldown" else 0,
-                    "delivery_status": "committed_pending_proof" if mode == "pending" else "delivered",
+                    "delivered_at": now if mode in {"cooldown", "pending"} else now - 600,
+                    "delivery_status": "committed_pending_proof" if mode in {"pending", "expired_pending"} else "delivered",
                     "pending": False})
                 routing.guidelines = service
                 print('{}', flush=True)

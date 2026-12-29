@@ -266,17 +266,6 @@ def test_shared_goals_fixture_matches_inventory_and_show(cell_name):
                        'pentacle-chat-core/tests/fixtures/work-lanes-inventory.json').read_text())[cell_name]
     sessions = {stream: {**row, "session_generation": "fixture-generation", "pane_status": "pane_alive"}
                 for stream, row in cell["sessions"].items()}
-    if cell_name == "goal_road_v1":
-        # The old fixture classified Goal 10 from its folder alone. With
-        # a known empty census, eight earlier done goals now fill the preview.
-        inventory = cell["inventory_frame"]["lanes"][0]
-        detail = cell["show_projection"]
-        goal = detail["goals"][7]
-        inventory["goals"][7] = {key: value for key, value in goal.items()
-                                  if key in inventory["goals"][7]}
-        inventory.update(goal_classes="dddddddd-", goal_counts=[0, 0, 1, 9], goal_road="dddddddddq")
-        detail.update(goal_classes="dddddddddq-", goal_counts=[0, 0, 1, 9], goal_road="dddddddddq")
-        detail["goals"][9]["moving"] = 0
     assert build_frame([cell["lane"]], sessions, now_iso=cell["now_iso"],
                        worked_by_spec=cell["worked_by_spec"]) == cell["inventory_frame"]
     assert project_lane(cell["lane"], None, cell["now_iso"], all_members=True,
@@ -455,10 +444,10 @@ def test_each_goal_class_including_empty_and_the_default_letter():
                     legacy=[('analysis', {})])
     shown = project_lane(row, None, '2026-11-08T12:00:00Z', all_members=True,
                          sessions_by_stream=_working('spec_demo__working0'))
-    assert shown['goal_classes'] == 'dwbbqqqq'
-    assert shown['goal_counts'] == [1, 2, 4, 1]
+    assert shown['goal_classes'] == 'dwmbqqqq'
+    assert shown['goal_counts'] == [2, 1, 4, 1]
     inventory = project_lane(row, None, '2026-11-08T12:00:00Z', sessions_by_stream={})
-    assert inventory['goal_classes'] == 'dqbbqqqq'
+    assert inventory['goal_classes'] == 'dmmbqqqq'
     assert project_lane(_goal_row({'a': [('in_progress', {})]}), None, '2026-11-08T12:00:00Z')['goal_classes'] == 'm-'
     only_dropped = _goal_row({'a': [('backlog', {})]}, legacy=[('deprecated', {})])
     assert project_lane(only_dropped, None, '2026-11-08T12:00:00Z')['goal_classes'] == 'q-'
@@ -515,7 +504,7 @@ def test_detail_goal_keys_and_time_left_population():
     assert goals['unestimated']['left_h'] is None and goals['unestimated']['working'] is False
     assert goals['emptypop']['left_h'] is None and goals['stale']['left_h'] is None
     assert goals['huge']['left_h'] == 99999.9 and goals['huge']['progress_at'] is None
-    assert shown['default_goal'] == {'state': 'in_progress', 'done': 0, 'total': 1, 'moving': 0, 'blocked': 0,
+    assert shown['default_goal'] == {'state': 'in_progress', 'done': 0, 'total': 1, 'moving': 1, 'blocked': 0,
                                      'working': False, 'left_h': 0.5, 'progress_at': '2026-11-03T00:00:00Z'}
     inventory = project_lane(row, None, '2026-11-08T12:00:00Z', sessions_by_stream={})
     assert set(inventory['default_goal']) == {'state', 'done', 'total'}

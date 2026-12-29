@@ -154,26 +154,27 @@ class AssistantGuidelines:
             if stream is not None and (stream, generation) != (target, gen):
                 return False
             record = await self._reconcile('front_desk', await self._read_record('front_desk'))
-            if ((record.get('stream_id'), record.get('generation')) == (target, gen)
-                    and record.get('delivery_status') in {'committed_pending_proof', 'pasted_unsubmitted', 'proof_unavailable'}):
-                if previous is not None and current is not None and current * 2 < previous:
+            same = (record.get('stream_id'), record.get('generation')) == (target, gen)
+            compacted = previous is not None and current is not None and current * 2 < previous
+            unconfirmed = record.get('delivery_status') in {'committed_pending_proof', 'pasted_unsubmitted', 'proof_unavailable'}
+            rate_limited = same and time.time() - float(record.get('delivered_at') or 0) < 600
+            if unconfirmed and rate_limited:
+                if compacted:
                     record['pending'] = True
                     record['pending_reason'] = 'compaction'
                     await self._write_record('front_desk', record)
                 return False
             loaded = self.load('front_desk')
             if loaded is None:
-                if (record.get('stream_id'), record.get('generation')) == (target, gen):
+                if same:
                     record['pending'] = True
                     await self._write_record('front_desk', record)
                 return False
             identity, text = loaded
-            same = (record.get('stream_id'), record.get('generation')) == (target, gen)
-            compacted = previous is not None and current is not None and current * 2 < previous
             needed = not same or record.get('identity') != identity or compacted or record.get('pending')
             if not needed:
-                return True
-            if same and time.time() - float(record.get('delivered_at') or 0) < 600:
+                return not unconfirmed
+            if rate_limited:
                 if compacted:
                     record['pending_reason'] = 'compaction'
                 if not record.get('pending') or compacted:

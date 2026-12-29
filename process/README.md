@@ -55,7 +55,17 @@ Use [the document starter](MEMORY.md#author-catalog-validate-search) for a light
 
 Open `work/analysis/example-app__example_change/spec.md`. Fill in the goal, current and target behavior, constraints, acceptance criteria and validation plan. The generated item is a scaffold, not an approved specification. Give an independent reviewer the spec and [QA guidelines](docs/config/qa_guidelines.md); resolve actionable findings before locking the plan and implementing.
 
-Use the [development lifecycle](docs/config/development_process.md) to progress the item. When moving an item to a different status directory, update `status`, `source_path` and `updated_at` in both Markdown files, plus status-bearing body text and the current next action. Keep the stable IDs unchanged. Regenerate and validate the catalogs after changes. At terminal closure also record `completed_at`, the disposition, completed or explicitly waived acceptance criteria and a short retrospective.
+Use the [development lifecycle](docs/config/development_process.md) to progress the item. When moving an item to a different status directory, update `status`, `source_path` and `updated_at` in both Markdown files, plus status-bearing body text and the current next action. Keep the stable IDs unchanged. Regenerate and validate the catalogs after changes.
+
+Complete an item with the command, not by moving its folder:
+
+```sh
+.venv/bin/python scripts/complete_work_item.py example-app__example_change
+```
+
+It first reads the acceptance criteria. Tick a check once it is verified, or end its row with `(waived: <reason>)` and your reason in it. The waiver may also stand right after the bold label. Every checkbox in the section counts, also one that is indented, in a quote, a table or a heading; put an example in a closed code fence. The command stops if the Retro section is missing, or if the rule below applies and a check is still open. It names what is left and changes nothing. Otherwise it moves the item to `work/completed/` and sets the status, path and dates in both files. If someone reopens a check meanwhile, the item goes back to its open folder. Record the disposition, bring the Status line up to date, then regenerate and validate the catalogs.
+
+The validator reports an item that was moved by hand with open checks. The rule holds for items completed from 2026-12-31 on, and `PENTACLE_COMPLETION_CHECKS=off` turns it off. Outside the rule the command completes the item and warns, and the validator gives one warning with the number of such items; `validate_memory_v2.py --list-unresolved` names them. A Retro section is needed in every case.
 
 ## Give agents the process
 

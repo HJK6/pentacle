@@ -732,7 +732,8 @@ def test_no_progress_restores_context_on_early_return_or_failure(tmp_path, provi
 
 @pytest.mark.parametrize("provider,tuple_style", [("claude", "missing"), ("claude", "repeated"),
                                                  ("claude", "changed"), ("codex", "missing")])
-@pytest.mark.parametrize("mode", ["failure", "success", "disabled", "non_target", "cooldown", "pending", "noop"])
+@pytest.mark.parametrize("mode", ["failure", "success", "disabled", "non_target", "cooldown",
+                                  "pending", "expired_pending", "noop"])
 def test_real_guideline_delivery_failure_holds_frontier(tmp_path, provider, tuple_style, mode):
     path = tmp_path / "transcript.jsonl"
     root = tmp_path / "db"
@@ -764,7 +765,10 @@ def test_real_guideline_delivery_failure_holds_frontier(tmp_path, provider, tupl
         write(path, prefix + tail)
         result = child.command("pass")
         assert result["failures"] == 0
-        assert result["injected"] == (["guideline_tell"] if mode in {"failure", "success"} else [])
+        # A compaction requests fresh rules. Missing proof delays that refresh for
+        # 600 seconds, then permits one send even if the receipt never arrives.
+        sends = mode in {"failure", "success", "expired_pending"}
+        assert result["injected"] == (["guideline_tell"] if sends else [])
         if mode == "failure":
             assert result["checkpoint_hold"] == "guideline_delivery", result
             assert child.command("position") == saved

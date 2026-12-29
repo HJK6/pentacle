@@ -451,3 +451,63 @@ def test_explicit_attachments_attend_but_inherited_tags_do_not(role, inactive):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_the_live_lead_of_an_open_thread_attends_its_assigned_item(tmp_path):
+    """Only for this notice: ownership, departure and release keep asking for a lead role."""
+    from test_thread_leads import close, seat
+    from test_thread_publish_tags import run
+    from test_thread_registry import command, configure, opened
+    from test_thread_tags import OTHER
+    from work_attendance import assigned_owners_conn
+    item, second = "spec_demo__item_00", "spec_demo__item_01"
+
+    async def body(h):
+        await configure(h)
+        await cached(h.store, count=2)
+        name = OTHER.split(":")
+
+        async def unattended(omitted=()):
+            work = await h.store.work_unattended()
+            assert [row["spec_id"] for row in work["omitted"]] == list(omitted)
+            assert await h.store.submit(assigned_owners_conn) == {}
+            return [row["spec_id"] for row in work["items"]]
+
+        await seat(h, spec_ids=[item], assigned_spec_id=item)
+        identity = await opened(h, "Focus")
+        assert await unattended() == [item, second]  # Holds the item, leads no thread.
+        await command(h, "lead.set", identity, stream=OTHER)
+        assert await unattended() == [second]
+        # Reassigned: the attached tag alone does not count, the new assignment does.
+        await h.store.update_session(*name, spec_ids=[item, second], assigned_spec_id=second)
+        assert await unattended() == [item]
+        await h.store.update_session(*name, assigned_spec_id="")
+        assert await unattended() == [item, second]
+        # One attached item without a stored assignment is a tag too.
+        await h.store.update_session(*name, spec_ids=[item], assigned_spec_id=None)
+        assert await unattended() == [item, second]
+        await h.store.update_session(*name, assigned_spec_id=item)
+        for gone in ({"pane_status": "pane_dead"}, {"offline_since_ts": 20},
+                     {"presumed_dead_at": "2026-10-22T20:00:00Z"}, {"status": "closed"}):
+            await h.store.update_session(*name, **gone)
+            assert await unattended() == [item, second], gone
+            await h.store.update_session(*name, status="open", pane_status="pane_alive", offline_since_ts=None,
+                                         presumed_dead_at=None)
+            assert await unattended() == [second]
+        await h.store.update_session(*name, pane_status="unknown")
+        assert await unattended(omitted=[item]) == [second]
+        await h.store.update_session(*name, pane_status="pane_alive")
+        # A lead that was taken off, and a closed thread, attend nothing.
+        await command(h, "lead.clear", identity)
+        assert await unattended() == [item, second]
+        first = await command(h, "lead.set", identity, stream=OTHER)
+        assert await unattended() == [second]
+        # The same seat started again is a new generation until it is made the lead again.
+        await close(h, {"stream_id": OTHER, "session_generation": first["lead"]["generation"]})
+        await seat(h, spec_ids=[item], assigned_spec_id=item)
+        assert await unattended() == [item, second]
+        await command(h, "lead.set", identity, stream=OTHER)
+        assert await unattended() == [second]
+        await command(h, "park", identity)
+        assert await unattended() == [item, second]
+    run(tmp_path, body)
