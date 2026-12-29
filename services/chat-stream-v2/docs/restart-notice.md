@@ -73,7 +73,7 @@ Plain text, at most 6000 bytes, sections in this order, each present (`none`
 when empty):
 
 1. Header: kind, host boot, daemon start and SHA, previous start (gap in s) and SHA, or `no previous marker`; then a line explaining the kind.
-2. Front desk: binding stream, generation, pane state, and whether an auto-restore episode is expected (`gone` with automatic recovery enabled, the default for eligible seats).
+2. Front desk: binding stream, generation, pane state, and whether an auto-restore episode is expected (`gone` with `PENTACLE_ASSISTANT_AUTO_RESTORE=1`).
 3. Advisor: authority stream and pane state, or `none configured`.
 4. Seats open at start (excluding front desk, advisor and composite projections): a count line, then at most 20 lines ordered gone, unknown, alive (oldest first in each group), then `+N more: agent-orch list` and the provisional-`gone` note.
 5. Print work: open seats whose `spec_id`/`qualified_spec_ids` match `^spec_printer__` (the whole captured population, including the front desk and advisor and seats past the 20 listed above), at most 8, then the printer check command. The daemon never probes the printer.

@@ -443,7 +443,7 @@ def test_failed_adoption_with_a_live_unregistered_pane_cannot_wait_silently(tmp_
 # -- pure helpers ------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("value,expected", [("1", True), ("", False), ("0", False), (None, True)])
+@pytest.mark.parametrize("value,expected", [("1", True), ("", False), ("0", False), (None, False)])
 def test_flag_parsing(value, expected):
     env = {} if value is None else {ar.AUTO_RESTORE_ENV: value}
     assert ar.parse_auto_restore_flag(env) is expected
@@ -1416,23 +1416,4 @@ def test_grant_columns_are_added_to_an_existing_episode_table(tmp_path, monkeypa
         columns = await rig.store.submit(lambda c: {r[1] for r in c.execute(
             "PRAGMA table_info(v2_assistant_restore_episode)")})
         assert {"grant_stream_id", "grant_generation", "grant_revision", "grant_carry"} <= columns
-    run(tmp_path, monkeypatch, body)
-
-
-@pytest.mark.parametrize("upgrade", [False, True], ids=["fresh", "upgrade"])
-def test_default_recovery_uses_the_bound_session_once(tmp_path, monkeypatch, upgrade):
-    async def body(rig):
-        await rig.start()
-        await rig.kill()
-        if upgrade:
-            # A saved binding with a previous explicit pause stays paused.
-            rig.auto = ar.parse_auto_restore_flag({ar.AUTO_RESTORE_ENV: "0"})
-            assert (await rig.owner().advance())["state"] == "disabled"
-            assert await rig.episodes() == []
-        rig.auto = ar.parse_auto_restore_flag({})
-        assert (await rig.owner().advance())["state"] == "restored"
-        await rig.owner().advance()
-        assert len(await rig.episodes()) == len(rig.spawnctl.sent) == 1
-        assert (await rig.composite.binding())["generation"] != G0
-
     run(tmp_path, monkeypatch, body)

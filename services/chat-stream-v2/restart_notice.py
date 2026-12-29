@@ -24,8 +24,6 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from assistant_restore import parse_auto_restore_flag
-
 log = logging.getLogger("chat_streamd_v2.restart_notice")
 
 MARKER_KEY = "daemon.restart_notice.last"
@@ -184,7 +182,7 @@ def compose(facts: dict) -> str:
     if fd_stream:
         state = fd.get("probe", "unknown")
         if state == "gone":
-            restore = ("auto-restore episode expected for an eligible seat"
+            restore = ("auto-restore episode expected (PENTACLE_ASSISTANT_AUTO_RESTORE=1)"
                        if fd.get("auto_restore") else
                        "no auto-restore (PENTACLE_ASSISTANT_AUTO_RESTORE=0): bind a fresh seat")
         elif state == "alive":
@@ -585,7 +583,7 @@ class RestartNotice:
             "header": header(kind, current, previous),
             "front_desk": {"stream_id": fd_stream, "generation": snapshot["binding"]["generation"],
                            "probe": states.get(fd_stream, "unknown"),
-                           "auto_restore": parse_auto_restore_flag(self.env)},
+                           "auto_restore": str(self.env.get("PENTACLE_ASSISTANT_AUTO_RESTORE", "")).strip() == "1"},
             "advisor": {"stream_id": adv_stream, "probe": states.get(adv_stream, "unknown")},
             "seats": rows,
             "population": population,

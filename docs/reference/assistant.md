@@ -32,7 +32,7 @@ Through `assistant rebind`, only an authenticated handoff successor or the narro
 
 ### Rebinding after a seat resume
 
-A host logout kills the bound seat's pane. The daemon can resume and rebind an eligible Claude desk automatically ([Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat)). Use the manual contingency below only after determining that an automatic episode is no longer in flight. A manual `agent-orch spawn --resume <session-id>` reopens the same stream at a new generation while the binding still names the old generation. The configured exception lets a qualified resumed front desk rebind itself:
+A host logout kills the bound seat's pane. Normally the daemon resumes and rebinds an unprotected bound seat automatically ([Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat)). Use the manual contingency below only after determining that an automatic episode is no longer in flight. A manual `agent-orch spawn --resume <session-id>` reopens the same stream at a new generation while the binding still names the old generation. The configured exception lets a qualified resumed front desk rebind itself:
 
 1. Set `PENTACLE_ASSISTANT_REBIND_AUTHORIZED_SPEC_IDS` to a JSON array naming one dedicated recovery work item that is attached only to front-desk seats.
 2. A fresh parentless recovery commission requires a configured, qualified recovery work item with matching `spawn_explicit` or `drive_explicit` provenance and a nonblank granting principal. A different-seat handoff requires the existing generation-bound succession proof; inherited membership alone never authorizes rebind. Inherited `handoff_inherited` provenance supports only same-seat recovery where the actor and target both equal the old named binding stream and `clear=false`; live-generation, revision/CAS and visibility checks still apply. The primary exception permits `default` or `hidden`. The daemon hides the actual local bound FD, its bound handoff successor, and a deliberate fresh recovery commission before first open. An ordinary seat carrying inherited recovery tags retains its own visibility. Schedule owner-spec fallback is inherited attribution: fresh scheduled recovery needs the original explicit selection proved by its authenticated admission receipt, including recurring templates and updates. Missing or expired proof grants no recovery exception while ordinary scheduled work continues. Read back topology, provenance, tuple and binding after succession.
@@ -44,11 +44,11 @@ This recipe is for an unprotected front-desk row. When `PENTACLE_ASSISTANT_ROLE`
 
 ### Automatic restore of the bound seat
 
-Automatic restore is on by default for a Claude desk only. If the desk died before you updated and nobody closed it on purpose, the updated daemon can restart it on its first check. It resumes the same Claude session on the same stream and moves the binding to the new generation. **Restart a Codex desk by hand.**
+The daemon can bring a dead bound seat back itself: it resumes the same Claude session on the same stream and moves the binding to the resumed generation. It is off by default.
 
-**What it covers.** The desk must be the direct primary, run on the daemon's host and have a recorded Claude session ID. A protected role, a router without a direct primary, a remote seat or a different provider is ineligible. It never designates lifecycle authority. A lifecycle-manager grant the operator already gave to the bound seat moves with the seat only in the case described under "The lifecycle-manager grant" below.
+**What it covers.** A direct-primary composite whose bound seat runs on the daemon's own host, is a Claude seat with a recorded session id, and is not role-protected. A role-protected holder, a router-backed composite, a seat on another host and a non-Claude seat are refused and reported as `ineligible`. It never designates lifecycle authority. A lifecycle-manager grant the operator already gave to the bound seat moves with the seat only in the case described under "The lifecycle-manager grant" below.
 
-Set `PENTACLE_ASSISTANT_AUTO_RESTORE=0` and restart the daemon to pause automatic recovery. An empty value also disables it. Remove the setting or use `1` to resume. Other values stop startup. For planned maintenance, create `assistant-auto-restore.inhibit` beside the daemon database. Remove it to resume. The file stops new automatic attempts. A resume already sent runs to completion, and operator requests still work.
+**Turning it on.** Set `PENTACLE_ASSISTANT_AUTO_RESTORE=1` in the daemon's environment and restart the daemon. Unset, empty or `0` leaves it off; any other value stops the daemon at startup. To hold it during planned maintenance, create the file `assistant-auto-restore.inhibit` beside the daemon database; remove the file to resume. The file stops new automatic work only: a resume that was already sent is still followed to its end, and an operator request is not held.
 
 **When it acts.** Only on proof that the bound seat is dead, checked when a restore starts and again before every attempt:
 
@@ -95,9 +95,7 @@ Refusals: `assistant_restore_unauthorized` without operator authority; `bad_requ
 
 Repeating a `request_id` returns `duplicate: true` and does nothing. There is no `agent-orch` subcommand or client button for this request yet.
 
-**Records.** Check `v2_assistant_restore_episode` for one row per recovery and `v2_assistant_restore_audit` for each attempt, binding change and delivery step.
-
-**Release check.** On a disposable service with a real Claude desk, stop only the desk process. Verify one automatic restore, the same stream and Claude session, a new binding generation and a reply from the restored desk. Then close the desk on purpose and verify that it stays closed. The automated tests in [test_assistant_auto_restore.py](../../services/chat-stream-v2/tests/soak/test_assistant_auto_restore.py) use a stand-in provider.
+**Records.** `v2_assistant_restore_episode` holds one row per restore (including the grant it recorded and what the bind did with it) and `v2_assistant_restore_audit` one row per step (created, each attempt and its outcome, bound, routing completed, exhausted, superseded, budget reset, operator request). The journeys are exercised on a disposable daemon by `PENTACLE_FORCE_LIVE_DAEMON=1 python3 -m pytest tests/soak/test_assistant_auto_restore.py` (in `services/chat-stream-v2`), with a stand-in provider. Before enabling this on an installation, the front-desk enablement gate requires one real-provider restore on a disposable daemon; the journeys above use a stand-in provider and do not establish that proof. The option stays off by default, no client button exists, and the state is readable through the API only.
 
 ### Automatic restore of the ruling authority
 
