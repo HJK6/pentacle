@@ -284,6 +284,15 @@ async def cleanup_pair(h, *, missing_target_origin=True, missing_picker_origin=T
     return target, picker
 
 
+async def check_missing_opening(h, tid):
+    # A checked desk finish needs opening proof. Legacy cleanup still grants no right to append.
+    args = dict(await request(h, tid, "checked"), ruling_message_id="send-cleanup")
+    with pytest.raises(ValueError, match="^thread_public_append_unauthorized$"):
+        await command(h, "finish", tid, caller=auth(h), **args)
+    assert (await command(h, "show", tid))["revision"] == args["expected_revision"]
+    await h.store.put(tags.CLOSE_CHECK, "off")
+
+
 @pytest.mark.parametrize("missing_target_origin,missing_picker_origin",
                          [(True, False), (False, True), (True, True), (False, False)])
 @pytest.mark.retired_evolution_path
@@ -301,6 +310,8 @@ def test_cleanup_does_not_require_or_confer_public_append(tmp_path, missing_targ
         before = await h.store.submit(origins)
         assert (tid not in before) == missing_target_origin
         assert (picker not in before) == missing_picker_origin
+        if missing_target_origin:
+            await check_missing_opening(h, tid)
         transitions = [("finish", "finished"), ("reopen", "open"), ("park", "parked"), ("reopen", "open")]
         for index, (action, state) in enumerate(transitions):
             args = dict(await request(h, tid, f"cleanup-{index}"), ruling_message_id="send-cleanup")
@@ -365,6 +376,7 @@ def test_cleanup_checks_every_linked_source(tmp_path, linked_to, guard, error):
             h.ledger.public_append_standing_checker = lambda conn, key: standing if key == source else False
         args = dict(await request(h, tid), ruling_message_id="send-cleanup")
         if error is None:
+            await check_missing_opening(h, tid)
             assert (await command(h, "finish", tid, caller=auth(h), **args))["state"] == "finished"
         else:
             with pytest.raises(ValueError, match=error):

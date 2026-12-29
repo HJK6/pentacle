@@ -523,6 +523,10 @@ def test_pending_merge_never_redirects_a_route(tmp_path, monkeypatch, phase):
             await filing.tick()
         if phase == "filed":
             await filing.tick()
+        # The close check catches the unsaved input first. The reply itself must still block an unchecked merge.
+        with pytest.raises(ValueError, match="thread_close_unsettled: .*messages not saved"):
+            await command(h, "merge.preview", a["thread_id"], survivor_id=other["thread_id"])
+        await h.store.put("thread.close.check", "off")
         with pytest.raises(ValueError, match="thread_pending_reply"):
             await command(h, "merge.preview", a["thread_id"], survivor_id=other["thread_id"])
         await filing.tick()

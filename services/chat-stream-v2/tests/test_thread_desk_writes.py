@@ -243,16 +243,26 @@ def test_after_a_finish_the_desk_answers_what_passed_to_it(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_after_a_finish_the_desk_saves_while_something_is_on_its_list(tmp_path):
+@pytest.mark.parametrize("checked", [True, False])
+async def test_after_a_finish_the_desk_saves_while_something_is_on_its_list(tmp_path, checked):
     import thread_duties
+    from thread_items import items
 
     async with daemon(tmp_path) as h:
         desk = await public_thread(h)
         source = await input_source(h, "goal")
         facts = [{"kind": "objective", "text": "Goal", "source": source}]
+        if not checked:
+            await h.store.put("thread.close.check", "off")
         await command(h, "finish", h.thread, caller=desk)
-        with pytest.raises(ValueError, match=UNAUTHORIZED):
-            await update(h, "nothing-left", facts, caller=desk)
+        # A checked finish already gave the unsaved message to the desk.
+        if checked:
+            filing = (await items(h))["file"]
+            assert filing["source_id"] == h.thread + ":file:" + h.thread
+            assert json.loads(filing["source_ids"]) == ["goal"]
+        else:
+            with pytest.raises(ValueError, match=UNAUTHORIZED):
+                await update(h, "nothing-left", facts, caller=desk)
 
         def take(conn):
             with conn:
@@ -260,7 +270,8 @@ async def test_after_a_finish_the_desk_saves_while_something_is_on_its_list(tmp_
                     "file:" + h.thread, "Save one message", "thread_close_unsettled", ids=("goal",)),
                     h.composite.owed.binding(conn))
 
-        await h.store.submit(take)
+        if not checked:
+            await h.store.submit(take)
         with pytest.raises(ValueError, match=UNAUTHORIZED):
             await update(h, "lead", facts)
         assert (await update(h, "desk", facts, caller=desk))["changed"] == 1
