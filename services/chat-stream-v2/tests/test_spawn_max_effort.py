@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +18,7 @@ LOCAL = launch.local_machine(
 
 
 def _controller() -> SpawnCtl:
-    return SpawnCtl(store=None, sessions=None, tmux=object(), machine=LOCAL, hosts=None)
+    return SpawnCtl(store=None, sessions=SimpleNamespace(local_host=LOCAL.name), tmux=object(), machine=LOCAL, hosts=None)
 
 
 @pytest.mark.parametrize("model", ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"])

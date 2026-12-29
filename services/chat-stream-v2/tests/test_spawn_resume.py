@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import launch
 import pytest
@@ -147,7 +148,7 @@ def test_resume_payload_builds_native_resume_launch_without_fresh_session_id() -
     """The accepted RPC field must control the native provider launch identity."""
     controller = SpawnCtl(
         store=None,
-        sessions=None,
+        sessions=SimpleNamespace(local_host=LOCAL.name),
         tmux=object(),
         machine=LOCAL,
         hosts=None,

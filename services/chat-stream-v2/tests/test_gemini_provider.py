@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -304,7 +305,7 @@ def test_bootstrap_parser_accepts_explicit_gemini_without_side_effects(tmp_path)
 def test_daemon_tuple_resolution_carries_native_identity_and_configured_binary(tmp_path, monkeypatch):
     from spawnctl import SpawnCtl
     home, machine = _fake_machine(tmp_path, monkeypatch)
-    ctl = SpawnCtl(store=None, sessions=None, tmux=object(), machine=machine, hosts=None)
+    ctl = SpawnCtl(store=None, sessions=SimpleNamespace(local_host=machine.name), tmux=object(), machine=machine, hosts=None)
     command, resolution, overrides = asyncio.run(ctl._resolve_launch(
         {"provider":"gemini", "model":"gemini-3.1-pro-preview", "effort":"default"}, "local", "v2-fixture"))
     assert resolution["actual_launch_tuple"] == {"provider":"gemini", "model":"gemini-3.1-pro-preview", "effort":"default"}
