@@ -61,3 +61,44 @@ def test_retention_exchange_check_uses_the_ref_index_and_keeps_the_same_rows(mon
     assert indexed == unindexed
     assert set(HELD) <= indexed and not {"report-shares-id", "old-0", "old-1"} & indexed
     assert {f"new-{i}" for i in range(2, 10)} <= indexed
+
+
+def test_cleanup_only_visits_older_rows_after_index_build(monkeypatch):
+    """Keep the same newest rows even when timestamps tie or arrive out of order."""
+    monkeypatch.setattr(store_module, "TELL_RETENTION", 3)
+
+    async def run(build):
+        store = Store(":memory:")
+        store.start()
+        try:
+            if build:
+                await store.build_lookup_indexes()
+            statements = []
+
+            def seed(conn):
+                with conn:
+                    conn.executemany(
+                        "INSERT INTO v2_tell_deliveries(tell_id,reply,created_at) VALUES(?,?,?)",
+                        [(key, '{"reply":{"delivery_status":"delivered"}}', stamp)
+                         for key, stamp in (("late", 10), ("z", 20), ("a", 20), ("b", 20), ("older", 5))])
+                conn.set_trace_callback(statements.append)
+
+            await store.submit(seed)
+            await store.put_tell_delivery("latest", {"reply": {"delivery_status": "delivered"}})
+
+            def inspect(conn):
+                conn.set_trace_callback(None)
+                delete = next(s for s in statements if s.lstrip().startswith("DELETE FROM v2_tell_deliveries"))
+                plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + delete)]
+                return {row[0] for row in conn.execute("SELECT tell_id FROM v2_tell_deliveries")}, plan
+
+            return await store.submit(inspect)
+        finally:
+            store.stop()
+
+    before, _ = asyncio.run(run(False))
+    after, plan = asyncio.run(run(True))
+    assert before == after == {"latest", "z", "a"}
+    assert any("USING COVERING INDEX idx_tell_retention" in step for step in plan), plan
+    assert any("SEARCH v2_tell_deliveries USING INTEGER PRIMARY KEY" in step for step in plan), plan
+    assert not any("TEMP B-TREE FOR ORDER BY" in step for step in plan), plan
