@@ -90,17 +90,23 @@ def _wsl_interop_export() -> str:
             '[ -n "$interop" ] && export WSL_INTEROP="$interop"; exec ')
 
 
-def _claude_seat_settings(*, account, peer_helper, no_connectors, route, memory_root):
-    """Use the seat host's helper release. A missing hook exits 1 and never blocks."""
+def _hook_paths(peer_helper):
     helper = peer_helper if isinstance(peer_helper, dict) else {}
     python, script = helper.get("python"), helper.get("script")
     if not all(isinstance(p, str) and os.path.isabs(p) and Path(p).name for p in (python, script)):
         python, script = sys.executable, str(Path(__file__).resolve())
-        if route == "peer":
-            route = "account" if account else "bare"
+        return python, Path(script).with_name("tools"), False
+    return python, Path(script).with_name("tools"), True
+
+
+def _claude_seat_settings(*, account, peer_helper, no_connectors, route, memory_root):
+    """Use the seat host's helper release. A missing hook exits 1 and never blocks."""
+    python, tools, peer = _hook_paths(peer_helper)
+    if route == "peer" and not peer:
+        route = "account" if account else "bare"
 
     def hook(matcher, filename, *args):
-        path = str(Path(script).with_name("tools") / filename)
+        path = str(tools / filename)
         quoted = shlex.quote(path)
         # Python exits 2 on an unreadable file. Claude treats that as an explicit refusal.
         command = f"test -f {quoted} && test -r {quoted} && exec " + shlex.join([python, "-I", path, *args])
@@ -597,6 +603,26 @@ def _gemini_command(
     )
 
 
+# Exact session definitions reviewed with Codex hooks/list. A change needs a new
+# review and pin. Never import trust from a home or approve unrelated hooks.
+_CODEX_HOOKS = (
+    ("^(Bash|apply_patch)$",
+     '"$PENTACLE_HOOK_PYTHON" -I "$PENTACLE_HOOK_DIR/edit_gate.py" codex "$PENTACLE_HOOK_MEMORY" >/dev/null 2>&1 || :',
+     "sha256:a66ced16bd043477e04d4a45ea216889a94f1fbdd6598512d065d19ba5701461"),
+)
+
+
+def _codex_hook_args():
+    hooks, state = [], []
+    for index, (matcher, command, digest) in enumerate(_CODEX_HOOKS):
+        hooks.append('{matcher=' + json.dumps(matcher) + ',hooks=[{type="command",command='
+                     + json.dumps(command) + ',timeout=5}]}')
+        key = f"/<session-flags>/config.toml:pre_tool_use:{index}:0"
+        state.append(json.dumps(key) + '={trusted_hash=' + json.dumps(digest) + '}')
+    return ["-c", "hooks.PreToolUse=[" + ",".join(hooks) + "]",
+            "-c", "hooks.state={" + ",".join(state) + "}"]
+
+
 def _codex_command(
     machine: LocalMachine, tmux_session: str, stream_token_file: str,
     *, launch_model: str | None, launch_effort: str | None,
@@ -604,6 +630,7 @@ def _codex_command(
     initial_prompt_file: str | None = None,
     launch_cwd: str | None = None,
     resume_session_id: str | None = None,
+    peer_helper=None, memory_root=None,
 ) -> str:
     """The codex launch shell command (v1 codex_provider.py:_codex_launch_prefix).
 
@@ -663,11 +690,15 @@ def _codex_command(
         if instruction not in existing
     )
     merged = "\n\n".join(merged_parts)
+    args.extend(_codex_hook_args())
     args.extend(["-c", f"developer_instructions={merged}"])
     if resume_session_id is not None:
         args.extend(["resume", resume_session_id])
     argv = " ".join(shlex.quote(part) for part in [executable, *args])
-    env_prefix = f"{stream_env_assignments(machine, tmux_session, stream_token_file)} "
+    python, tools, _ = _hook_paths(peer_helper)
+    env_prefix = (f"{stream_env_assignments(machine, tmux_session, stream_token_file)} "
+                  f"PENTACLE_HOOK_PYTHON={shlex.quote(python)} PENTACLE_HOOK_DIR={shlex.quote(str(tools))} "
+                  f"PENTACLE_HOOK_MEMORY={shlex.quote(str(memory_root or ''))} ")
     if initial_prompt_file:
         # Keep the prompt out of tmux's command line. The sentinel preserves
         # trailing newlines through command substitution, then Codex receives
@@ -823,7 +854,7 @@ def build_launch(
         command = _codex_command(
             machine, tmux_session, stream_token_file,
             launch_model=launch_model, launch_effort=launch_effort,
-            operator_facing=operator_facing,
+            operator_facing=operator_facing, peer_helper=peer_helper, memory_root=memory_root,
             initial_prompt_file=initial_prompt_file,
             launch_cwd=resume_cwd or cwd,
             resume_session_id=resume_session_id,

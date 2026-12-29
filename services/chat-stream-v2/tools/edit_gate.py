@@ -1,4 +1,4 @@
-"""Claude PreToolUse. Only an explicit enforce answer can return blocking exit 2."""
+"""PreToolUse. Only an explicit Claude enforce answer can return blocking exit 2."""
 from __future__ import annotations
 
 import json
@@ -61,14 +61,74 @@ def origins(tree, memory, deadline, seen=()):
     return result
 
 
+def shell_targets(command, cwd):
+    """Literal destinations only. Never run shell input or expand expressions."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>\n")
+    lexer.whitespace, lexer.whitespace_split = " \t\r", True
+    words = []
+    heredoc = False
+    for token in lexer:
+        if token.startswith("<<"):
+            heredoc = True
+            next(lexer, None)
+            continue  # Finish the redirects on this line, then skip the body.
+        if token in {">", ">>", "&>", "&>>", ">|"}:
+            yield cwd / next(lexer, "")
+        elif token == ">&":
+            next(lexer, None)
+        elif token.strip(";&|\n"):
+            words.append(token)
+        else:
+            yield from operands(words, cwd)
+            if heredoc and "\n" in token:
+                return
+            if len(words) == 2 and words[0] == "cd":
+                cwd = cwd / words[1]
+            words = []
+    yield from operands(words, cwd)
+
+
+def operands(words, cwd):
+    if not words:
+        return
+    tool, args = Path(words[0]).name, words[1:]
+    paths = [arg for arg in args if arg and not arg.startswith("-")]
+    if tool in ("cp", "install"):
+        paths = paths[-1:]
+    elif tool == "sed" and any(arg.startswith("-i") for arg in args):
+        paths = paths[-1:]
+    elif tool not in ("tee", "touch", "mv", "rm", "truncate"):
+        return
+    for path in paths:
+        yield cwd / path
+
+
+def targets(event):
+    tool, inputs = event["tool_name"], event["tool_input"]
+    cwd = Path(event["cwd"])
+    if not cwd.is_absolute():
+        raise ValueError("missing cwd")
+    if tool == "apply_patch":
+        for line in inputs["command"].splitlines():
+            match = re.fullmatch(r"\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)", line)
+            if match:
+                yield cwd / match[1]
+    elif tool == "Bash":
+        for path in shell_targets(inputs["command"], cwd):
+            if path != cwd and not any(c in str(path) for c in "$`*?~"):
+                yield path
+    else:
+        field = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebook_path"}[tool]
+        for entry in inputs if isinstance(inputs, list) else [inputs]:
+            if not isinstance(entry[field], str) or not entry[field]:
+                raise ValueError("missing path")
+            yield cwd / entry[field]
+
+
 def repositories(event, memory, deadline):
-    field = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebook_path"}[event["tool_name"]]
-    inputs = event["tool_input"]
     trees = {}
-    for entry in inputs if isinstance(inputs, list) else [inputs]:
-        if not isinstance(entry[field], str) or not entry[field] or not Path(event["cwd"]).is_absolute():
-            raise ValueError("missing path")
-        path = (Path(event["cwd"]) / entry[field]).resolve()
+    for target in targets(event):
+        path = target.resolve()
         if path.is_relative_to(memory):
             continue
         parent = next(p for p in path.parents if p.is_dir())
@@ -91,6 +151,8 @@ def main(route, root):
     event = json.load(sys.stdin)
     if event.get("hook_event_name") != "PreToolUse":
         return
+    if route == "codex" and next(targets(event), None) is None:
+        return
     cli = ["agent-orch", "work", "edit-check"]
     if not root:
         # Peer paths belong to the seat's own CLI configuration.
@@ -110,7 +172,7 @@ def main(route, root):
             return
     payload = {"route": route, "trees": list(trees.values()), "cause": cause}
     result = run(cli, deadline, json.dumps(payload))
-    if result.returncode or cause:
+    if route == "codex" or result.returncode or cause:
         return
     answer = json.loads(result.stdout)
     if (answer.get("type") == "work.edit.check.ok" and answer.get("decision") == "refuse"

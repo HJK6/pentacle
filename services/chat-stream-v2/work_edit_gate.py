@@ -1,4 +1,4 @@
-"""One uncached edit decision per verified Claude call. No work or seat writes."""
+"""One uncached edit decision per verified edit call. No work or seat writes."""
 from __future__ import annotations
 
 import asyncio
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import time
+import uuid
 
 from store_watch_wake import _session
 from store_work_index import _state_conn
@@ -16,13 +17,13 @@ from work_attendance import attendance_desk_conn, attendance_ids
 from work_owed import _observation
 
 log = logging.getLogger("chat_streamd_v2.edit_gate")
-ROUTES = ("account", "bare", "peer", "resume", "handoff", "no-connectors")
+ROUTES = ("account", "bare", "peer", "resume", "handoff", "no-connectors", "codex")
 
 
-def attendance(conn, stream, generation):
+def attendance(conn, stream, generation, provider):
     row = _session(conn, stream)
     if (not row or row["session_generation"] != generation or row["status"] != "open"
-            or row["provider"] != "claude"):
+            or row["provider"] != provider):
         return None, {}, "seat_unknown"
     role = "desk" if attendance_desk_conn(conn) == (stream, generation) else row["role"]
     state = _state_conn(conn)
@@ -94,10 +95,11 @@ class EditGate:
         auth = msg.get("_auth_context") or {}
         stream = auth.get("stream_id") if auth.get("token_verified") else None
         route = msg.get("route") if msg.get("route") in ROUTES else "unknown"
+        codex = route == "codex"
         role, statuses, remotes = None, {}, []
         try:
             mode, memory, fleet = await asyncio.to_thread(configuration, self.path, self.memory)
-            reply["mode"] = mode
+            reply["mode"] = "observe" if codex and mode != "off" else mode
             if mode == "off":
                 return reply
             trees = msg["trees"]
@@ -110,14 +112,15 @@ class EditGate:
             reason = "seat_unknown"
             if stream and auth.get("session_generation"):
                 role, statuses, reason = await self.store.read_feature(
-                    lambda conn: attendance(conn, stream, auth["session_generation"]), deadline_s=0.5)
+                    lambda conn: attendance(conn, stream, auth["session_generation"],
+                                            "codex" if codex else "claude"), deadline_s=0.5)
                 if msg.get("cause") in ("memory_unknown", "repository_unknown"):
                     reason = msg["cause"]
                 elif memory is None:
                     reason = "memory_unknown"
                 elif not set(remotes).difference(memory):
                     reason = "memory" if remotes else "no_remote"
-            if reason in ("no_item", "not_started"):
+            if not codex and reason in ("no_item", "not_started"):
                 detail = ", ".join(f"{key} ({value})" for key, value in statuses.items())
                 message = ("No work item in progress. " + detail + "\n" + guidance(stream, role, statuses, fleet))
                 reply.update(decision="refuse" if mode == "enforce" else "allow",
@@ -126,9 +129,13 @@ class EditGate:
             log.warning("edit check unavailable (%s)", type(exc).__name__)
             reason, remotes = "check_error", []
         reply["reason"] = reason
-        outcome = ("would_refuse" if reply["decision"] == "allow" and "message" in reply
-                   else reply["decision"])
+        outcome = reply["decision"]
+        if outcome == "allow" and reason in ("no_item", "not_started"):
+            outcome = "would_refuse"
         self.counts[route + "." + outcome] += 1
-        log.info("edit_gate %s", json.dumps(dict(seat=stream, role=role, route=route, origins=remotes,
-                                                reason=reason, mode=reply.get("mode"), outcome=outcome)))
+        record = dict(seat=stream, role=role, route=route, origins=remotes,
+                      reason=reason, mode=reply.get("mode"), outcome=outcome)
+        if codex and outcome == "would_refuse":
+            record["receipt"] = uuid.uuid4().hex
+        log.info("edit_gate %s", json.dumps(record))
         return reply
