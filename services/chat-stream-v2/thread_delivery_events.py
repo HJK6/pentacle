@@ -15,6 +15,7 @@ from store_work_lanes import OPEN_WORK_STATES, _session_conn, qualified_lead_lan
 import thread_direct_tell_archive as tell_archive
 import thread_peer_ingress as peer
 import thread_tags as tags
+from work_lane_bindings import lead_bindings
 
 OUTBOX = "v2_outbound_notices"
 TELLS = "v2_tell_deliveries"
@@ -153,11 +154,8 @@ def _desk_name(conn):
 
 
 def _lead_change(row):
-    """Return incoming and outgoing bindings for legacy and thread-owned lanes."""
-    payload = _object(row["payload_json"])
-    if row["operation"] == "lead_handoff" and ("to" in payload or "from" in payload):
-        return _object(payload.get("to")), _object(payload.get("from"))
-    return _object(payload.get("lead")), _object(payload.get("prior_lead"))
+    incoming, outgoing = lead_bindings(row["operation"], _object(row["payload_json"]))
+    return _object(incoming), _object(outgoing)
 
 
 class LeadHistory:
