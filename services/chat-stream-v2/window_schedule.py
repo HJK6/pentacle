@@ -932,7 +932,9 @@ class WindowSchedule:
             "spec_ids": admission_spec_ids,
             "target_sha": target_sha,
         })
-        if "routing" not in msg:
+        # A fresh V2 request already carries the resolved tuple for validate_v2.
+        # Its nullable requested fields describe only what the caller specified.
+        if "routing" not in msg and (msg.get("schema") is None or msg.get("handoff")):
             admission_msg.update(provider=requested_provider or msg.get("provider"),
                                  model=requested_model or None, effort=requested_effort or None)
         if guard_template is not None:
