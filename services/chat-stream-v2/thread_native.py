@@ -431,9 +431,9 @@ def _complete(conn, assignment, birth, previous, final, revisions):
 
 def _machine_input(conn, event, event_id):
     """Only its own verified delivery makes an input a machine's. An unknown one may be the operator's."""
-    from tell_proof import delivery_wire, input_origin, retained_proof
+    from tell_proof import delivery_wire, input_origin, matching_tells, retained_proof
 
-    origin = input_origin(conn, event, event_id)
+    origin = input_origin(conn, event, event_id, indexed_tells=True)
     if origin["kind"] != "unknown":
         return origin["verified"] and origin["kind"] in ("peer", "service")
     stream, text = event.get("stream_id"), delivery_wire(event)
@@ -443,9 +443,7 @@ def _machine_input(conn, event, event_id):
 
     # Count matching tells before filtering by kind. Even an unmarked second tell
     # makes ownership unclear, and other notices can carry the operator's words.
-    rows = conn.execute("""SELECT tell_id,reply FROM v2_tell_deliveries
-        WHERE json_extract(reply,'$.delivery.to_stream_id')=?
-        AND json_extract(reply,'$.delivery.text')=? LIMIT 2""", (stream, text)).fetchall()
+    rows = matching_tells(conn, stream, text, limit=2).fetchall()
     if len(rows) != 1 or not conn.execute("""SELECT 1 FROM v2_outbound_notices
             WHERE tell_id=? AND recipient_stream_id=? AND body=?
             AND kind IN ('thread_plus_title','thread_lane','title_nudge','thread_status_reminder','thread_review_notice')""",
@@ -554,7 +552,8 @@ def _still_its_answer(conn, assignment, admitted, final):
         (thread, assignment["assignment_sequence"], stream, assignment["generation"])))
     return all(end < start or said < (end if said.microsecond else end.replace(microsecond=0)) for end in ends)
 
-def decision(conn, row, archived):
+
+def decision(conn, row, archived, windows=None):
     """The turn that answers this message, for the lead that received it, also when it no longer leads."""
     stream, request = row["subject_stream"], row["subject_id"]
     rows, source = _proof(conn, stream, request)
@@ -565,7 +564,16 @@ def decision(conn, row, archived):
     if (not final or tags.instant(final["event_ts"]) > tags.instant(row["happened_at"]) + filing.REPLY_WINDOW
             or not _still_its_answer(conn, assignment, rows[0]["created_at"], final)):
         return None
-    turn = window(conn, assignment, final=final)
+    if windows is None:
+        # Credit can commit an answer between decisions.
+        turn = window(conn, assignment, final=final)
+    else:
+        # A doubtful window is shared too. Keep the full assignment and final so
+        # different admissions or conflicting retained copies cannot share proof.
+        scope = json.dumps(assignment, sort_keys=True), tuple(final)
+        if scope not in windows:
+            windows[scope] = window(conn, assignment, final=final)
+        turn = windows[scope]
     if not turn or request not in turn[1]:
         return None
     key, revisions = turn

@@ -895,16 +895,30 @@ def retained_proof(conn, payload, *, deliveries=None, hot_only=False):
                       event_ts=str(timestamp) if timestamp else None).audit_fields()
 
 
+def _all_tells_indexed(conn):
+    # The partial index holds only valid rows, so equal counts prove there is no other row to check.
+    total, valid = conn.execute(
+        "SELECT (SELECT count(*) FROM v2_tell_deliveries),"
+        f"(SELECT count(*) FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID})").fetchone()
+    return total == valid
+
+
+def matching_tells(conn, target, text, *, limit=-1):
+    """Use the delivery index only when it covers every row in this snapshot."""
+    if conn.in_transaction and _all_tells_indexed(conn):
+        where = f"{DELIVERY_PROOF_VALID} AND {DELIVERY_PROOF_TARGET}=? AND {DELIVERY_PROOF_WIRE}=?"
+    else:
+        # Keep the original JSON errors and matching rules for unindexed rows.
+        where = "json_extract(reply,'$.delivery.to_stream_id')=? AND json_extract(reply,'$.delivery.text')=?"
+    return conn.execute(f"SELECT tell_id,reply FROM v2_tell_deliveries WHERE {where} LIMIT ?", (target, text, limit))
+
+
 def _rival_rows(conn, target):
     """Every delivery that can rival one for `target`: its own, and each row SQLite cannot give a target."""
     fields = "SELECT tell_id,reply FROM v2_tell_deliveries WHERE"
     rows = [row for match, args in ((f"{DELIVERY_PROOF_TARGET}=?", (target,)), (f"{DELIVERY_PROOF_TARGET} IS NULL", ()))
             for row in conn.execute(f"{fields} {DELIVERY_PROOF_VALID} AND {match}", args)]
-    # The partial index holds only valid rows, so equal counts prove there is no other row to check.
-    total, valid = conn.execute(
-        "SELECT (SELECT count(*) FROM v2_tell_deliveries),"
-        f"(SELECT count(*) FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID})").fetchone()
-    if total != valid:
+    if not _all_tells_indexed(conn):
         rows += conn.execute(f"{fields} NOT {DELIVERY_PROOF_VALID}").fetchall()
     return rows
 
@@ -1186,7 +1200,7 @@ def turn_input_origin(conn, event, event_id):
         return input_origin(conn, event, event_id, hot_only=True)
 
 
-def input_origin(conn, event, event_id, *, deliveries=None, hot_only=False):
+def input_origin(conn, event, event_id, *, deliveries=None, hot_only=False, indexed_tells=False):
     """Read-only classification against exact dispatch/delivery occurrence."""
     text = delivery_wire(event)
     target = event.get('stream_id')
@@ -1201,6 +1215,8 @@ def input_origin(conn, event, event_id, *, deliveries=None, hot_only=False):
         return {'kind': 'operator', 'verified': True, 'generation': None}
     matches = []
     payloads = deliveries.candidates(conn, target, text) if deliveries is not None else None
+    if deliveries is None and indexed_tells:
+        payloads = [json.loads(row["reply"]) for row in matching_tells(conn, target, text)]
     if payloads is None:
         payloads = [json.loads(row["reply"]) for row in conn.execute(
             "SELECT reply FROM v2_tell_deliveries WHERE json_extract(reply,'$.delivery.to_stream_id')=? "
