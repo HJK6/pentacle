@@ -117,7 +117,7 @@ async def test_fact_labels_activation_boundary_and_mark_conflict(tmp_path):
     from test_thread_lead_moves import auth
     from test_thread_registry import tag
 
-    async with daemon(tmp_path) as h:
+    async with daemon(tmp_path, front_desk=True) as h:
         await public_thread(h)
         old = await input_source(h, "old", "Before activation")
         await enable(h)
@@ -519,7 +519,7 @@ async def test_late_filing_waits_and_claim_survives_lead_replacement(tmp_path):
     from outbound_notices import OutboundNoticeQueue
     from test_thread_registry import tag
 
-    async with daemon(tmp_path) as h:
+    async with daemon(tmp_path, front_desk=True) as h:
         await public_thread(h)
         # An admitted message before the activation cannot enter through late tagging.
         await desk_input(h, "old-admission")

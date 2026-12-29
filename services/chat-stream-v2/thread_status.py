@@ -8,6 +8,7 @@ import sqlite3
 
 from _shared.advisor_rule import OPERATOR_ORIGIN
 from retention import RetentionError
+import store_lifecycle_authority
 import store_work_lanes
 import thread_composite
 import thread_direct
@@ -567,7 +568,9 @@ def attach_list_previews(result, previews, args):
 def _frontier(conn):
     """Physical admission order is independent of filing time and clock precision."""
     try:
-        if peer.activation(conn) is None or peer.direct_input_start(conn) is None:
+        # Only a configured front desk starts peer filing. Local threads use direct input.
+        if peer.direct_input_start(conn) is None or (
+                store_lifecycle_authority.configured(conn) and peer.activation(conn) is None):
             return None
         route = tags.history_query(conn, f"SELECT coalesce(max(event_id),0) FROM {tags.ROUTE_TABLE}").fetchone()[0]
         tell = conn.execute(f"SELECT coalesce(max(rowid),0) FROM {peer.TELL_TABLE}").fetchone()[0]
