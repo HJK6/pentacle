@@ -17,7 +17,7 @@ const SHARED: Record<string, string | null> = {
   'src/services/lanesMap.ts': 'd8b63b8248ef129dcb0784e8a8360726f890e21d',
   'src/services/readableLanes.ts': '8b7b87d36068d579b8ec857f730806c9e3332b85',
   'src/types/laneViewTypes.ts': '01bb3ae5da4dc4828f026d8b525ea6f28666d7db',
-  'tests/fixtures/acceptance-cases.json': '1dd75263d54bb1ea2ee87c823b9f6152eedb0114',
+  'tests/fixtures/acceptance-cases.json': '82640ada6b6ee78abb408313f153db68250c8cb1',
   'tests/fixtures/item-check-cases.json': '46d453586f6a86ac570de5eed6362cc060730706',
   'tests/fixtures/item-status-cases.json': '6a178d28630b2f85e7146081f12666d3085b000a',
   'tests/laneProjects.test.ts': 'cff44d36d26bc408648f54ff87e7a27db125e67b',

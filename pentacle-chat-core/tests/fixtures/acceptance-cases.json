@@ -960,6 +960,80 @@
    "complete": false
   },
   {
+   "name": "a main heading with a box at its end does not end the checks",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n## Backup created [x]\n- [ ] Two\n## Copy sent [??]\n- [ ] Three\n## See [notes](https://example.org)\n- [ ] Other\n",
+   "error": null,
+   "counts": {
+    "passed": 1,
+    "waived": 0,
+    "open": 2,
+    "tracked": 0,
+    "parked": 0,
+    "total": 3
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "Two",
+     "disposition": "open"
+    },
+    {
+     "title": "Three",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
+   "name": "the neighbours of a box do not matter",
+   "status": "in_progress",
+   "text": "## Acceptance Criteria\n- [x] One\n## Backup [ ]: restore\n- [ ]: Two\n- [?][a] Three\n- [x]: Four\n- [x] (five) Five\n- [ ] [six](https://example.org) Six\n## See [x](https://example.org)\n- [ ] Other\n",
+   "error": null,
+   "counts": {
+    "passed": 3,
+    "waived": 0,
+    "open": 4,
+    "tracked": 0,
+    "parked": 0,
+    "total": 7
+   },
+   "rows": [
+    {
+     "title": "One",
+     "disposition": "done"
+    },
+    {
+     "title": "## Backup [ ]: restore",
+     "disposition": "open"
+    },
+    {
+     "title": ": Two",
+     "disposition": "open"
+    },
+    {
+     "title": "[a] Three",
+     "disposition": "open"
+    },
+    {
+     "title": ": Four",
+     "disposition": "done"
+    },
+    {
+     "title": "(five) Five",
+     "disposition": "done"
+    },
+    {
+     "title": "[six](https://example.org) Six",
+     "disposition": "open"
+    }
+   ],
+   "complete": false
+  },
+  {
    "name": "a box in a heading counts beside an unclear fence",
    "status": "in_progress",
    "text": "## Acceptance Criteria\n- [x] One\n```\n### [ ] Two\n## Later\n```\ncode\n```\n",
