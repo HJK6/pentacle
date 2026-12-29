@@ -290,7 +290,7 @@ export function projectConnector(ids: readonly string[], positions: ReadonlyMap<
 }
 
 type ProjectNode = MapName & { entry: ReadableLaneEntry; group?: string };
-type ProjectPlace = MapPoint & { node: ProjectNode; ring: 'in' | 'out' };
+type ProjectPlace = MapPoint & { node: ProjectNode; ring: 'in' | 'out'; hideLabel?: boolean };
 type ProjectPlan = {
   cx: number; cy: number; height: number; radius: number; outerRadius: number; size: number; hub: number;
   inner: MapPoint[]; outer: OuterNode[]; links: MapLink[]; innerBoxes?: MapBox[];
@@ -303,16 +303,63 @@ type ProjectPlan = {
 type ProjectState = { plans: Record<string, ProjectPlan>; at: Record<string, Record<string, ProjectPlace>>; dots: Record<string, string[]>; names: Record<string, { x: number; y: number; title: string } | null>; back: Record<string, string[]> };
 type RelativePlace = MapPoint & { node?: ProjectNode; chip?: { tone: 'busy' | 'quiet'; ids: string[] }; box: MapBox };
 /** `active`, `extra` and `quiet` are who stands on each ring, in the order the rings take them. */
-type RelativePlan = { radius: number; size: number; inner: (MapPoint & { node: ProjectNode; box: MapBox })[]; outer: RelativePlace[]; outerRadius: number; top: number; bottom: number; pad: number; minHeight: number;
+type RelativePlan = { hiddenLabels?: Set<string>; radius: number; size: number; inner: (MapPoint & { node: ProjectNode; box: MapBox })[]; outer: RelativePlace[]; outerRadius: number; top: number; bottom: number; pad: number; minHeight: number;
   active: ProjectNode[]; extra: ProjectNode[]; quiet: ProjectNode[] };
 const angleClock = (p: MapPoint) => (Math.atan2(p.x, -p.y) * 180 / Math.PI + 360) % 360;
 const angleDistance = (a: number, b: number) => { const d = Math.abs(a - b) % 360; return Math.min(d, 360 - d); };
 const touches = (a: MapBox, b: MapBox, gap: number) => a[0] < b[2] + gap && b[0] < a[2] + gap && a[1] < b[3] + gap && b[1] < a[3] + gap;
 const expandProjectBox = (box: MapBox, x: number, y: number, size: number, node?: ProjectNode): MapBox => node?.entry.project && !node.group ? [Math.min(box[0], x - size / 2 - 11), y - size / 2 - 11, Math.max(box[2], x + size / 2 + 11), box[3] + 11] : box;
 /** An open project's plan starts from the closed plan; `anchor` is where the project stood on it and `members` are its lanes. */
-type PlanHint = { minRadius: number; closed?: RelativePlan; anchor?: { id: string; ring: 'in' | 'out'; rad: number; deg: number }; members?: ProjectNode[] };
+type PlanHint = { labels?: MapLabels; minRadius: number; closed?: RelativePlan; anchor?: { id: string; ring: 'in' | 'out'; rad: number; deg: number }; members?: ProjectNode[] };
 /* An open project's outer circle: each place may sway this far from where the rule below aims it, tried in these steps (degrees). */
 const SWAY = 60, SWAY_STEP = 2, MEMBER_WEIGHT = 4, MAX_UNIT = 36;
+/** Bounds of each rendered line relative to the centre of its button. */
+type MapLabels = { project: string; heading?: number; boxes: Record<string, MapBox[]> };
+
+function captionAt(place: RelativePlace, labels: MapLabels): MapBox[] {
+  const lines = place.node && labels.boxes[place.node.id];
+  return (lines || []).map(([l,t,r,b]) => [place.x+l, place.y+t, place.x+r, place.y+b]);
+}
+
+function overlap(a: MapBox[], b: MapBox[]) {
+  let area = 0;
+  for (const x of a) for (const y of b) {
+    if (touches(x, y, 0)) area += (Math.min(x[2], y[2]) - Math.max(x[0], y[0]))
+      * (Math.min(x[3], y[3]) - Math.max(x[1], y[1]));
+  }
+  return area;
+}
+
+/** Test the original positions first, then both directions in increasing order.
+ * Only crossing text can trigger a turn. A circle touching text cannot. */
+function turnInner(at: (turn: number) => RelativePlan['inner'], labels: MapLabels, outer: RelativePlace[]) {
+  const rim = outer.map(p => ({ node: p.node, lines: captionAt(p, labels) }));
+  const assess = (degrees: number) => {
+    const inner = at(degrees * Math.PI / 180), hidden = new Set<string>();
+    const text = inner.map(p => captionAt(p, labels));
+    let fixed = 0, dim = 0;
+    for (const [i, lines] of text.entries()) {
+      for (let j = 0; j < i; j++) fixed += overlap(lines, text[j]);
+      for (const q of rim) {
+        const area = overlap(lines, q.lines);
+        if (!area || !q.node) continue;
+        if (q.node.entry.cls === 'working' || q.node.entry.cls === 'moving') fixed += area;
+        else { dim += area; hidden.add(q.node.id); }
+      }
+    }
+    return { inner, hidden, fixed, dim };
+  };
+  let best = assess(0);
+  for (let d = 0.25; d <= 45; d += 0.25) {
+    for (const turn of [d, -d]) {
+      if (!best.fixed && !best.dim) return best;
+      const next = assess(turn);
+      if (next.fixed < best.fixed || (next.fixed === best.fixed && next.dim < best.dim)) best = next;
+    }
+  }
+  return best;
+}
+
 function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): RelativePlan {
   let active: ProjectNode[], extra: ProjectNode[], quiet: ProjectNode[];
   const closed = hint.closed, anchor = hint.anchor;
@@ -337,11 +384,14 @@ function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): Relat
   // A project that opens on the outer circle leaves the inner ring as the closed map has it.
   const still = closed && anchor?.ring === 'out' ? closed : undefined;
   const radius = still ? still.radius : wide ? (active.length > 6 ? 118 : 108) : active.length <= 4 ? 94 : active.length === 5 ? 96 : active.length === 6 ? 98 : 104;
-  const inner = still ? still.inner : active.map((node, i) => {
-    const angle = -Math.PI / 2 + rot + 2 * Math.PI * i / active.length, x = radius * Math.cos(angle), y = radius * Math.sin(angle);
+  const innerAt = (turn: number) => active.map((node, i) => {
+    const angle = -Math.PI / 2 + rot + turn + 2 * Math.PI * i / active.length, x = radius * Math.cos(angle), y = radius * Math.sin(angle);
     const base = wide ? [x - Math.max(size / 2, Math.min(124, 12 + 7.1 * node.title.length) / 2), y - size / 2, x + Math.max(size / 2, Math.min(124, 12 + 7.1 * node.title.length) / 2), y + size / 2 + 5 + 16 * Math.ceil(7.1 * node.title.length / 112) + 13] as MapBox : innerBox(x, y, node.title);
     return { node, x, y, box: expandProjectBox(base, x, y, size, node) };
   });
+  const adjusted = closed && anchor?.ring === 'in' && width >= OUTER_STAYS_FROM && hint.labels
+    ? turnInner(innerAt, hint.labels, closed.outer) : undefined;
+  const inner = still?.inner ?? adjusted?.inner ?? innerAt(0);
   if (wide) {
     const boxes: MapBox[] = [[-radius - size / 2, -radius - size / 2, radius + size / 2, radius + size / 2], ...inner.map(p => p.box)];
     return { radius, size, inner, outer: [], outerRadius: 0, top: Math.min(...boxes.map(b => b[1])), bottom: Math.max(...boxes.map(b => b[3])), pad: 24, minHeight: 404, active, extra, quiet };
@@ -546,18 +596,17 @@ function projectPlan(nodes: ProjectNode[], width: number, hint: PlanHint): Relat
   // A project that opens on the inner ring leaves the outer circle as the closed map has it.
   const best = closed && anchor ? anchor.ring === 'in' ? { places: closed.outer, r: closed.outerRadius } : reseat(closed) ?? search() : search();
   const outer = best?.places ?? [];
-  return { radius, size, inner, outer, outerRadius: best?.r ?? 0, top: Math.min(-size / 2, ...inner.map(p => p.box[1]), ...outer.map(p => p.box[1])), bottom: Math.max(size / 2, ...inner.map(p => p.box[3]), ...outer.map(p => p.box[3])), pad: 18, minHeight: 0, active, extra, quiet };
+  return { hiddenLabels: adjusted?.hidden, radius, size, inner, outer, outerRadius: best?.r ?? 0, top: Math.min(-size / 2, ...inner.map(p => p.box[1]), ...outer.map(p => p.box[1])), bottom: Math.max(size / 2, ...inner.map(p => p.box[3]), ...outer.map(p => p.box[3])), pad: 18, minHeight: 0, active, extra, quiet };
 }
 /* An opened project's name: about 7 either side of its line and 14 plus 6.9 a letter wide. Round an outer project's line it may
    stand on the circle, then just outside or inside it, at these offsets (the mock's of 2026-12-19). */
 const nameBox = (x: number, y: number, title: string): MapBox => { const w = 14 + 6.9 * title.length; return [x - w / 2, y - 7, x + w / 2, y + 7]; };
 const NAME_OFFSETS = [0, 18, -18, 28, -28, 38, -38, 48];
-/* From this width up an open inner project hides, fades or moves nothing on the outer ring: on the widest map (the Web map, and the
-   phone the operator uses) nothing really overlaps then, the operator's decision of 2026-12-24T19:24Z. Narrower maps keep stepping
-   back until that is decided. */
+/* At full width every outer button keeps its position and remains available.
+   Narrower maps still step the entire place back when it would get in the way. */
 const OUTER_STAYS_FROM = 440;
 /** Compute the closed layout and the layout for every project visible on it. */
-export function lanesMapStates(entries: ReadableLaneEntry[], width: number): ProjectState {
+export function lanesMapStates(entries: ReadableLaneEntry[], width: number, labels?: MapLabels): ProjectState {
   const ranked = readableMapEntries(entries);
   if (!entries.some(e => e.project)) {
     const single = !ranked.extra.length && !ranked.quiet.length;
@@ -573,7 +622,7 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
   const where = (plan: RelativePlan) => {
     const at: Record<string, ProjectPlace> = {};
     plan.inner.forEach(p => { at[p.node.id] = {x:p.x, y:p.y, node:p.node, ring:'in'}; });
-    plan.outer.forEach(p => { if (p.node) at[p.node.id] = {x:p.x, y:p.y, node:p.node, ring:'out'}; });
+    plan.outer.forEach(p => { if (p.node) at[p.node.id] = {x:p.x, y:p.y, node:p.node, ring:'out', ...(plan.hiddenLabels?.has(p.node.id) && {hideLabel:true})}; });
     return at;
   };
   const build = (minRadius: number) => {
@@ -581,7 +630,7 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
     for (const entry of entries.filter(e => e.project && at[''][e.id])) {
       const was = at[''][entry.id];
       const members: ProjectNode[] = entry.lanes.map(member => ({id: member.lane.lane_id, title: member.lane.title, group: entry.id, entry: {id: member.lane.lane_id, title: member.lane.title, project:null, lanes:[member], cls:member.cls as Exclude<LaneClass, 'parked'>, question:member.question, stamp:entry.stamp}}));
-      plans[entry.id] = projectPlan(top, width, { minRadius, closed, members, anchor: {id:entry.id, ring:was.ring, rad:Math.atan2(was.y,was.x), deg:angleClock(was)} });
+      plans[entry.id] = projectPlan(top, width, { minRadius, closed, members, labels: labels?.project === entry.id ? labels : undefined, anchor: {id:entry.id, ring:was.ring, rad:Math.atan2(was.y,was.x), deg:angleClock(was)} });
       at[entry.id] = where(plans[entry.id]);
     }
     return {plans, at};
@@ -624,7 +673,41 @@ export function lanesMapStates(entries: ReadableLaneEntry[], width: number): Pro
       for (let k = 1; k <= SWAY / SWAY_STEP; k++) for (const side of [1, -1] as const)
         if (k * SWAY_STEP < reach[side] - 1e-9) spotsAt(Math.hypot(ps[0].x, ps[0].y), Math.atan2(ps[0].y, ps[0].x) + side * k * SWAY_STEP * Math.PI / 180, k);
     }
-    const free = spots.filter(g => { const box = nameBox(g.x, g.y, entry.title); return box[0] > 4-width/2 && box[2] < width/2-4 && !taken.some(b => touches(box,b,1)); }).sort((a,b) => a.off-b.off || a.y-b.y)[0];
+    const fits = ({ x, y }: MapPoint) => {
+      const box = nameBox(x, y, entry.title);
+      return box[0] > 4 - width/2 && box[2] < width/2 - 4 && !taken.some(b => touches(box, b, 1));
+    };
+    let free: MapPoint | undefined = spots.filter(fits).sort((a,b) => a.off-b.off || a.y-b.y)[0];
+    if (was.ring === 'in' && width >= OUTER_STAYS_FROM && labels?.project === entry.id) {
+      // Keep the heading on the connector where possible. A crowded ring
+      // can leave room for it only just beside the connector.
+      const visible = [...plan.inner, ...shownOuter.filter(p => !p.node || !opened[p.node.id].hideLabel)];
+      const captions = visible.flatMap(p => captionAt(p, labels));
+      const half = Math.max(7, (labels.heading ?? 0)/2);
+      const clear = ({x,y}: MapPoint) => !overlap([[x-40,y-half,x+40,y+half]], captions);
+      const misses = (q: MapPoint, size: number, p: MapPoint) =>
+        Math.hypot(Math.max(0, Math.abs(p.x-q.x)-40), Math.max(0, Math.abs(p.y-q.y)-half)) >= size/2;
+      if (!free || !clear(free)) {
+        const gap = spots.sort((a,b) => a.off-b.off)[0] ?? ps[0] ?? was;
+        const start = Math.atan2(gap.y, gap.x);
+        let spare: MapPoint | undefined;
+        free = undefined;
+        find: for (const offset of [0, -8, 8, -16, 16, -24, 24, -32]) {
+          const radius = plan.radius + offset;
+          for (let d = 0; d <= 180; d++) for (const side of [1,-1]) {
+            const angle = start + side*d*Math.PI/180;
+            const point = {x:radius*Math.cos(angle), y:radius*Math.sin(angle)};
+            if (point.y - half < plan.top || point.y + half > plan.bottom || !clear(point)) continue;
+            spare ??= point;
+            if (plan.inner.every(p => misses(p, plan.size, point)) && plan.outer.every(p => misses(p, OUTER.size, point))) {
+              free = point;
+              break find;
+            }
+          }
+        }
+        free ??= spare ?? gap;
+      }
+    }
     names[entry.id] = free ? {x:free.x,y:free.y,title:entry.title} : null;
   }
   // The hub stands where every state's places and its project's name fit, and the map is as tall as the tallest state.
