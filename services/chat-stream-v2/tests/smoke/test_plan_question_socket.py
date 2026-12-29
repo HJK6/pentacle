@@ -56,7 +56,7 @@ def test_plan_restart_and_two_connections(tmp_path, route):
     request["envelope"]["allow_custom"] = True
     client = Client(tmp_path)
     try:
-        client.env["PENTACLE_PLAN_CARDS"] = "1"
+        client.env.pop("PENTACLE_PLAN_CARDS", None)
         client.start()
         issued = client.rpc("prompt.ask", actor=OWNER, from_stream_id=OWNER,
                             envelope=request["envelope"], actions=request["actions"])
@@ -64,7 +64,7 @@ def test_plan_restart_and_two_connections(tmp_path, route):
         nid = issued["question"]["notification_id"]
         assert_open(client, qid, nid, plan)
         # Turning issuance off must leave enforcement and existing cards usable.
-        del client.env["PENTACLE_PLAN_CARDS"]
+        client.env["PENTACLE_PLAN_CARDS"] = "0"
         client.start()
         assert_open(client, qid, nid, plan)
         answer = dict(selections=["approve"])
