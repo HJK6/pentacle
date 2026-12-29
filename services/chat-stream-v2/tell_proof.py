@@ -284,6 +284,9 @@ class ProjectionReuse:
         return window
 
 
+_HISTORY_CHANGES = 64
+
+
 class DeliveryLookup:
     """One delivery table for one Store connection, used only by its thread.
 
@@ -297,15 +300,23 @@ class DeliveryLookup:
         self.version = None
         self.dirty = True
         self.disabled = False
+        self.pending = []
         opened = False
         try:
             conn.execute("SAVEPOINT delivery_lookup_install")
             opened = True
-            conn.create_function("delivery_lookup_changed", 0, self._changed)
+            conn.create_function("delivery_lookup_changed", 2, self._changed)
             for action in ("insert", "update", "delete"):
+                # Retention deletes and key moves discard the lookup. An implicit
+                # REPLACE can displace either key, so track both on normal writes.
+                args = "NULL, NULL"
+                if action != "delete":
+                    stable = "OLD.tell_id IS NEW.tell_id AND OLD.rowid=NEW.rowid" if action == "update" else "1"
+                    args = (f"NEW.rowid, CASE WHEN {stable} AND typeof(NEW.tell_id)='text' "
+                            "AND length(CAST(NEW.tell_id AS BLOB))<=512 THEN CAST(NEW.tell_id AS BLOB) END")
                 conn.execute(
                     f"CREATE TEMP TRIGGER delivery_lookup_{action} AFTER {action.upper()} "
-                    "ON main.v2_tell_deliveries BEGIN SELECT delivery_lookup_changed(); END")
+                    f"ON main.v2_tell_deliveries BEGIN SELECT delivery_lookup_changed({args}); END")
             conn.execute("RELEASE delivery_lookup_install")
         except BaseException:
             if opened:
@@ -327,11 +338,43 @@ class DeliveryLookup:
     def _invalidate(self):
         self.dirty = True
 
-    def _changed(self):
+    def _changed(self, rowid, key):
         try:
             self._invalidate()
+            # One extra entry signals overflow, even in a large transaction.
+            if len(self.pending) <= _HISTORY_CHANGES:
+                self.pending.append((rowid, key.decode()) if key is not None else None)
         except BaseException:
             self._disable()
+
+    def publish(self, conn, published):
+        """Writer only, after the transaction. Hints never participate in a commit."""
+        try:
+            pending, self.pending = self.pending, []
+            before, previous, recent = published
+            version = self._data_version(conn)
+            revision = conn.execute(
+                "SELECT revision FROM main.v2_tell_delivery_revision WHERE singleton=1").fetchone()[0]
+            # Rollbacks leave extra callbacks. Outside commits can supply missing
+            # changes. Never bridge either, even if their counts happen to cancel.
+            if version != self._data_version(conn) or type(revision) is not int:
+                return None, None, ()
+            if (version == before and revision == previous + len(pending)
+                    and len(pending) <= _HISTORY_CHANGES and None not in pending and not self.disabled):
+                return version, revision, (recent + tuple(pending))[-_HISTORY_CHANGES:]
+            return version, revision, ()
+        except BaseException:
+            return None, None, ()
+
+    @staticmethod
+    def changes(published, old, new):
+        # A reader takes one immutable publication, never the pending callbacks.
+        _, last, recent = published
+        if (old and old[0] == new[0] == "revision" and last is not None
+                and last - len(recent) <= old[1] < new[1] <= last):
+            start = last - len(recent)
+            return recent[old[1] - start:new[1] - start]
+        return ()
 
     @staticmethod
     def _data_version(conn):
@@ -350,6 +393,11 @@ class DeliveryLookup:
         return self.table
 
 
+class _DeliveryRow(dict):
+    """Keep the physical position out of the delivery fields returned to callers."""
+    __slots__ = ("rowid",)
+
+
 class ProjectionDeliveries:
     """Lazy, read-only delivery lookup with a sticky SQL fallback.
 
@@ -360,19 +408,34 @@ class ProjectionDeliveries:
 
     def __init__(self, *, target=None):
         self._target = target
+        self._changes = ()
+        self._indexed = None
         self._by_target = None
         self._by_input = None
         self._legacy = False
         self.reuse = ProjectionReuse()
 
+    def advance(self, changes):
+        if self._target is None or self._legacy or self._by_target is None or self._changes:
+            return False
+        self._changes = changes
+        return True
+
     def for_proof(self, target):
-        # Keep a warm full lookup. On a miss, build only this recipient's
-        # candidates and rivals. Never publish a partial table to history.
-        if self._by_target is not None or self._legacy:
+        # A warm full lookup covers every recipient. History also retains
+        # indexed lookups, which cover only one recipient and its rivals.
+        if self._target in (None, target) and (
+                self._indexed is not None or self._by_target is not None or self._legacy):
             return self
         page = ProjectionDeliveries(target=target)
         page.reuse, self.reuse = self.reuse, None
         return page
+
+    def _index_covers(self, conn):
+        # The lookup and this coverage check share one delivery revision.
+        if self._indexed is None:
+            self._indexed = _all_tells_indexed(conn)
+        return self._indexed
 
     def rows_for(self, conn, target, text):
         if self._target is not None and self._target != target:
@@ -381,7 +444,7 @@ class ProjectionDeliveries:
             self._legacy = True
         if self._legacy:
             return None
-        if self._by_target is not None:
+        if self._by_target is not None and not self._changes:
             return self._by_target.get(target, [])
         # Only this page owns the timer. Include failures that select legacy SQL.
         with getattr(self.reuse, "rebuild_timer", nullcontext)():
@@ -395,8 +458,13 @@ class ProjectionDeliveries:
                     # stepping cold rows hands the interpreter to any busy thread once per row.
                     conn.execute("SELECT sum(length(reply)) FROM v2_tell_deliveries").fetchone()
                 query = ("SELECT tell_id,reply,json_extract(reply,'$.delivery.to_stream_id') AS sql_target,"
-                         "json_extract(reply,'$.delivery.text') AS sql_text FROM v2_tell_deliveries")
-                if self._target is not None and _all_tells_indexed(conn):
+                         "json_extract(reply,'$.delivery.text') AS sql_text,rowid AS delivery_rowid FROM v2_tell_deliveries")
+                if self._changes:
+                    ids = {rowid for rowid, _ in self._changes}
+                    keys = {key for _, key in self._changes}
+                    slots = ",".join("?" for _ in ids)
+                    cursor = conn.execute(f"{query} WHERE rowid IN ({slots})", tuple(ids))
+                elif self._target is not None and self._index_covers(conn):
                     # Like _rival_rows, include rows SQLite cannot attribute.
                     keyed = f"{query} WHERE {DELIVERY_PROOF_VALID} AND {DELIVERY_PROOF_TARGET}"
                     cursor = conn.execute(f"{keyed}=? UNION ALL {keyed} IS NULL", (target,))
@@ -424,7 +492,10 @@ class ProjectionDeliveries:
                         extracted = row[column]
                         if type(extracted) is not type(value) or extracted != value:
                             raise ValueError("SQLite/Python delivery lookup disagreement")
-                    item = {"tell_id": row["tell_id"], "payload": payload, "delivery": delivery}
+                    if self._changes and delivery.get("to_stream_id") != target:
+                        continue
+                    item = _DeliveryRow(tell_id=row["tell_id"], payload=payload, delivery=delivery)
+                    item.rowid = row["delivery_rowid"]
                     by_target.setdefault(delivery.get("to_stream_id"), []).append(item)
                     by_input.setdefault((delivery.get("to_stream_id"), delivery.get("text")), []).append(payload)
             except (sqlite3.Error, TypeError, ValueError, AttributeError, RecursionError):
@@ -435,6 +506,22 @@ class ProjectionDeliveries:
                     cursor.close()
             if cache is not None:
                 cache.prune(live_tell_ids)
+            if self._changes:
+                # Preserve the original order for multiple deliveries of one wire.
+                rows = by_target.setdefault(target, [])
+                touched = {wire for _, wire in by_input}
+                for item in self._by_target.get(target, []):
+                    if item.rowid in ids or item["tell_id"] in keys:
+                        touched.add(item["delivery"].get("text"))
+                    else:
+                        rows.append(item)
+                by_input = self._by_input.copy()
+                for wire in touched:
+                    by_input.pop((target, wire), None)
+                affected = (item for item in rows if item["delivery"].get("text") in touched)
+                for item in sorted(affected, key=lambda item: item.rowid):
+                    by_input.setdefault((target, item["delivery"].get("text")), []).append(item["payload"])
+                self._changes = ()
             self._by_target, self._by_input = by_target, by_input
         return self._by_target.get(target, [])
 
@@ -447,6 +534,19 @@ class ProjectionDeliveries:
         return row["text_digest"]
 
     def candidates(self, conn, target, text):
+        # Most visible inputs have no matching tell. Only a possible match
+        # needs the recipient's full set of rivals, including normalized forms.
+        if (self is getattr(conn, "projection_deliveries", None) and self._target == target
+                and self._by_target is None and not self._legacy
+                and _lookup_string(target) and _lookup_string(text)):
+            try:
+                if self._index_covers(conn) and not conn.execute(
+                        f"SELECT 1 FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID} "
+                        f"AND {DELIVERY_PROOF_TARGET}=? AND {DELIVERY_PROOF_WIRE}=? LIMIT 1",
+                        (target, text)).fetchone():
+                    return []
+            except sqlite3.Error:
+                pass  # Let the usual lookup select the legacy path if necessary.
         if self.rows_for(conn, target, text) is None:
             return None
         return list(self._by_input.get((target, text), []))

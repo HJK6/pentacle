@@ -83,3 +83,67 @@ test('accepted evidence is transient and does not change the message or persist 
   const normal = core.applyFetchedStreamEvents(ordinary, single, { requestedStreamId: stream });
   assert.equal(core.replaceThreadOrigins(normal, stream, single), normal);
 });
+
+test('two confirmed deliveries retain both answer parents across refresh and reconnect', () => {
+  const sent = (ids: string[]) => tag(user, { direction: 'for', thread_ids: [a, b], sent_thread_ids: ids });
+  const replies = [a, b].map((id, i) => tag({ ...answer, message_id: 'reply-' + i, daemon_seq: 11 + i },
+    { direction: 'from', thread_id: id, handover: true, parent }));
+  const page = [sent([a, b]), ...replies];
+  const partial = core.replaceThreadOrigins(history(page), stream, [sent([a]), replies[0]]);
+  assert.deepEqual(rows(partial)[0].threadOrigin, { direction: 'for', threadIds: [a, b], sentThreadIds: [a] });
+  const both = core.replaceThreadOrigins(partial, stream, page);
+  assert.notEqual(rows(both)[0].threadOrigin, rows(partial)[0].threadOrigin);
+  const refreshed = core.replaceThreadOrigins(both, stream, [sent([a, b])]);
+  for (const state of [refreshed, core.replaceThreadOrigins(history(page), stream, page)]) {
+    assert.deepEqual(rows(state).map(row => row.threadOrigin), [
+      { direction: 'for', threadIds: [a, b], sentThreadIds: [a, b] },
+      ...[a, b].map(threadId => ({ direction: 'from', threadId, handover: true,
+        parent: { streamId: stream, messageId: 'one', daemonSeq: 10, preview: user.text } })),
+    ]);
+  }
+  const revoked = rows(core.replaceThreadOrigins(both, stream, null, { threadId: a }));
+  assert.deepEqual(revoked[0].threadOrigin, { direction: 'for', threadIds: [b], sentThreadIds: [b] });
+  assert.equal(revoked[1].threadOrigin, undefined);
+  assert.deepEqual(revoked[2].threadOrigin, rows(both)[2].threadOrigin);
+});
+
+test('an absent handover preview leaves an exact link, malformed previews and wrong IDs never do', () => {
+  const source = { stream_id: stream, message_id: 'one', daemon_seq: 10 };
+  const from = { ...label, handover: true };
+  const decode = (value: unknown) => core.decodeThreadOrigin(tag(answer, { ...from, parent: value }));
+  assert.deepEqual(decode(source), { direction: 'from', threadId: a, handover: true,
+    parent: { streamId: stream, messageId: 'one', daemonSeq: 10 } });
+  for (const delta of [{ stream_id: 'other' }, { message_id: 'other' }, { daemon_seq: 11 },
+    { preview: null }, { preview: '' }, { preview: 3 }, { preview: 'line\nbreak' }, { preview: 'x'.repeat(161) }]) {
+    assert.deepEqual(decode({ ...source, ...delta }), { direction: 'from', threadId: a, handover: true });
+  }
+  assert.deepEqual(core.decodeThreadOrigin(tag(answer, { ...label, parent: source })),
+    { direction: 'from', threadId: a });
+});
+
+test('only distinct authorized sent destinations are accepted, preserving wire order', () => {
+  const c = 'thr-' + 'c'.repeat(32);
+  const decode = (sent: unknown) => core.decodeThreadOrigin(tag(user,
+    { direction: 'for', thread_ids: [a, b, c], sent_thread_ids: sent }));
+  const prior = { direction: 'for', threadIds: [a, b, c] };
+  for (const sent of [[b, a], [a], []]) assert.deepEqual(decode(sent), { ...prior, sentThreadIds: sent });
+  for (const value of [null, a, ['unknown'], [a, a], [a, b, c], ['thr-' + 'd'.repeat(32)]])
+    assert.deepEqual(decode(value), prior);
+});
+
+test('an older service keeps its singleton quote rule and never invents deliveries', () => {
+  const oldPage = [tag(user, { direction: 'for', thread_ids: [a, b] }), single[1]];
+  const state = core.replaceThreadOrigins(history(oldPage), stream, oldPage);
+  assert.deepEqual(rows(state).map(row => row.threadOrigin),
+    [{ direction: 'for', threadIds: [a, b] }, { direction: 'from', threadId: a }]);
+});
+
+test('a missing landing or a loaded parent with the wrong identity removes the quote', () => {
+  const reply = tag(answer, { ...label, handover: true, parent });
+  for (const input of [tag(user, { direction: 'for', thread_ids: [a, b], sent_thread_ids: [b] }),
+    tag({ ...user, message_id: 'different' }, { direction: 'for', thread_ids: [a, b], sent_thread_ids: [a] })]) {
+    const page = [input, reply];
+    const state = core.replaceThreadOrigins(history(page), stream, page);
+    assert.deepEqual(rows(state)[1].threadOrigin, { direction: 'from', threadId: a, handover: true });
+  }
+});

@@ -239,7 +239,10 @@ async def test_commit_between_snapshot_and_revision_read(db, monkeypatch):
     assert dumps(await page(db)) == dumps(expected)  # The page and its key share one snapshot.
     assert landed and int(builds) == 1
     after = await page(db)
-    assert int(builds) == 2
+    # The new revision has no matching tells on this page.
+    assert int(builds) == 1
+    assert sum(sql.startswith("SELECT (SELECT count(*) FROM v2_tell_deliveries)")
+               for sql in builds.statements) == 2
     assert dumps(after) != dumps(expected)
     assert dumps(after) == dumps(await fresh(db))
 
@@ -313,3 +316,54 @@ async def test_kept_lookup_output_is_byte_identical_to_fresh_over_mixed_fixture(
     for rows in shared:
         before = rows[-1]["daemon_seq"] + 1
         assert dumps(rows) == dumps(await fresh(db, before))
+
+
+@pytest.mark.parametrize("case", ["edit", "replace", "rowid", "outside", "move", "overflow", "fault"])
+async def test_history_rechecks_changes_or_rebuilds_on_uncertainty(db, monkeypatch, case):
+    await seed(db)
+    before = await page(db)
+    builds = await trace(db)
+    start = await revision(db)
+    change = "UPDATE v2_tell_deliveries SET reply='{}' WHERE tell_id='pad-53'"
+    if case == "replace":
+        await db.submit(lambda c: c.execute("PRAGMA recursive_triggers=OFF"))
+        change = "INSERT OR REPLACE INTO v2_tell_deliveries VALUES('pad-53','{}',1)"
+    elif case == "rowid":
+        await db.submit(lambda c: c.execute("PRAGMA recursive_triggers=OFF"))
+        change = ("INSERT OR REPLACE INTO v2_tell_deliveries(rowid,tell_id,reply,created_at) "
+                  "SELECT rowid,'new-key','{}',1 FROM v2_tell_deliveries WHERE tell_id='pad-53'")
+    elif case == "move":
+        change = "UPDATE v2_tell_deliveries SET tell_id='new-key', reply='{}' WHERE tell_id='pad-53'"
+    elif case == "outside":
+        # The rolled-back trigger and the outside commit cancel numerically.
+        await db.submit(lambda c: (c.execute("BEGIN"), c.execute(
+            "UPDATE v2_tell_deliveries SET created_at=2 WHERE tell_id='other-1'"), c.rollback(),
+            external(db, change)))
+        change = "UPDATE v2_tell_deliveries SET created_at=2 WHERE tell_id='other-2'"
+    elif case == "overflow":
+        await write(db, "UPDATE v2_tell_deliveries SET created_at=2 WHERE tell_id LIKE 'other-%'")
+    elif case == "fault":
+        def broken(conn):
+            raise RuntimeError("injected after commit")
+        monkeypatch.setattr(await db.submit(lambda c: c.delivery_lookup), "_data_version", broken)
+    await write(db, change)
+    assert await revision(db) > start
+    updated = await page(db)
+    assert updated != before
+    partial = [sql for sql in builds.statements if sql.startswith("SELECT tell_id,reply,json_extract")
+               and "WHERE rowid IN" in sql]
+    assert bool(partial) == (case in {"edit", "replace", "rowid"})
+    assert dumps(updated) == dumps(await fresh(db))
+
+
+async def test_new_normalized_rival_and_its_removal_are_visible(db):
+    await seed(db)
+    original = await page(db)
+    await write(db, """INSERT INTO v2_tell_deliveries SELECT 'rival',json_set(reply,
+        '$.delivery.tell_id','rival','$.delivery.text',json_extract(reply,'$.delivery.text') || '  '),1
+        FROM v2_tell_deliveries WHERE tell_id='pad-53'""")
+    disputed = await page(db)
+    assert disputed != original
+    assert dumps(disputed) == dumps(await fresh(db))
+    await write(db, "UPDATE v2_tell_deliveries SET reply='{}' WHERE tell_id='rival'")
+    assert dumps(await page(db)) == dumps(original)

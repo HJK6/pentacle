@@ -450,7 +450,8 @@ async def test_history_delivery_lookup_reuses_delivery_revision(db):
     await db.read_history(lambda conn: conn.set_trace_callback(statements.append))
 
     def lookup_builds():
-        return sum(sql.startswith("SELECT tell_id,reply,json_extract") for sql in statements)
+        # This receipt has no matching tell. Only the index coverage is cached.
+        return sum(sql.startswith("SELECT (SELECT count(*) FROM v2_tell_deliveries)") for sql in statements)
 
     assert await page(db, history=True) == expected
     assert await page(db, history=True) == expected

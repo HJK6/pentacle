@@ -123,15 +123,18 @@ def state(conn, thread_id, questions_path=None):
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
         WHERE e.thread_id IN (SELECT value FROM json_each(?))
         OR d.survivor_id IN (SELECT value FROM json_each(?)) ORDER BY e.sequence""", (identities, identities))]
-    memberships, said = [], []
+    memberships, said, automatic = [], [], {}
     for row in conn.execute("""SELECT id,retired_at,subject_stream,subject_id,subject_kind='direct_message' AND retired_at IS NULL
-            AND id>(SELECT coalesce(max(json_extract(intent_json,'$.tag')),id) FROM v2_thread_finish_decisions WHERE request_id=?)
+            AND id>(SELECT coalesce(max(json_extract(intent_json,'$.tag')),id) FROM v2_thread_finish_decisions WHERE request_id=?),
+            CASE WHEN origin='event' AND retired_at IS NULL THEN subject_kind END
             FROM v2_thread_tags WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""",
             (lifecycle.LATER, identities)):
         if row[4]:
             said.append((row[2], row[3]))
         else:
             memberships.append((row[0], row[1]))
+            if row[5] in ("question", "answer"):
+                automatic[row[0]] = (row[5], row[3])
     contexts = [tuple(row) for row in conn.execute("""SELECT c.tag_id,c.input_id,c.prior_question_id,
         c.change_id,c.input_stream FROM v2_thread_question_context c JOIN v2_thread_tags t ON t.id=c.tag_id
         WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?))
@@ -154,12 +157,28 @@ def state(conn, thread_id, questions_path=None):
         linked.extend(r[0] for r in conn.execute("""SELECT d.question_id FROM v2_thread_direct_answers d
                 JOIN v2_thread_direct_attempts a USING(attempt_id) JOIN v2_thread_direct_turns t USING(turn_id)
                 WHERE t.thread_id IN (SELECT value FROM json_each(?))""", (identities,)))
-        if producers or linked:
+        # A lead can leave before its first filing pass. Use the producer index
+        # for former leads too, but only count their questions bound to a source.
+        former = {seat for seat, _, _ in leads.terms(conn, sources)} - set(producers)
+        if producers or linked or former:
             with tags.open_questions(questions_path) as db:
-                version.extend(tuple(row) for row in db.execute("""SELECT question_id,state,answered_at
+                counted = set()
+                origin = "origin_thread_id" if former and any(
+                    r[1] == "origin_thread_id" for r in db.execute("PRAGMA table_info(agent_questions)")) else "NULL"
+                for row in db.execute(f"""SELECT question_id,state,answered_at,producer_stream_id,{origin}
                     FROM agent_questions WHERE producer_stream_id IN (SELECT value FROM json_each(?))
-                    OR question_id IN (SELECT value FROM json_each(?)) ORDER BY question_id""",
-                    (json.dumps(producers), json.dumps(linked))))
+                    OR question_id IN (SELECT value FROM json_each(?))
+                    OR (producer_stream_id IN (SELECT value FROM json_each(?))
+                        AND {origin} IN (SELECT value FROM json_each(?))) ORDER BY question_id""",
+                    (json.dumps(producers), json.dumps(linked), json.dumps(sorted(former)), identities)):
+                    version.append(tuple(row[:3]))
+                    # A linked question counts its answer even after the lead changes.
+                    counted.add(("answer", row[0]))
+                    if row[3] in producers or row[4] in sources:
+                        counted.add(("question", row[0]))
+                # A later automatic tag adds no new input. A correction or removal still does.
+                if automatic:
+                    memberships[:] = [item for item in memberships if automatic.get(item[0]) not in counted]
     return hashlib.sha256(json.dumps(version).encode()).hexdigest()
 
 

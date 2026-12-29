@@ -4214,6 +4214,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
             from tell_proof import DeliveryLookup
             conn.delivery_lookup = DeliveryLookup(conn)
+            self._delivery_changes = (None, None, ())
             if self._shareable:
                 with suppress(RetentionError, sqlite3.Error):
                     self._history_binding = committed_history_binding(conn, validate=conn.history_binding is None)
@@ -4247,6 +4248,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 else:
                     outcome, failed = result, False
                 finally:
+                    if conn.delivery_lookup.pending and not conn.in_transaction:
+                        self._delivery_changes = conn.delivery_lookup.publish(conn, self._delivery_changes)
                     if conn.history_binding is not self._history_binding and not conn.in_transaction:
                         with suppress(sqlite3.Error):
                             binding = committed_history_binding(conn)
@@ -10815,10 +10818,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def _history_deliveries(self, conn, shared):
         """Called on the connection's own thread, inside the reader's savepoint."""
         if conn.history_reader:
-            from tell_proof import ProjectionDeliveries, ProjectionReuse
+            from tell_proof import DeliveryLookup, ProjectionDeliveries, ProjectionReuse
             version = _history_delivery_key(conn)
-            if getattr(conn, "projection_version", None) != version:
-                conn.projection_deliveries = ProjectionDeliveries()
+            previous = getattr(conn, "projection_version", None)
+            if previous != version:
+                changes = DeliveryLookup.changes(self._delivery_changes, previous, version)
+                if not changes or not conn.projection_deliveries.advance(changes):
+                    conn.projection_deliveries = ProjectionDeliveries()
                 conn.projection_version = version
             deliveries = conn.projection_deliveries
             deliveries.reuse = deliveries.reuse or ProjectionReuse()
@@ -10878,6 +10884,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                             session_generation=session_generation)
                 with store_call_diag.episode_phase(phases, "lookup"):
                     deliveries = self._history_deliveries(conn, shared)
+                    if conn.history_reader:
+                        # Keep only this recipient's indexed proof rows on the history
+                        # reader. Each page still checks the current delivery revision.
+                        deliveries = deliveries.for_proof(stream_id)
+                        conn.projection_deliveries = deliveries
                 try:
                     if phases is not None:
                         deliveries.reuse.rebuild_timer = lambda: store_call_diag.episode_phase(phases, "delivery_rebuild")

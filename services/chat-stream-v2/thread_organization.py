@@ -167,6 +167,8 @@ def overview(conn, stream, state, actor, path, *, browse=False):
                     for qid, origin in db.execute("""SELECT question_id,origin_thread_id FROM agent_questions
                             WHERE state='open' AND origin_thread_id IS NOT NULL"""):
                         key = moved.get(qid, origin)
+                        if key != origin:
+                            linked.pop(qid, None)  # History stays behind when Undo transfers the work.
                         if origin in visible_sources and key in visible_sources:
                             waiting.add(canonical.get(key, key))
                 for row in db.execute(
@@ -683,9 +685,21 @@ def question_context(conn, identity, path=None):
         questions[row["subject_id"]] = context
 
     waiting = []
+    # Undo can assign a question here while its history remains in another thread.
+    from thread_work import assignments
+    moved = assignments(conn, sources, "question") if path is not None else {}
+    for (_, work), owner in moved.items():
+        if owner in sources:
+            linked[work.removeprefix("question:")] = None
     if linked and path is not None:
         with tags.open_questions(path) as db:
-            waiting = [key for key in linked if (row := tags.question_row(db, key)) and row["state"] == "open"]
+            for key in linked:
+                row = tags.question_row(db, key)
+                if row and row["state"] == "open":
+                    origin = row["origin_thread_id"] if "origin_thread_id" in row.keys() else None
+                    owner = moved.get((origin, "question:" + key))
+                    if owner is None or owner in sources:
+                        waiting.append(key)
     return {"source_ids": sources, "questions": questions, "waiting": waiting}
 
 
