@@ -924,6 +924,21 @@ agent-orch spawn --handoff --host linux-workstation --initial-prompt-file /tmp/h
 
 The daemon stores `handoff_from_stream_id` on the session row and echoes it in `snapshot.sessions`, `session.inventory`, and `chat.event` session summaries. The field is audit lineage only: it does not make the new session a child and does not hide it from default subscribers.
 
+### Managed tmux wrapper
+
+On activation the fleet installer copies the release's verified
+`deploy/bin/tmux` into the user bin directory beside `agent-orch`.
+It keeps an identical executable, upgrades the known previous wrapper by
+digest, and stops on a different tool or symlink. Stamped rollback restores
+the prior file or removes a new copy only if the installed digest still matches. Staging alone makes no change to the user bin directory.
+
+Keep the user bin directory first for new seats. Configure the daemon with
+the full path of the real tmux binary. With either `TMUX` or
+`AGENT_ORCH_STREAM_ID` set, the wrapper refuses
+`kill-server` without an explicit `-L` or `-S`. It cannot protect a command
+that invokes a different binary by absolute path. Test with a fake executable
+through `PENTACLE_REAL_TMUX` and a separate test socket.
+
 ### Fleet installer preflight
 
 Before opening an update window or activating its web release, run the **full

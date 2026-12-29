@@ -39,6 +39,8 @@ HOSTS = {
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STAMP = re.compile(r"[0-9a-z][0-9a-z._-]{7,127}\Z")
 DEFAULT_SFTP_TIMEOUT_SECONDS = 120
+TMUX_GUARD = "services/agent-orch/deploy/bin/tmux"
+LEGACY_TMUX_SHA256 = "c14727f6245b7e2b1da89107d92eae602d8cda75d2b704393da98b8c50d65a0b"
 RUNTIME_SELECTOR_PATH = "services/agent-orch/deploy/runtime_python.py"
 _PROGRESS_STREAM = sys.stderr
 _SHA256_FILE_SCRIPT = 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())'
@@ -344,6 +346,8 @@ def _archive(repo: Path, commit: str, destination: Path, stamp: str | None = Non
             raise
     settings = {}
     with tarfile.open(archive) as bundle:
+        if TMUX_GUARD in bundle.getnames():
+            manifest["tmux_guard_sha256"] = _archive_member_sha256(archive, TMUX_GUARD)
         for name in ("spawn_defaults.json", "spawn_defaults.local.json"):
             try:
                 data = bundle.extractfile("services/_shared/" + name).read()
@@ -436,6 +440,84 @@ def _rollout_state_paths(target: Target, stamp: str) -> tuple[str, str, str]:
         legacy_root,
         rollouts + "/" + stamp + ".agent-orch-releases",
     )
+
+
+def _tmux_guard_command(target: Target, stamp: str, *, source: str = "", digest: str = "",
+                        check_only: bool = False) -> str:
+    """Install just the verified wrapper, or restore its stamped preimage without touching the CLI."""
+    state_path, _, _ = _rollout_state_paths(target, stamp)
+    script = """import hashlib, json, os, pathlib, stat, sys, tempfile
+state = pathlib.Path(sys.argv[1])
+source, digest, legacy, check_only = sys.argv[2:]
+if not source and not state.exists():
+    raise SystemExit(0)
+home = pathlib.Path.home().resolve()
+path = home / '.local/bin/tmux'
+if path.parent.resolve() != path.parent:
+    raise SystemExit('tmux_guard_destination')
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+def current():
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+        raise SystemExit('tmux_guard_conflict')
+    return sha(path.read_bytes())
+def publish(data, mode, expected):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staged = pathlib.Path(tmp.name)
+        tmp.write(data)
+    try:
+        staged.chmod(mode)
+        if current() != expected:
+            raise SystemExit('tmux_guard_changed')
+        if expected is None:
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+    if current() != sha(data):
+        raise SystemExit('tmux_guard_readback_failed')
+if source:
+    data = pathlib.Path(source).read_bytes()
+    if sha(data) != digest:
+        raise SystemExit('tmux_guard_hash_mismatch')
+    old = current()
+    if old == digest:
+        raise SystemExit(0)
+    if old not in (None, legacy):
+        raise SystemExit('tmux_guard_conflict')
+    if check_only == '1':
+        raise SystemExit(0)
+    receipt = {'installed': digest, 'old': old}
+    if old:
+        receipt.update(data=path.read_bytes().hex(), mode=stat.S_IMODE(path.stat().st_mode))
+    state.parent.mkdir(parents=True, exist_ok=True)
+    if state.exists():
+        if json.loads(state.read_text()) != receipt:
+            raise SystemExit('tmux_guard_stamp_conflict')
+    else:
+        with state.open('x') as out:
+            json.dump(receipt, out)
+    publish(data, 0o755, old)
+elif state.exists():
+    receipt = json.loads(state.read_text())
+    if current() == receipt['old']:
+        raise SystemExit(0)
+    if current() != receipt['installed']:
+        raise SystemExit('tmux_guard_changed')
+    if receipt['old'] is None:
+        path.unlink()
+    else:
+        data = bytes.fromhex(receipt['data'])
+        if sha(data) != receipt['old'] or receipt['old'] != legacy:
+            raise SystemExit('tmux_guard_backup_mismatch')
+        publish(data, receipt['mode'], receipt['installed'])
+"""
+    return shlex.join(["python3", "-c", script, state_path + ".tmux", source, digest,
+                       LEGACY_TMUX_SHA256, "1" if check_only else "0"])
 
 
 def _launcher_state_command(target: Target, stamp: str, *, migrate: bool) -> str:
@@ -820,6 +902,10 @@ def _verify_release(target: Target, commit: str, manifest: dict[str, object], *,
         f"test \"$(python3 -c {hash_file} {_remote_quote(release + '/app/services/_shared/spawn_profiles.py')})\" = {_remote_quote(str(dict(manifest['contract'])['sha256']))}",
         f"python3 -c {manifest_catalog} {_remote_quote(release + '/manifest.json')} {_remote_quote(str(manifest['catalog_version']))}",
     ))
+    if "tmux_guard_sha256" in manifest:
+        guard = _remote_quote(release + "/app/" + TMUX_GUARD)
+        digest = _remote_quote(str(manifest["tmux_guard_sha256"]))
+        command += f' && test -f {guard} && test ! -L {guard} && test -x {guard} && test "$(python3 -c {hash_file} {guard})" = {digest}'
     if "test_settings" in manifest:
         script = "import hashlib,json,pathlib,sys; root=pathlib.Path(sys.argv[1]); expected=json.loads(sys.argv[2]); actual={n:hashlib.sha256((root/n).read_bytes()).hexdigest() if (root/n).is_file() else None for n in expected}; assert actual==expected, 'installed_test_settings_mismatch'"
         command += " && " + " ".join(("python3 -c", _remote_quote(script),
@@ -1022,6 +1108,10 @@ def activate(target: Target, commit: str, manifest: dict[str, object], previous:
     _verify_release(target, commit, manifest, dry_run=dry_run, runner=runner)
     _progress("hash_verify", host=target.name, commit=commit, archive_sha256=manifest.get("archive_sha256"))
     _remote(target, _launcher_state_command(target, stamp, migrate=False), dry_run=dry_run, runner=runner)
+    guard = None
+    if "tmux_guard_sha256" in manifest:
+        guard = dict(source=release + "/app/" + TMUX_GUARD, digest=str(manifest["tmux_guard_sha256"]))
+        _remote(target, _tmux_guard_command(target, stamp, **guard, check_only=True), dry_run=dry_run, runner=runner)
     old = previous
     command = " && ".join((
         f"mkdir -p {_remote_quote(target.root)}",
@@ -1044,6 +1134,8 @@ def activate(target: Target, commit: str, manifest: dict[str, object], previous:
         if not dry_run and observed != target.root + "/active/runtime/bin/agent-orch":
             raise RuntimeError(f"launcher_readback_mismatch:{target.name}")
     _migrate_legacy_residue(target, stamp, dry_run=dry_run, runner=runner)
+    if guard:
+        _remote(target, _tmux_guard_command(target, stamp, **guard), dry_run=dry_run, runner=runner)
     _progress("activate_end", host=target.name, commit=commit, active=actual, previous=observed_previous)
     return {"active": actual, "previous": observed_previous}
 
@@ -1064,6 +1156,8 @@ def _release_manifest(target: Target, release: str, *, dry_run: bool, runner: Ca
 
 
 def rollback(target: Target, previous: str | None, *, stamp: str | None = None, dry_run: bool, runner: Callable[..., object] = subprocess.run) -> dict[str, str | None]:
+    if stamp is not None:
+        _remote(target, _tmux_guard_command(target, stamp), dry_run=dry_run, runner=runner)
     if not previous:
         raise RuntimeError(f"rollback_previous_missing:{target.name}")
     manifest = _release_manifest(target, previous, dry_run=dry_run, runner=runner)
@@ -1086,6 +1180,22 @@ def rollback(target: Target, previous: str | None, *, stamp: str | None = None, 
         "commit": commit,
         "catalog_version": str(manifest["catalog_version"]),
     }
+
+
+def _rollback_hosts(hosts, stamp, records, *, dry_run, manual=False):
+    """Attempt every host and keep the original activation error during unwind."""
+    first_error = None
+    for target, previous in hosts:
+        record = records.setdefault(target.name, {})
+        try:
+            if manual:
+                previous = _read_pointer(target, f"rollouts/{stamp}.previous", dry_run=dry_run)
+            record["rollback"] = rollback(target, previous, stamp=stamp, dry_run=dry_run)
+        except Exception as exc:
+            record["rollback_error"] = str(exc) or type(exc).__name__
+            first_error = first_error or exc
+    if manual and first_error:
+        raise first_error
 
 
 def _rollout_stamp(repo: Path, commit: str, *, resume: str | None, rollback_stamp: str | None) -> str:
@@ -1370,9 +1480,8 @@ def main() -> int:
             with lock:
                 _progress("rollout_start", stamp=lock_stamp, hosts=names, dry_run=args.dry_run)
                 if args.rollback:
-                    for target in targets:
-                        old = _read_pointer(target, f"rollouts/{args.rollback}.previous", dry_run=args.dry_run)
-                        records["hosts"][target.name] = {"rollback": rollback(target, old, stamp=args.rollback, dry_run=args.dry_run)}
+                    _rollback_hosts(((target, None) for target in targets), args.rollback, records["hosts"],
+                                    dry_run=args.dry_run, manual=True)
                 else:
                     for target in targets:
                         records["hosts"][target.name] = {
@@ -1388,8 +1497,8 @@ def main() -> int:
                             state = activate(target, args.commit, manifest, previous, dry_run=args.dry_run)
                             records["hosts"][target.name]["activation"] = state
                     except Exception:
-                        for target, previous in reversed(activated):
-                            records["hosts"][target.name]["rollback"] = rollback(target, previous, stamp=str(manifest["stamp"]), dry_run=args.dry_run)
+                        _rollback_hosts(reversed(activated), str(manifest["stamp"]), records["hosts"],
+                                        dry_run=args.dry_run)
                         raise
             if args.preflight:
                 output = Path(args.preflight).expanduser().absolute()
