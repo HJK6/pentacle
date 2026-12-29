@@ -335,6 +335,7 @@ class Scan:
 
     def __init__(self, conn, ledger):
         self.conn, self.ledger = conn, ledger
+        self.empty_chats = []
 
     @cached_property
     def usage(self):
@@ -443,6 +444,13 @@ class Scan:
             if row and row["early_input"]:
                 yield partial(conn.execute, "UPDATE v2_thread_review_jobs SET early_input=NULL WHERE thread_id=?", (thread,))
         else:
+            import thread_empty
+            if chat := thread_empty.opening(conn, thread):
+                due = tags.instant(chat["created_at"]) + thread_discussion.INTERVAL
+                if due <= now:
+                    yield partial(thread_empty.collect, self, chat, now)
+                    due = now + thread_discussion.INTERVAL
+                again = due
             yield partial(conn.execute, """INSERT INTO v2_thread_review_jobs(thread_id,dirty,task_due_at) VALUES (?,0,?)
                 ON CONFLICT(thread_id) DO UPDATE SET task_due_at=excluded.task_due_at""", (thread, tags.timestamp(again)))
 
