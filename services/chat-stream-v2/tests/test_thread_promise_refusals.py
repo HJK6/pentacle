@@ -45,6 +45,7 @@ def test_home_rpc_refuses_combined_answer(tmp_path, monkeypatch, state):
         h.composite.thread_ledger, _ = await prepare(h)
         await enable(h)
         await cutoff(h)
+        await h.store.put("thread.home.route.mode", "on")
 
         async def deliver(_):
             return {"delivery": "landed"}

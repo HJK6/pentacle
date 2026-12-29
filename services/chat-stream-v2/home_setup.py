@@ -27,7 +27,8 @@ def reserve(conn, ledger):
         return False
     binding = ledger.composite.owed.binding(conn)
     pin = _pin(ledger, binding)
-    if binding["source"] != "env" or binding["revision"] or receipt[0] not in ("new", pin):
+    if (tags.setting(conn, tags.HOME_ROUTE) != "on" or binding["source"] != "env"
+            or binding["revision"] or receipt[0] not in ("new", pin)):
         conn.execute("DELETE FROM kv WHERE k=?", (BIRTH,))
         return False
     conn.execute("UPDATE kv SET v=? WHERE k=?", (pin, BIRTH))
@@ -53,7 +54,10 @@ def _validate(conn, ledger, expected, automatic):
         raise ValueError(CHANGED)
     settings = dict(conn.execute("SELECT k,v FROM kv WHERE k IN (?,?,?,?)",
         (tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.HOME_ROUTE, tags.ENFORCE)))
-    if (automatic and settings) or any(value != "on" for value in settings.values()):
+    # Enrollment never changes routing. Check again inside the same write as
+    # protection so a mode change after reservation cannot leave half a setup.
+    if (tags.setting(conn, tags.HOME_ROUTE) != "on" or (automatic and settings)
+            or any(value != "on" for value in settings.values())):
         raise ValueError(SAVED)
     if automatic:
         # A registration after an older client used this installation is an upgrade.

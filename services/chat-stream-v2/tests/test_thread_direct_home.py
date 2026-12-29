@@ -43,6 +43,7 @@ def test_home_direct_answer_after_reopen(tmp_path, monkeypatch, mobile_first, en
         h.composite.env_config = h.composite.config = replace(h.composite.config, title="Planning Desk")
         await enable(h)
         await cutoff(h)
+        await h.store.put("thread.home.route.mode", "on")
         await rpc(h, "setting.set", name="thread.first_reply_enforcement", value=enforce)
         calls = []
 

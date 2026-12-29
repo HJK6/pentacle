@@ -94,6 +94,7 @@ async def choices(h):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("device", [0, 1])
 async def test_first_registered_app(tmp_path, monkeypatch, device):
+    monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "on")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "primary.db")))
     h = _Harness(tmp_path)
@@ -157,10 +158,12 @@ async def test_first_registered_app(tmp_path, monkeypatch, device):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["empty", "explicit_off", "damaged", "route_off", "wrong_binding", "ambiguous"])
+@pytest.mark.parametrize("case", ["default_off", "empty", "explicit_off", "damaged", "route_off", "wrong_binding", "ambiguous"])
 async def test_upgrade_requires_operator_and_preserves_choices(tmp_path, monkeypatch, case):
     import sqlite3
     monkeypatch.chdir(tmp_path)
+    if case != "default_off":
+        monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "on")
     path = tmp_path / "earlier.db"
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY,v TEXT)")
@@ -188,7 +191,11 @@ async def test_upgrade_requires_operator_and_preserves_choices(tmp_path, monkeyp
                 expected["generation"] += "0"
             for attempt in range(2):
                 result = await app.rpc("thread_ledger.home.enroll", expected_binding=expected)
-                if case == "empty":
+                if case == "default_off":
+                    assert result.get("error_code") == "assistant_home_saved_choice", result
+                    assert await choices(h) == before == {}
+                    assert not h.ledger.protected_home and not h.ledger.thread_home
+                elif case == "empty":
                     assert result.get("status") == ("enabled" if not attempt else "already_enabled"), result
                     assert await choices(h) == {tags.LEGACY_CUTOFF: "on", tags.PROTECTED_HOME: "on"}
                 else:
@@ -229,6 +236,10 @@ async def test_registered_upgrade_command(tmp_path, monkeypatch):
                     row, = [s for s in frame["sessions"] if s["stream_id"] == stream]
                     return row["capabilities"]
                 assert not flags(start[-1]).get("protected_home_v1")
+                with pytest.raises(ValueError, match="Review the Home settings"):
+                    await asyncio.to_thread(cli.enroll, url, credential)
+                assert await choices(h) == {}
+                await h.store.put(tags.HOME_ROUTE, "on")
                 assert await asyncio.to_thread(cli.enroll, url, credential) == "enabled"
                 async with asyncio.timeout(3):
                     while (change := await app.recv())["type"] != "session.inventory":
@@ -252,6 +263,7 @@ async def test_registered_upgrade_command(tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", ["disabled", "damaged", "stale", "history"])
 async def test_disqualified_first_use_cannot_enroll_later(tmp_path, monkeypatch, case):
     import home_setup
+    monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "on")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "fresh.db")))
     h = _Harness(tmp_path)
@@ -281,5 +293,99 @@ async def test_disqualified_first_use_cannot_enroll_later(tmp_path, monkeypatch,
         async with clients(h, tmp_path) as devices, _connection(h.server) as app:
             await app.hello(envelope=devices[0][1], capabilities=UI)
             assert await choices(h) == before
+    finally:
+        h.store.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("installation,protected,saved", [
+    ("new", False, None),
+    ("upgrade", False, None),
+    ("upgrade", True, None),
+    ("upgrade", True, "off"),
+    ("upgrade", True, "on"),
+])
+async def test_main_reply_and_manual_thread(tmp_path, monkeypatch, installation, protected, saved):
+    import sqlite3
+    import home_setup
+    from test_assistant_home_protection import seat
+    from test_thread_start import START, STATUS
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "primary.db"
+    previous = {tags.LEGACY_CUTOFF: "on", tags.PROTECTED_HOME: "on"} if protected else {}
+    if saved:
+        previous[tags.HOME_ROUTE] = saved
+    if installation == "upgrade":
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY,v TEXT)")
+        db.executemany("INSERT INTO kv VALUES (?,?)", previous.items())
+        db.commit()
+        db.close()
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(path)))
+    h = _Harness(tmp_path)
+    try:
+        env = await bootstrap(h, tmp_path, monkeypatch)
+        await restart(h, env)
+        stream = h.composite.config.stream_id
+        assert not h.ledger.home_setup_pending
+        assert not await h.store.get(home_setup.BIRTH)
+        primary = env["PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID"]
+        h.gen[primary] = env["PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION"]
+        delivered = []
+
+        async def deliver(route):
+            delivered.append((route["route_target"], route["input_identity"]))
+            return {"delivery": "landed"}
+
+        h.composite.dispatch = deliver
+        monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
+        async with clients(h, tmp_path) as devices, _connection(h.server) as app:
+            frames = await app.hello(envelope=devices[0][1], capabilities=UI,
+                                     subscribe=dict(all=True, include_subagents=True, events_mode="summary"))
+            flags, = [s["capabilities"] for s in frames[-1]["sessions"] if s["stream_id"] == stream]
+            assert bool(flags.get("protected_home_v1")) == protected
+            assert await choices(h) == previous
+            mode = await h.store.submit(lambda conn: tags.setting(conn, tags.HOME_ROUTE))
+            assert mode == (saved or "off")
+            offered = {key: True for key in ("thread_home_v2", "protected_home_v1") if flags.get(key)}
+            sent = await app.rpc("send", stream_id=stream, msg_id="first", message="Hello", **offered)
+            assert sent.get("receipt_id"), sent
+            await h.composite._run_worker()
+            assert delivered == [(primary, "first")]
+            row = await h.store.get_assistant_composite_route(stream_id=stream, input_identity="first")
+            async with seat(h, primary) as desk:
+                args = dict(composite_stream_id=stream, dispatch_id=row["dispatch_id"])
+                pending = await desk("assistant.pending-replies", **args)
+                assert pending.get("pending_inputs") == ["first"], pending
+                required = pending.get("required_thread_tags", {})
+                home = json.loads(row["route_json"]).get("home_thread_id")
+                assert bool(home) == protected
+                assert required == ({"first": "thread:" + home} if protected else {})
+                choice = {"tags": ["general_question"]}
+                if protected:
+                    choice = {"tags": [required["first"]]}
+                    if mode == "on":
+                        choice["places"] = []
+                    else:
+                        refused = await desk("assistant.classify", request_id="no-handover", **args,
+                                             inputs={"first": dict(choice, places=[])})
+                        assert refused.get("error_code") == "home_places_invalid", refused
+                decision = await desk("assistant.classify", request_id="answer-here", **args, inputs={"first": choice})
+                assert decision.get("status") == "committed" and not decision.get("delegated"), decision
+                final = await desk("assistant.publish", request_id="publish:" + row["dispatch_id"], **args,
+                                   reply_to_message_id="first",
+                                   publish_kind="prose", response_state="final", message="Hello!", owes="none")
+                assert final.get("event_id"), final
+            history = await app.rpc("request_stream_events", stream_id=stream)
+            reply, = [e for e in history["events"] if e.get("reply_to_message_id") == "first"]
+            assert reply["text"] == "Hello!"
+            opened = await app.rpc(START, request_id="manual", input="Check the colors")
+            assert opened.get("state") == "saved", opened
+            check = await app.rpc(STATUS, request_id="check", original_request_id="manual")
+            assert check.get("state") == "saved" and check["thread_id"] == opened["thread_id"]
+            assert check["dispatch_id"] == opened["dispatch_id"]
+        await restart(h, env)
+        assert await choices(h) == previous
     finally:
         h.store.stop()

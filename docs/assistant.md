@@ -68,28 +68,19 @@ Save your other current settings so you can restore them.
 
 ### 3. Check automatic threads
 
-The four settings below default to `on`, `on`, `reply` and `on`, in order.
-Saved choices take precedence. An invalid value disables that setting.
+The four settings below default to `on`, `on`, `reply` and `off`, in order.
+A saved choice takes precedence. An invalid value disables that setting.
 
-On a new installation, the primary assistant gets a [protected Home](reference/thread-ledger.md#protected-assistant-home)
-during first setup. Only a protected Home can hand a message to a thread.
-For work that continues after the first answer, follow the
-[thread handover instructions](reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead)
-to link one result to the original request.
+Automatic hand-over from Home to a thread is not ready yet. It stays off
+by default. On a new installation, connecting the first app leaves Home
+unprotected. Upgrading from 3.0.0 keeps your existing Home protection.
+Even a protected Home keeps routing off unless you saved another choice.
+The service leaves saved `on` and `off` values intact.
 
-**Upgrading from 3.0.0?** If Home is already protected and you never saved
-a routing choice, routing changes from off to on for new messages. To keep
-it off, run `agent-orch thread-ledger setting set thread.home.route.mode off`
-**before upgrading**. The service does not resend old messages.
-
-An upgrade leaves an unprotected Home unenrolled. To enroll it, run this
-command from the updated checkout in the operator shell. Use your daemon’s
-address. If the command asks for a history review, resolve the choice of
-Home before trying again.
-
-```sh
-python3 tools/enroll_home.py --url ws://127.0.0.1:7791 --credential-file "$OPERATOR_CREDENTIAL"
-```
+With routing off, the assistant can answer in the main chat. You can
+[start a thread yourself](thread-ledger.md#start-one-yourself).
+The `enroll_home` command refuses enrollment while routing is off and
+leaves both Home protection and the thread writer unchanged.
 
 Check the current settings in the operator shell.
 
@@ -100,12 +91,11 @@ agent-orch thread-ledger setting get thread.lead.publish.mode
 agent-orch thread-ledger setting get thread.home.route.mode
 ```
 
-Without a saved [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner),
-a new thread from Home prefers the primary assistant’s provider when both
-Claude and Codex have supported local launchers. With only one supported
-launcher, Home uses that one. Make sure the provider is signed in.
-The command below shows the saved choice or the general default, which
-prefers Claude. Home tries the selected provider once.
+Check the [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner)
+for new threads. The general default prefers Claude when both supported
+launchers are available. For an existing installation with hand-over on,
+an automatic opening from Home prefers the primary assistant’s provider
+unless a planner choice is saved. Check that the provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
@@ -133,8 +123,8 @@ own matching version. See [delivery timing and file overrides](reference/assista
 if the record is missing or stale. After an update, run
 `bin/pentacle update --verify-rules` to compare delivery with the installed version.
 
-Close the operator shell. [Try a new idea and a quick question](thread-ledger.md#let-the-assistant-start-one).
-Check that the planner speaks and the question leaves the thread count unchanged.
+Close the operator shell. Ask a quick question and check the answer in
+the main chat. Use **New thread** to start a separate discussion.
 
 ### Turn it off
 
