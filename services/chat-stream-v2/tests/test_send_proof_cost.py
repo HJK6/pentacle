@@ -74,7 +74,8 @@ def test_queued_proof_does_not_read_unrelated_events_or_deliveries(tmp_path, mon
                 with conn:
                     conn.execute("UPDATE session_event_tail SET event_json=? WHERE identity='n-7'", (json.dumps({"kind": []}),))
             await store.submit(malformed)
-            assert await store.read_history(resolve) is None  # an event nobody can classify still holds the send
+            # An unrelated damaged row cannot undo an already bound input.
+            assert (await store.read_history(resolve))["identity"] == "input"
         finally:
             store.stop()
 

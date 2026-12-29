@@ -678,11 +678,121 @@ _INPUT_EVENT = ("CASE WHEN json_valid(event_json) AND json_type(event_json)='obj
                 "OR json_type(event_json,'$.kind') IN ('array','object') ELSE 1 END")
 
 
-def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation, owns=None):
+def _skipped_pending_send(conn, target, scope, included):
+    """Only inspect the bounded admission interval of a proposed join."""
+    from receipt_proof import PENDING_DELIVERIES
+    from store import _physical_send_rows, _send_attempt_lifecycle, _send_metadata
+
+    if len(included) < 2:
+        return False
+    first, last = min(included), max(included)
+    rows = history_query(conn,
+        "SELECT DISTINCT request_id,receipt_id FROM v2_send_receipts "
+        "WHERE to_stream_id=? AND rowid>? AND rowid<? LIMIT 513",
+        (target, first, last), receipt_stream=target).fetchall()
+    if len(rows) > 512:
+        return True
+    for row in rows:
+        physical = _physical_send_rows(conn, target, (row["request_id"], row["receipt_id"]))
+        if not physical or physical[0]["receipt_rowid"] <= first or physical[0]["receipt_rowid"] in included:
+            continue
+        latest = physical[-1]
+        if (latest["reason"] != "front_desk_held"
+                and ((latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES)
+                     or latest["reason"] == "provider_queued")
+                and _send_attempt_lifecycle(conn, physical) == scope
+                and not any(((_send_metadata(r) or {}).get("_input_proof") or {}).get("proof_event_id")
+                            for r in physical)):
+            return True
+    return False
+
+
+def _complete_operator_join(conn, event, event_id, target, birth, generation):
+    """Validate the provider's stored cuts. A leftover is never ordinary send proof."""
+    from receipt_proof import epoch
+    from store import _physical_send_rows, _retained_send_events
+
+    raw = event["raw"]
+    text = raw.get("native_input_text")
+    spans = raw.get("native_segment_spans")
+    ordinal = raw.get("native_segment_ordinal")
+    if (not isinstance(text, str) or not isinstance(spans, list) or not 3 <= len(spans) <= 511
+            or len(spans) % 2 == 0 or type(ordinal) is not int or ordinal % 2
+            or not 0 <= ordinal < len(spans) or spans[ordinal] != raw["native_segment_span"]
+            or not raw.get("native_input_identity")):
+        return False
+    parts = []
+    cursor = 0
+    for i, span in enumerate(spans):
+        if (not isinstance(span, list) or len(span) != 2 or span[0] != cursor
+                or type(span[1]) is not int or not cursor < span[1] <= len(text)):
+            return False
+        part = text[cursor:span[1]]
+        if i % 2 == 0:
+            parts.append(part)
+        elif part != "\n":
+            return False
+        cursor = span[1]
+    if cursor != len(text) or parts[ordinal // 2] != delivery_wire(event):
+        return False
+
+    # A prior member may already be bound, but only to this same source.
+    def eligible(d):
+        if (d.get("proof_watermark_state") != "reachable" or type(d.get("proof_watermark")) is not int
+                or not 0 <= d["proof_watermark"] < event_id or d.get("proof_generation") != generation
+                or d.get("proof_session_created_at") != birth):
+            return False
+        anchor = d.get("proof_event_id")
+        if anchor is None:
+            return True
+        row = _retained_send_events(conn, anchor)
+        return bool(row and (json.loads(row["event_json"]).get("raw") or {}).get(
+            "native_input_identity") == raw["native_input_identity"])
+
+    order = {}
+    for payload, row in send_proofs(conn, target, text, scope=(birth, generation)):
+        d = payload["delivery"]
+        if d["text"] not in parts or not eligible(d):
+            continue
+        physical = _physical_send_rows(conn, target, (row["request_id"], row["receipt_id"]))
+        if not physical or physical[-1]["state"] == "not_landed" or physical[-1]["reason"] == "front_desk_held":
+            continue
+        if d["text"] in order:
+            return False
+        order[d["text"]] = (epoch(physical[0]["created_at"]), "send", physical[0]["receipt_rowid"])
+    for part in parts:
+        for row in conn.execute(
+                f"SELECT rowid,reply FROM v2_tell_deliveries WHERE {DELIVERY_PROOF_VALID} "
+                f"AND {DELIVERY_PROOF_TARGET}=? AND {DELIVERY_PROOF_WIRE}=? LIMIT 2", (target, part)):
+            payload = json.loads(row["reply"])
+            d = payload["delivery"]
+            if not eligible(d):
+                continue
+            if (part in order or d.get("request_payload_hash") != payload.get("payload_digest")
+                    or not (d.get("sender_verified") or part.startswith("[pentacle-notice:"))):
+                return False
+            order[part] = (epoch(d.get("enqueued_at")), "tell", row["rowid"])
+    if len(order) != len(parts) or any(value[0] is None for value in order.values()):
+        return False
+    # The two ledgers have independent sequence numbers. Their timestamps
+    # have second precision. Within a ledger its admission sequence breaks ties.
+    last = {}
+    previous = 0
+    for part in parts:
+        stamp, ledger, sequence = order[part]
+        if int(stamp) < previous or sequence <= last.get(ledger, -1):
+            return False
+        previous, last[ledger] = int(stamp), sequence
+    included = {seq for _, ledger, seq in order.values() if ledger == "send"}
+    return not _skipped_pending_send(conn, target, (birth, generation), included)
+
+
+def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests, generation, owns=None,
+                           *, operator=False):
     """Identities of every input after the watermark that carries this wire, or None if one is ambiguous.
 
-    An input that contains the wire, or a piece cut out of one, may be this send merged with others. After a
-    whole row that `owns` accepts it is a quotation. Before one it counts: a stamp needs no more than equal text."""
+    For a native operator input, require the stamp and either a whole match or a complete join.
+    Other senders retain the ambiguity barrier until their first owned whole row."""
     identities, pieces = set(), []
     own = containing = float("inf")  # the first event of each
     where = "WHERE stream_id=? AND session_created_at=? AND event_id>?"
@@ -702,13 +812,20 @@ def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests
             if _send_user_candidate(event, wire, digests):
                 if event.get("kind") != "USER" or not row["identity"]:
                     return None
+                if operator and is_primary_input(event):
+                    if not owns(event):
+                        continue
+                    if "native_segment_span" in event["raw"]:
+                        if _complete_operator_join(conn, event, row["event_id"], target, birth, generation):
+                            identities.add(row["identity"])
+                        continue
                 if isinstance(event.get("raw"), dict) and "native_segment_span" in event["raw"]:
                     pieces.append((row["event_id"], row["identity"]))
                     continue
                 identities.add(row["identity"])
                 if row["event_id"] < own and owns is not None and owns(event):
                     own = row["event_id"]
-            elif (row["event_id"] < containing and isinstance(candidate_wire, str) and wire in candidate_wire
+            elif (not operator and row["event_id"] < containing and isinstance(candidate_wire, str) and wire in candidate_wire
                   and not operator_dispatch(conn, target, candidate_wire, generation)):
                 containing = row["event_id"]
     if containing < own:
@@ -717,7 +834,7 @@ def _unanchored_identities(conn, tables, target, birth, watermark, wire, digests
 
 
 def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False, direct_dispatch_id=None,
-                         scan=None):
+                         scan=None, operator=False):
     """Find the unique durable provider occurrence for a physical send.
 
     `scan` is an empty dict that calls for the same delivery in one read share, so the tail is read once."""
@@ -760,7 +877,7 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=Fa
             scan = {} if scan is None else scan
             if "identities" not in scan:
                 scan["identities"] = _unanchored_identities(
-                    conn, tables, target, birth, watermark, wire, digests, generation, owns)
+                    conn, tables, target, birth, watermark, wire, digests, generation, owns, operator=operator)
             identities = scan["identities"]
             if identities is None:
                 return None
@@ -1093,6 +1210,19 @@ def split_native_input(conn, event, *, lookup_deadline=None):
     sends = list(send_proofs(conn, target, text))
     if not retained_cuts and _owns_whole_input(conn, event, text, identity, sends):
         return [event]
+    # The operator's complete wire has priority over shorter outstanding
+    # claims. Stamping still has to select and validate its physical owner.
+    ordinary = set()
+    if not retained_cuts and is_primary_input(event):
+        from store import _operator_send, _send_wire_digest, _send_user_stamp_row
+        ordinary = {p["delivery"]["text"] for p, row in sends if _operator_send(row)
+                    and not p["delivery"].get("front_desk_dispatch_id")}
+        if ordinary and event["kind"] == "USER":
+            digest = _send_wire_digest(text)
+            if any(_send_wire_digest(wire) == digest for wire in ordinary):
+                owner = _send_user_stamp_row(conn, target, digest, event)
+                if owner is not None and _operator_send(owner):
+                    return [event]
     spans = []
     ambiguous = False
     payloads = [json.loads(row["reply"]) for row in conn.execute(
@@ -1129,6 +1259,10 @@ def split_native_input(conn, event, *, lookup_deadline=None):
             if not any(a <= start and start + len(wire) <= b for a, b, _ in spans):
                 spans.append((start, start + len(wire), wire))
     spans.sort()
+    if ordinary and "\n".join(wire for _, _, wire in spans) != text:
+        # A quote with other prose remains one input. Independently tagged
+        # deliveries keep their own splitting and ownership checks.
+        spans = [span for span in spans if span[2] not in ordinary]
     if ambiguous or any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
         return [{**event, 'raw': {**source_raw, 'input_provenance': 'unknown',
                  'subsystem': 'mixed_input', 'bug_ref': 'ambiguous_delivery_span'}}]

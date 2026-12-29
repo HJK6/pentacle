@@ -25,6 +25,30 @@ unconfirmed. A matching explicit retry can replace an alias only after the
 linked physical attempt records a verified attachment fetch or stage failure
 before input.
 
+### Repeated operator input
+
+Queue admission can precede a native input record. When that record arrives,
+the service stores its event ID on the receipt, including a receipt already
+marked `provider_queued`. Each distinct arrival goes to the oldest eligible
+open request for that operator, seat and generation with the same normalized
+text. Its claim and event watermark must precede the input. Retries of a
+single logical request count once. A request refused before input has no
+claim on a later arrival.
+
+If the first of two identical messages never arrives, the second arrival can
+confirm the first request. The service cannot distinguish the two pastes by
+text. Each further distinct arrival confirms at most one remaining request.
+Replays, archived copies and surplus inputs cannot move an existing binding.
+An unowned input can still keep a thread open.
+
+Quoting an ordinary message keeps the original quote in one row and supplies
+no proof for the quoted message. A whole matching input takes precedence
+over a shorter message inside it. For a combined record, the stored pieces
+must cover the entire input in order with one line feed between recorded
+messages. A tell or notice needs its own delivery record. This rule uses the
+separator covered by the service tests. Existing bindings to older pieces
+keep their original checks.
+
 ## Caption resolution for a committed-but-unconfirmed receipt (issue #5)
 
 A send whose paste the daemon committed but whose landed proof it could not confirm (a busy agent queues the input) records a committed-pending receipt — state `not_landed`/`accepted`, delivery `not_landed`/`committed_pending_proof`/`proof_pending` — not a failure. Ingest appends a confirmed `landed` receipt when a durable USER echo uniquely proves the original send in its original generation. The caption rule, applied only to an already-correlated direct-ID echo (client-origin row, `receiptDirectMatch`, and a strictly-numeric finite `correlatedDaemonSeq`), reads those committed states as **Sent**: the echo is the terminal's own confirmation of receipt. `landed` is Sent and `proof_unavailable` is Failed as before; a blank, whitespace, or unrecognized receipt is an unresolved partial and stays Sending. This captions an already-bound row per the daemon's committed assertion; it does not change which echo correlates. Per-attempt/session correlation identity is a separate concern (retry reuses the optimistic id; the process-local id counter resets on reload), tracked outside this note.
