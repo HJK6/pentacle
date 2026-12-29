@@ -549,7 +549,7 @@ async def stored(ledger):
 async def quote(ledger, uuid, recorded):
     """Another input repeats the operator's words. Returns the number of rows it is stored as.
 
-    An agent's tell has a delivery record and stays whole. Without a record the repeated words are cut out."""
+    A recorded tell stays whole. A consumed operator wire no longer causes a cut."""
     text = uuid + ': they wrote "same caption" and wait.'
     if recorded:
         await ledger.comms.tell(dict(to_stream_id=STREAM, from_stream_id=PEER, _auth_context=PEER_AUTH,
@@ -578,7 +578,7 @@ def test_a_later_quote_does_not_take_a_queued_messages_own_proof(ledger, recorde
         assert (landed["delivery"], landed["reason"]) == ("landed", "provider_queued")
         assert await proven(ledger, receipt) == own
         for number in range(quotes):
-            assert await quote(ledger, f"quote-{number}", recorded) == (1 if recorded else 3)
+            assert await quote(ledger, f"quote-{number}", recorded) == 1
         if archived:
             await ledger.archive(own)
             ledger.reopen()
@@ -587,37 +587,35 @@ def test_a_later_quote_does_not_take_a_queued_messages_own_proof(ledger, recorde
     asyncio.run(run())
 
 
-UNPROVEN = {"merged": 1, "merged-first": 2, "unstamped": 0, "stamped-twice": 2, "quote-first": 1, "equal-sends": 0}
-
-
-@pytest.mark.parametrize("case", UNPROVEN)
+@pytest.mark.parametrize("case", ["merged", "merged-first", "unstamped", "stamped-twice", "quote-first", "equal-sends"])
 @pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "unrecorded"])
-def test_a_quoted_message_without_one_own_row_stays_unproven(ledger, recorded, case):
-    """A row gets its stamp by equal words alone. Only a whole row before the quote is the message's own."""
+def test_only_the_first_eligible_whole_input_proves_a_quoted_message(ledger, recorded, case):
     async def run():
         await _open(ledger.comms, ledger.sessions)
         receipt = await ledger.pending()
         if case == "equal-sends":
-            await ledger.pending("send-second")
+            other = await ledger.pending("send-second")
         if case == "quote-first":
             await quote(ledger, "quote", recorded)
         if case.startswith("merged"):
             assert await ledger.ingest(queued("merged", "same caption\nand one more thing"))
+            assert await proven(ledger, receipt) is None  # the rest is not a recorded message
+        own = None
         if case == "unstamped":
             event = queued("own")
             assert await ledger.store.append_session_event(STREAM, event, identity=_identity_key(event), limit=100)
         elif case != "merged":
-            assert await ledger.ingest(queued("own"))
+            own = await ledger.ingest(queued("own"))
+            assert own and await proven(ledger, receipt) == own
         if case == "stamped-twice":
             assert await ledger.ingest(queued("again"))
-        if case == "merged":
-            assert await proven(ledger, receipt), "its part of the merged input proves it until something repeats it"
+            assert not (await stored(ledger))[-1].get("receipt_id")
         if case != "quote-first":
             await quote(ledger, "quote", recorded)
-        # The words cut out of an unrecorded quote get the stamp too, unless two sends could own them.
-        stamps = UNPROVEN[case] + (not recorded and case != "equal-sends")
-        assert [(event["request_id"], event["receipt_id"]) for event in await stored(ledger)
-                if event.get("receipt_id")] == [(REQUEST, receipt)] * stamps
-        assert await proven(ledger, receipt) is None
+        if case == "equal-sends":
+            assert not (await ledger.store.get_send_receipt(STREAM, "send-second"))["submission_confirmed"]
+            assert not await ledger.store.submit(lambda conn: physical_send_user_occurrence(
+                conn, STREAM, ("send-second", other), "same caption"))
+        assert await proven(ledger, receipt) == own
 
     asyncio.run(run())

@@ -1470,6 +1470,7 @@ class Ingest:
             # prefix forever (the freeze this lane fixes). The durable identity
             # makes the replay exactly-once; `max_read_bytes` still bounds bytes.
             entries: list[dict[str, Any]] = []
+            batch_claims = {}
             capped = False
             consumed_to = st.offset
             for record, end_offset in zip(records, record_end_offsets):
@@ -1487,7 +1488,7 @@ class Ingest:
                     if validate_event_payload(admission_payload, host) is not None:
                         return 0
                     corrected = annotate_message_envelope(
-                        await self.store.stamp_event_with_send_receipt(payload),
+                        await self.store.stamp_event_with_send_receipt(payload, batch=batch_claims),
                     )
                     attempt = self._hints.get((sid, generation), (0, None))[1]
                     receipt = getattr(attempt, "physical_receipt", None)

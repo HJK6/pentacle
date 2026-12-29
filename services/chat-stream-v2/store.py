@@ -984,7 +984,33 @@ def _legacy_send_has_unique_owner(conn, row, birth, *, through_rowid=None):
             if peer["state"] != "not_landed" and peer["created_at"] >= birth} == {_send_pair(row)}
 
 
-def _send_user_stamp_row(conn, target, digest, event):
+def _reserve_operator_input(conn, row, event, reserved):
+    """A native identity already seen in the batch or in history cannot take a new claim."""
+    from ingest import _identity_key
+    from receipt_proof import has_retained_event_tail
+    from tell_proof import is_primary_input
+
+    if not is_primary_input(event) or event["raw"].get("native_segment_span"):
+        return True
+    identity = _identity_key(event)
+    source = _send_replay_source(row) or _send_pair(row)
+    if identity in reserved:
+        return reserved[identity] == source
+    tables = ["session_event_tail"]
+    if has_retained_event_tail(conn):
+        tables.append("receipt_archive.session_event_tail")
+    birth, _ = _history_lifecycle_conn(conn, row["to_stream_id"], None)
+    for table in tables:
+        previous = conn.execute(
+            f"SELECT event_json FROM {table} WHERE stream_id=? AND session_created_at=? AND identity=? LIMIT 1",
+            (row["to_stream_id"], birth, identity)).fetchone()
+        if previous:
+            return _send_event_matches_source(conn, row["to_stream_id"], json.loads(previous[0]), source)
+    reserved[identity] = source
+    return True
+
+
+def _send_user_stamp_row(conn, target, digest, event, *, reserved=()):
     from receipt_proof import bound_input_proof, epoch
 
     live = _history_lifecycle_conn(conn, target, None)
@@ -1014,10 +1040,17 @@ def _send_user_stamp_row(conn, target, digest, event):
             # a second identical, newly admitted input ambiguous.
             consumed = any(record["submission_confirmed"] and (proof := bound_input_proof(record, *live))
                            and _bound_send_user_is_valid(conn, record, proof) for record in physical)
-            if not consumed:
-                candidates.append(row)
+            if not consumed and source not in reserved:
+                candidates.append((physical[0]["receipt_rowid"], row))
     if len(candidates) == 1:
-        return candidates[0]
+        return candidates[0][1]
+    if candidates and not historical and all(_operator_send(head) for _, head in candidates):
+        # Repeated operator text is ordered by admission, never by a later
+        # completion row. Keep independent actors and non-native inputs apart.
+        from tell_proof import is_primary_input
+        if (is_primary_input(event) and event_at is not None
+                and len({head["actor_stream_id"] for _, head in candidates}) == 1):
+            return min(candidates, key=lambda pair: pair[0])[1]
     if not candidates and len(historical) == 1:
         # Preserve presentation for legacy rows without a terminal proof anchor.
         # Such a projection alone never establishes a USER occurrence.
@@ -1262,12 +1295,6 @@ def _operator_send(row):
     return bool(row["actor_trusted"]) and str(row["actor_stream_id"] or "").startswith("operator:")
 
 
-def _own_operator_input(claim, event):
-    """The operator's send and the receiver's USER that carries exactly its request and receipt."""
-    return (_operator_send(claim) and event.get("kind") == "USER"
-            and (event.get("request_id"), event.get("receipt_id")) == _send_pair(claim))
-
-
 def expired_send_candidates(conn, cutoff, limit, after_rowid=0):
     """Read-only: (rowid, target, request) whose newest hot row is a pending
     send older than ``cutoff`` (ISO), after ``after_rowid``. The writer
@@ -1426,6 +1453,29 @@ def _insert_observed_send_landing(conn, latest, *, reason, commit=True):
         actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"], commit=commit)
 
 
+def _ordered_operator_claim(conn, claim, other, occurrence):
+    """An equal request is not a rival when this input belongs to the earlier claim."""
+    from tell_proof import is_primary_input
+    from thread_native import winning_claim
+
+    target = claim["to_stream_id"]
+    if not _operator_send(claim):
+        return False
+    event = _retained_send_events(conn, occurrence.anchor)
+    if not event or not is_primary_input(json.loads(event["event_json"])):
+        return False
+    request = other["_send_request_id"]
+    rows = _send_receipt_history(conn, target, request, receipt_stream=target)
+    if request == claim["request_id"]:
+        winner = winning_claim(conn, rows)
+        return winner is not None and _send_pair(winner) == _send_pair(claim)
+    attempt = [r for r in rows if r["receipt_id"] == other["_send_receipt_id"]]
+    return bool(attempt and _operator_send(attempt[0])
+                and attempt[0]["actor_stream_id"] == claim["actor_stream_id"]
+                and (attempt[0]["receipt_rowid"] > claim["receipt_rowid"]
+                     or attempt[-1]["state"] == "not_landed"))
+
+
 def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, direct_dispatch_id=None, scan=None):
     """A provider occurrence can settle exactly one physical send's proof window."""
     from receipt_proof import epoch
@@ -1437,6 +1487,7 @@ def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, d
         conn, delivery, epoch(claim["created_at"]), claim["display_text"],
         lambda event: _send_event_matches_source(conn, target, event, source),
         queued=queued, direct_dispatch_id=direct_dispatch_id, scan=scan,
+        operator=_operator_send(claim) and direct_dispatch_id is None,
     )
     if occurrence is None:
         return None
@@ -1448,6 +1499,8 @@ def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False, d
                 and other.get("proof_session_created_at") == delivery["proof_session_created_at"]
                 and type(watermark) is int and watermark < occurrence.first_id
                 and (other.get("proof_event_id") is None or other["proof_event_id"] in occurrence.member_ids)):
+            if other.get("proof_event_id") is None and _ordered_operator_claim(conn, claim, other, occurrence):
+                continue
             return None
     return occurrence
 
@@ -1548,6 +1601,7 @@ def _bound_send_user_is_valid(conn, claim, binding):
                      if (d["_send_request_id"], d["_send_receipt_id"]) == _send_pair(claim)), None)
     return bool(original and _proved_send_user_conn(
         conn, claim, {**original, "proof_event_id": binding["proof_event_id"]}, deliveries,
+        queued=binding.get("proof_queued") is True,
     ))
 
 
@@ -1581,7 +1635,7 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
         latest = physical[-1]
         bound = delivery.get("proof_event_id") is not None
         late = bound and _send_late_proof(latest) and _operator_send(latest)
-        if occurrence or not allow_queued or bound and not late:
+        if occurrence or not allow_queued or (bound and not late and delivery.get("proof_queued") is not True):
             return occurrence
         # Queue admission is not consumption. Only the exact, trusted physical
         # receipt and its later stamped native USER qualify for this readback.
@@ -1594,7 +1648,8 @@ def physical_send_user_occurrence(conn, target, source, wire, *, scope=None, all
         if queued:
             event = _retained_send_events(conn, queued.anchor)
             stamp = json.loads(event["event_json"]) if event else {}
-            if (stamp.get("request_id"), stamp.get("receipt_id")) == source:
+            if ((stamp.get("request_id"), stamp.get("receipt_id")) == source
+                    or _operator_send(latest) and _send_event_matches_source(conn, target, stamp, source)):
                 return queued
         return None
     return None
@@ -9574,9 +9629,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         binding.pop("proof_event_id", None)
                         metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
                         outcome = "accepted", COMMITTED_PENDING_PROOF, False, "submit_unconfirmed"
-            if delivery == COMMITTED_PENDING_PROOF and '"_input_proof"' in meta_json:
+            if delivery in (COMMITTED_PENDING_PROOF, "landed") and '"_input_proof"' in meta_json:
                 latest = _effective_send_receipt_row(conn, target, request, receipt_id=receipt)
-                if latest is not None and latest["reason"] == "late_user_proof" and latest["submission_confirmed"]:
+                if (latest is not None and latest["submission_confirmed"]
+                        and (latest["reason"] == "provider_queued"
+                             or delivery == COMMITTED_PENDING_PROOF and latest["reason"] == "late_user_proof")):
                     from receipt_proof import bound_input_proof
 
                     # Ingest settled after the last fast-proof poll. Keep its
@@ -10105,7 +10162,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         reference = message_reference(route["stream_id"], str(route.get("input_identity") or ""))
         return summary_request_block(str(route.get("body") or ""), reference, rule)
 
-    async def stamp_event_with_send_receipt(self, event: dict[str, Any]) -> dict[str, Any]:
+    async def stamp_event_with_send_receipt(self, event: dict[str, Any], *, batch=None) -> dict[str, Any]:
         """Stamp one existing USER or peer-TELL event from its send-receipt projection.
 
         The event remains on the established ingest/broadcast route. This is a
@@ -10175,8 +10232,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return None
             if receipt_id:
                 return None
-            row = _send_user_stamp_row(conn, stream_id, digest, payload)
-            if row is not None:
+            # Codex and satellite readers stamp the entire batch before the
+            # first insert. Do not let two fresh inputs spend the same claim,
+            # or a replay of an older input spend the next one.
+            reserved = batch.setdefault(stream_id, {}) if batch is not None else {}
+            row = _send_user_stamp_row(conn, stream_id, digest, payload, reserved=reserved.values())
+            if row is not None and (not _operator_send(row) or _reserve_operator_input(conn, row, payload, reserved)):
                 return _project_send_receipt_row(
                     conn, row, include_attachments=True, include_display_text=True,
                 )
@@ -10569,9 +10630,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         delivery["proof_session_created_at"], delivery["proof_generation"]):
                     continue
                 occurrence = None
-                if queued and (late or pending and latest["delivery"] == COMMITTED_PENDING_PROOF):
+                operator_echo = (queued and _operator_send(row) and event.get("kind") == "USER"
+                                 and _send_event_matches_source(conn, target, event, _send_pair(row)))
+                queued_proof = False
+                if queued and (late or pending and latest["delivery"] == COMMITTED_PENDING_PROOF
+                               or operator_echo and (pending or latest["reason"] == "provider_queued")):
                     # The operator's own stamp decides, whatever the text quotes.
-                    eligible = _own_operator_input(row, event)
+                    eligible = operator_echo
                     if pending and not eligible:
                         # Bare echoes require their existing receipt stamp. A structured
                         # peer echo can instead carry its authenticated physical request.
@@ -10583,12 +10648,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             eligible = stamped
                     if eligible:
                         occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)
-                    if occurrence and pending:
+                    if occurrence and pending and not operator_echo:
                         _insert_observed_send_landing(conn, latest, reason="provider_queued")
                         continue
+                    queued_proof = occurrence is not None
                 occurrence = occurrence or _proved_send_user_conn(conn, physical[0], delivery, deliveries)
                 if occurrence is not None:
                     proof = occurrence.proof(delivery)
+                    if queued_proof:
+                        proof["proof_queued"] = True
                 elif event.get("kind") != "USER":
                     proof = retained_proof(conn, payload)
                     if proof is not None:
@@ -10627,7 +10695,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     attachments_json=row["attachments_json"], delivery="landed" if settled else row["delivery"],
                     submission_confirmed=settled or bool(row["submission_confirmed"]),
                     reason=("late_proof:native_user_proof" if late else
-                            "late_user_proof" if settled else row["reason"]),
+                            "provider_queued" if queued_proof else "late_user_proof" if settled else row["reason"]),
                     attempts=attempts, created_at=iso_now(), from_stream_id=row["from_stream_id"],
                     actor_stream_id=row["actor_stream_id"], actor_trusted=bool(row["actor_trusted"]),
                     meta_json=json.dumps(meta, separators=(",", ":")))
@@ -10969,12 +11037,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             try:
                 events = []
                 native_user = None
+                queued_user = None
                 for row in read(conn) or []:
                     event = _strip_reserved_daemon_notice(row)
                     if physical_send is not None and event.get("kind") == "USER":
                         request, receipt, wire = physical_send
                         raw = event.get("raw") or {}
                         if raw.get("subtype") == "queued-command":
+                            if queued_user is None:
+                                rows = _physical_send_rows(conn, stream_id, (request, receipt))
+                                if rows and _operator_send(rows[0]):
+                                    echo = physical_send_user_occurrence(
+                                        conn, stream_id, (request, receipt), wire, queue_echo=True)
+                                    queued_user = echo.member_ids if echo else frozenset()
+                                else:
+                                    queued_user = False
+                            if queued_user is not False and event["daemon_seq"] not in queued_user:
+                                continue
                             if (event.get("receipt_id") and not _send_event_matches_source(
                                     conn, stream_id, event, (request, receipt))):
                                 continue

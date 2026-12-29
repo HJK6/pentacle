@@ -697,8 +697,9 @@ class EventPush:
                     segments = await self.store.prepare_native_input_events(segments)
                 expanded.extend({**entry, "event": segment, "identity": _identity_key(segment)} for segment in segments)
             entries = expanded
+            batch_claims = {}
             for entry in entries:
-                entry["event"] = await self.store.stamp_event_with_send_receipt(entry["event"])
+                entry["event"] = await self.store.stamp_event_with_send_receipt(entry["event"], batch=batch_claims)
                 if entry["event"].get("provider") == "claude":
                     entry["event"] = annotate_message_envelope(entry["event"])
         except Exception as exc:  # noqa: BLE001 - fail closed before durable append

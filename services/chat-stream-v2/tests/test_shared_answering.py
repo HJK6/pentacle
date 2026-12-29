@@ -1213,15 +1213,16 @@ def test_retry_after_an_attempt_that_never_arrived(tmp_path, monkeypatch, arriva
             assert await c.links() == {"a": event} and not await c.blocked()
 
             def other_callers(conn):
-                """Only a registered Chat's own proof rules out the first attempt."""
+                """All proof readers use the same winning attempt."""
                 rows, source = thread_native._proof(conn, c.sid, "a")
                 receipt = next(r for r in rows if r["receipt_id"] == second["receipt_id"] and tags.proven_receipt(r))
                 wire = json.loads(receipt["meta_json"])["_input_proof"]["wire_text"]
                 pair = "a", second["receipt_id"]
                 assert source and physical_send_user_occurrence(
                     conn, c.sid, pair, wire, superseded={first["receipt_id"]}).anchor == source["event_id"]
-                assert physical_send_user_occurrence(conn, c.sid, pair, wire) is None
-                assert thread_filing._proven_input(conn, rows, c.sid, tags.archived_event_table(conn)) is None
+                assert physical_send_user_occurrence(conn, c.sid, pair, wire).anchor == source["event_id"]
+                assert thread_filing._proven_input(conn, rows, c.sid, tags.archived_event_table(conn))[
+                    "event_id"] == source["event_id"]
             await h.store.read_history(other_callers)
             assert (await decide(h, c.tid, "finish", "done", evidence="Answered"))["state"] == "finished"
 
@@ -1689,8 +1690,8 @@ async def held(c, key="lost"):
 @pytest.mark.parametrize("queued", [True, False])
 @pytest.mark.parametrize("prepared", [True, False])
 @pytest.mark.parametrize("late", [True, False])
-def test_the_input_of_a_retry_keeps_its_thread_open(tmp_path, monkeypatch, queued, prepared, late):
-    """The failed first attempt makes the Retry's input ambiguous. It is not proof, but it was received."""
+def test_the_input_of_a_retry_waits_for_exactly_one_answer(tmp_path, monkeypatch, queued, prepared, late):
+    """The retry owns its input once, even when it arrived after expiry."""
     file_store(tmp_path, monkeypatch)
 
     async def journey(h):
@@ -1704,7 +1705,7 @@ def test_the_input_of_a_retry_keeps_its_thread_open(tmp_path, monkeypatch, queue
 
             async def ingest_step(event):
                 event, = await h.store.prepare_native_input_events([event])
-                assert event["kind"] != "USER" or event["raw"]["bug_ref"] == "ambiguous_delivery_span"
+                assert event["kind"] != "USER" or not event["raw"].get("bug_ref")
                 return await stamp(event)
             if prepared:
                 monkeypatch.setattr(h.store, "stamp_event_with_send_receipt", ingest_step)
@@ -1712,13 +1713,17 @@ def test_the_input_of_a_retry_keeps_its_thread_open(tmp_path, monkeypatch, queue
             await c.ingest("Question lost", "retry-input")
             event = (await h.store.fetch_session_event_tail(c.sid, limit=1))[0]
             assert (event["request_id"], event["receipt_id"]) == ("lost", second["receipt_id"])
-            if not late:
-                assert await c.blocked()
-                assert (await expire(c))["delivery"] == "unproved_after_deadline"
-            await held(c)
-            await c.final()
-            await held(c)
-            await passes(h, c.tid, "lost")
+            await c.filing.tick()
+            assert await c.blocked()
+            assert len(await late_rows(c)) == int(late)
+            final = await c.final()
+            for _ in range(2):
+                await c.filing.tick()
+                await c.restart()
+            assert await c.links() == {"lost": final}
+            assert not await c.blocked()
+            from test_thread_wake import decide
+            assert (await decide(h, c.tid, "finish", "done", evidence="Answered"))["state"] == "finished"
 
     _run(tmp_path, journey, front_desk=True)
 
