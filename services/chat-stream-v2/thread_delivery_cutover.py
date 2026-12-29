@@ -292,8 +292,10 @@ def _desk_ruling_timing(conn, subject, identity, metadata, desk, old):
 def attachment_allowed(conn, target, generation, attachment):
     """Reject a stale lane-owner offer before the existing input intent is written."""
     for identity in attachment["batch_ids"]:
-        row = conn.execute("""SELECT json_extract(metadata,'$.subscriber_lane')
+        row = conn.execute("""SELECT json_extract(metadata,'$.subscriber_lane'),terminal_reason
             FROM v2_outbound_notices WHERE notice_id=? AND kind='lane_digest'""", (identity,)).fetchone()
+        if row is not None and row[1] == 'report_warning_withdrawn':
+            return False
         if row is not None and (lane := row[0]) and role_binding(conn, lane) != (target, generation):
             return False
     return True

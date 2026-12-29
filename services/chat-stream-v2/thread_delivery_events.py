@@ -1443,10 +1443,12 @@ OUTBOX_AUDIT_LIMIT = 200
 
 
 def outbox_audit(conn, since=None, *, now=None):
-    """Terminal outbox rows since a time and pending rows past their settle deadline."""
+    """Terminal rows, overdue notices and early warnings for unconfirmed parent reports."""
     from outbound_notices import PROOF_SETTLE_S, _iso_from_epoch
+    from parent_report_notice import uncertain
 
-    cutoff = _iso_from_epoch((time.time() if now is None else now) - PROOF_SETTLE_S)
+    now = time.time() if now is None else now
+    cutoff = _iso_from_epoch(now - PROOF_SETTLE_S)
     columns = "notice_id,kind,recipient_stream_id,attempts,created_at,terminal_at,terminal_reason,last_error"
     terminal = conn.execute(
         f"SELECT {columns} FROM {OUTBOX} WHERE terminal_at IS NOT NULL AND terminal_at>=? "
@@ -1454,6 +1456,13 @@ def outbox_audit(conn, since=None, *, now=None):
     overdue = conn.execute(
         f"SELECT {columns} FROM {OUTBOX} WHERE delivered_at IS NULL AND terminal_at IS NULL "
         "AND created_at<? ORDER BY created_at LIMIT ?", (cutoff, OUTBOX_AUDIT_LIMIT)).fetchall()
+
+    by_id = {row["notice_id"]: row for row in overdue}
+    for row in uncertain(conn, now):
+        by_id[row["notice_id"]] = row
+        if len(by_id) >= OUTBOX_AUDIT_LIMIT:
+            break
+    overdue = list(by_id.values())[:OUTBOX_AUDIT_LIMIT]
 
     def item(row, state):
         return {"notice_id": row["notice_id"], "kind": row["kind"], "recipient": row["recipient_stream_id"],

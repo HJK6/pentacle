@@ -996,6 +996,11 @@ class Comms:
             if (current is None or current.get("status") != "open"
                     or current.get("session_generation") != generation):
                 raise VerbError("unknown_session", "asking generation is gone")
+            if check_existing and msg.get("_parent_report"):
+                # A guarded reservation survives receipt loss. Legacy repeat
+                # claims also lack positive evidence of a pre-input failure.
+                return {"delivery_status": "proof_unavailable", "proof_state": "unreachable",
+                        "submission_confirmed": False, "tell_id": tell_id, "to_stream_id": target}
             # No intent row proves this code has not reached its paste boundary.
             # A queue claim alone is not permission to call it an ambiguous send.
             check_existing = False

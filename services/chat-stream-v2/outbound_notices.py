@@ -499,6 +499,11 @@ class OutboundNoticeQueue:
             row["notice_id"], owner=row["lease_owner"],
             outcome=outcome_custody.Settlement(error, retry_at, self.config.max_attempts, PROOF_SETTLE_S))
 
+    def _claim_owner(self, row):
+        if row.get("kind") in outcome_custody.KINDS or row["notice_id"].startswith("child-report-ready-v2-"):
+            return row["lease_owner"]
+        return self.owner
+
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")
         metadata = row.get("metadata") or {}
@@ -562,7 +567,7 @@ class OutboundNoticeQueue:
             return await self._deliver_outcome(row, metadata)
         if self.store.agents.stop(row["recipient_stream_id"]) is not None:
             await self.store.fail_outbound_notice(
-                row["notice_id"], owner=self.owner, error=agent_stop.STOPPED,
+                row["notice_id"], owner=self._claim_owner(row), error=agent_stop.STOPPED,
                 next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                 next_action="wait until the front desk lifts the stop or replaces the agent", count_attempt=False)
             return "retry"
@@ -581,7 +586,7 @@ class OutboundNoticeQueue:
             import thread_replace
             if await self.store.read_feature(lambda conn: thread_replace.held(conn, row["recipient_stream_id"])):
                 await self.store.fail_outbound_notice(
-                    row["notice_id"], owner=self.owner, error=thread_replace.PENDING,
+                    row["notice_id"], owner=self._claim_owner(row), error=thread_replace.PENDING,
                     next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="wait until the thread's agent is confirmed", count_attempt=False)
                 return "retry"
@@ -601,6 +606,8 @@ class OutboundNoticeQueue:
         refusal = kind == PROMISE_REFUSAL
         reminder = kind == "owed_due" and metadata.get("promise_revision")
         first_input = job_warning or int(row.get("attempts") or 0) <= 1
+        if watch_report and metadata.get("report_input"):
+            first_input = metadata["report_input"] == "unreserved"
         if (reminder or refusal) and not first_input:
             # An unreserved body was never pasted. Retire a crashed
             # preparation under the new lease so only the current handler
@@ -679,7 +686,7 @@ class OutboundNoticeQueue:
                     # Nothing was sent, so the next pass must still be a first
                     # attempt: a counted retry would be an evidence-only readback.
                     await self.store.fail_outbound_notice(
-                        str(row["notice_id"]), owner=self.owner, error=decision.reason,
+                        str(row["notice_id"]), owner=self._claim_owner(row), error=decision.reason,
                         next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                         next_action=decision.next_action, count_attempt=False,
                     )
@@ -711,6 +718,11 @@ class OutboundNoticeQueue:
                     _auth_context={"service_authenticated": True, "service_actor": actor},
                     _thread_work_check=partial(scheduled_job_producer.reserve_input, self.owner),
                 )
+            if watch_report:
+                message["_parent_report"] = True
+                if metadata.get("report_input") == "unreserved":
+                    from parent_report_notice import reserve
+                    message["_thread_work_check"] = partial(reserve, row)
             if work_notice:
                 import work_lane_vacancy
                 check = (work_lane_vacancy.check_input if row["notice_id"].startswith(work_lane_vacancy.PREFIX)
@@ -755,6 +767,9 @@ class OutboundNoticeQueue:
             if kind == NOTICE_KIND_LANE_DIGEST or metadata.get('front_desk_digest'):
                 from front_desk_digest import DIGEST_TOKEN
                 message['_front_desk_digest_token'] = DIGEST_TOKEN
+            if kind == NOTICE_KIND_LANE_DIGEST and metadata.get("report_warnings"):
+                from parent_report_notice import check_digest
+                message["_thread_work_check"] = partial(check_digest, row)
             if tracking:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
@@ -882,9 +897,11 @@ class OutboundNoticeQueue:
                     return outcome
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if code == "report_attempt_stale":
+                return "retry"
             if never_typed(exc):
                 await self.store.fail_outbound_notice(
-                    row["notice_id"], owner=self.owner, error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    row["notice_id"], owner=self._claim_owner(row), error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="wait until the agent takes input again", count_attempt=False)
                 return "retry"
             if job_warning and code in {
@@ -1027,7 +1044,7 @@ class OutboundNoticeQueue:
                 )
             row = completed
         else:
-            committed = await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self.owner)
+            committed = await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self._claim_owner(row))
             if not committed:
                 # A reclaim found the row already completed; its callbacks ran then.
                 return "delivered"
@@ -1042,7 +1059,7 @@ class OutboundNoticeQueue:
     async def _lease_renewed(self, row: dict[str, Any]):
         """Keep this owner's claim while a pane step outlives the lease."""
         lease_s = max(0.1, float(self.config.lease_s))
-        owner = row["lease_owner"] if row.get("kind") in outcome_custody.KINDS else self.owner
+        owner = self._claim_owner(row)
 
         async def renew() -> None:
             try:
@@ -1188,7 +1205,7 @@ class OutboundNoticeQueue:
             return await self._settle_unproved(row)
         await self.store.fail_outbound_notice(
             str(row["notice_id"]),
-            owner=self.owner,
+            owner=self._claim_owner(row),
             error=error,
             next_attempt_at=self._retry_at(attempts),
             next_action=next_action,
@@ -1214,7 +1231,7 @@ class OutboundNoticeQueue:
             return "terminal"
         # Proof won the race; the next evidence-only claim completes it as delivered.
         await self.store.fail_outbound_notice(
-            str(row["notice_id"]), owner=self.owner, error="submission_proof_pending",
+            str(row["notice_id"]), owner=self._claim_owner(row), error="submission_proof_pending",
             next_attempt_at=time.time(), next_action="complete from the committed proof; never resend",
         )
         return "retry"
@@ -1240,7 +1257,7 @@ class OutboundNoticeQueue:
                         failure_code: str | None = None) -> bool:
         committed = await self.store.terminal_outbound_notice(
             str(row["notice_id"]),
-            owner=self.owner,
+            owner=self._claim_owner(row),
             reason=reason or "terminal outbound notice failure",
             next_action=next_action or "inspect the outbound notice row",
             undeliverable=undeliverable,

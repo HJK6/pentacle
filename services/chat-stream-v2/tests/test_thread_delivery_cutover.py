@@ -83,7 +83,9 @@ def test_terminal_report_uses_parent_row_carrier(tmp_path, monkeypatch):
         inputs = []
         loop = asyncio.get_running_loop()
 
-        async def paste(name, text, *, on_enter=None):
+        async def paste(name, text, *, on_enter=None, before_body=None):
+            if before_body:
+                await before_body()
             target = f"{h.sessions.split(SEAT_B)[0]}:{name}"
             inputs.append(target)
             if on_enter:
@@ -161,7 +163,9 @@ def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, mon
         inputs, withheld, receipts = [], [], []
         loop = asyncio.get_running_loop()
 
-        async def paste(name, text, *, on_enter=None):
+        async def paste(name, text, *, on_enter=None, before_body=None):
+            if before_body:
+                await before_body()
             # The parent is busy: the input leaves the composer but its USER
             # event lands only after the report command has returned.
             inputs.append(name)

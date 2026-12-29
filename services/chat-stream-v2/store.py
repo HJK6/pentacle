@@ -1197,6 +1197,9 @@ def _write_tell_envelope(conn, tell_id, payload, settled, *, verified=False):
     conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
                  (json.dumps(payload, separators=(",", ":")), tell_id))
     if verified:
+        if tell_id.startswith("child-report-ready-v2-"):
+            from parent_report_notice import withdraw
+            withdraw(conn, tell_id)
         # A notice already settled unproved keeps its terminal state; the late
         # proof is recorded on it.
         delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}

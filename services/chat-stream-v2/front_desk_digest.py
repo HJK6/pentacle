@@ -688,6 +688,8 @@ class FrontDeskDigest:
                     'oldest_created_at': rows[0]['created_at'], 'front_desk_reserved': not due,
                     'event_kind': 'delivery', 'event_detail': 'next_wake',
                     'logical_recipient': self.config().stream_id}
+        if any(json.loads(row['metadata']).get('report_warning') for row in rows):
+            metadata['report_warnings'] = True
         if lane is not None:
             metadata['subscriber_lane'] = lane
         if due:
@@ -766,6 +768,10 @@ class FrontDeskDigest:
                 subscribers = await self.store.read_feature(self._subscriber_bindings)
             except Exception:
                 subscribers = await self.store.submit(self._subscriber_bindings)
+            if binding:
+                from parent_report_notice import enqueue_warnings, uncertain
+                if await self.store.read_feature(lambda conn: uncertain(conn, now, unqueued=True).fetchone()):
+                    await self.store.submit(lambda conn: enqueue_warnings(conn, binding, now))
             plans = ([(None, binding)] if binding else []) + subscribers
             current = dict(plans)
             self.offers = {nid: offer for nid, offer in self.offers.items()
