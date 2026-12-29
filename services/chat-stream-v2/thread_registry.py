@@ -118,14 +118,24 @@ def revision(conn, thread_id, questions_path=None):
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
         WHERE e.thread_id IN (SELECT value FROM json_each(?))
         OR d.survivor_id IN (SELECT value FROM json_each(?)) ORDER BY e.sequence""", (identities, identities))]
-    memberships = [tuple(row) for row in conn.execute("""SELECT id,retired_at FROM v2_thread_tags
-        WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""", (identities,))]
+    memberships, said = [], []
+    for row in conn.execute("""SELECT id,retired_at,subject_stream,subject_id,subject_kind='direct_message' AND retired_at IS NULL
+            AND id>(SELECT coalesce(max(json_extract(intent_json,'$.tag')),id) FROM v2_thread_finish_decisions WHERE request_id=?)
+            FROM v2_thread_tags WHERE target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+            (lifecycle.LATER, identities)):
+        if row[4]:
+            said.append((row[2], row[3]))
+        else:
+            memberships.append((row[0], row[1]))
     contexts = [tuple(row) for row in conn.execute("""SELECT c.tag_id,c.input_id,c.prior_question_id,
         c.change_id,c.input_stream FROM v2_thread_question_context c JOIN v2_thread_tags t ON t.id=c.tag_id
         WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?))
         AND t.subject_kind='question' AND t.retired_at IS NULL ORDER BY c.tag_id""", (identities,))]
     from thread_direct import activity
-    version = [thread_id, events, memberships]
+    from thread_native import chat_input
+    version = [thread_id, events, memberships, *lifecycle.later_words(conn, sources)]
+    # A message in the agent's Chat counts from its arrival. That it is filed later is no news.
+    version.extend(sorted({*said, *(row[:2] for row in chat_input(conn, sources))}))
     if contexts:
         version.append(contexts)
     for identity in sources:

@@ -69,6 +69,16 @@ def retained_lead(conn, thread_id):
     return _binding(row) if row else None
 
 
+def terms(conn, thread_ids):
+    """Each time an agent led one of these threads: the agent, from when, and until when if another decision followed."""
+    return [tuple(row) for row in conn.execute(f"""SELECT l.lead_stream_id,e.created_at,(SELECT b.created_at
+            FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+            WHERE b.thread_id=e.thread_id AND b.sequence>e.sequence AND {BINDING_DECISION} ORDER BY b.sequence LIMIT 1)
+        FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+        WHERE e.operation='lead_set' AND l.lead_stream_id IS NOT NULL AND e.thread_id IN (SELECT value FROM json_each(?))
+        ORDER BY e.sequence""", (json.dumps(thread_ids),))]
+
+
 def lead_thread_of(conn, stream_id):
     # A seat is reserved across generation changes until its lead ends.
     found = None

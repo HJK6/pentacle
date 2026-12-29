@@ -298,6 +298,35 @@ def unfiled_sends(conn):
             yield thread, stream, request, history
 
 
+def chat_input(conn, sources):
+    """What the operator sent to the agents of these threads and no thread holds, whatever became of it: stream, ID and place.
+
+    An agent that took a thread over has no served Chat there. All it was sent while it led counts, filed or not, also
+    after the next change. `unfiled_sends` cannot see that either, so the fourth value is when one was sent that is not
+    filed yet."""
+    from thread_leads import terms
+
+    return [tuple(row) for row in conn.execute(f"""WITH served AS (
+            SELECT stream_id,floor,ceiling FROM {thread_chat.SERVED} WHERE thread_id IN (SELECT value FROM json_each(:sources))),
+        chats AS (SELECT *,NULL AS since,NULL AS until FROM served UNION ALL
+            SELECT json_extract(value,'$[0]'),0,NULL,json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(:terms))
+        SELECT stream,request,min(place),CASE WHEN since IS NOT NULL AND NOT filed THEN min(sent) END FROM (
+            SELECT r.to_stream_id AS stream,r.request_id AS request,r.rowid AS place,r.created_at AS sent,c.since,EXISTS (
+                SELECT 1 FROM v2_thread_filing_state p WHERE p.source='reply' AND p.subject_stream=r.to_stream_id
+                AND p.subject_id=r.request_id) AS filed
+            FROM chats c CROSS JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=+c.stream_id AND r.rowid>c.floor
+                AND (c.ceiling IS NULL OR r.rowid<=c.ceiling)
+            WHERE r.rowid>(SELECT coalesce(max(entries),0) FROM v2_thread_finish_decisions WHERE request_id=:mark)
+            AND CASE WHEN c.since IS NULL THEN NOT filed ELSE r.created_at>=c.since AND r.created_at<=coalesce(c.until,r.created_at)
+                AND NOT EXISTS (SELECT 1 FROM served s WHERE s.stream_id=r.to_stream_id AND r.rowid>s.floor
+                    AND (s.ceiling IS NULL OR r.rowid<=s.ceiling)) END
+            AND r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'
+            AND coalesce(r.reason,'') NOT LIKE 'coalesced_replay:%')
+        WHERE NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a WHERE a.lead_stream_id=stream AND a.request_id=request)
+        AND NOT EXISTS (SELECT 1 FROM {tags.ROUTE_TABLE} o WHERE o.input_request_id=request)
+        GROUP BY 1,2""", dict(sources=json.dumps(sources), terms=json.dumps(terms(conn, sources)), mark=registry.lifecycle.LATER))]
+
+
 def _binding(conn, stream, generation=None):
     try:
         return thread_chat.send_binding(conn, stream, generation)

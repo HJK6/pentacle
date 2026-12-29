@@ -248,6 +248,14 @@ def gather(conn, ledger, thread, review):
                             (row["feedback"],)).fetchone()
         add("feedback:" + row["feedback"], "Act on the operator's feedback about closing" + (
             f": {said[0]}" if said and said[0] else ""), "thread_feedback_pending", ids=(row["feedback"],))
+    # What the operator wrote for a new agent that never read it.
+    for row in conn.execute("""SELECT operation_id,prompt FROM v2_thread_replacements r WHERE thread_id IN (SELECT value FROM json_each(?))
+            AND actor LIKE 'operator:%' AND prompt<>'' AND dismissed_at IS NULL AND state<>'complete' AND NOT EXISTS (
+                SELECT 1 FROM v2_thread_replacements d WHERE d.thread_id=r.thread_id AND d.prompt=r.prompt AND d.state='complete')
+            ORDER BY rowid""", (json.dumps(sources),)):
+        if not passed(conn, ledger.composite_stream, identity, work := "swap:" + row["operation_id"]):
+            add(work, f"Act on what the operator wrote for a new agent: {row['prompt']}", "thread_replacement_pending",
+                ids=(row["operation_id"],))
     for lane in _lanes(conn, sources):
         add("lane:" + lane["lane_id"], f"Follow the work of the lane {lane['title'] or lane['lane_id']}", "thread_accountable_lane_open")
     return list(left.values())
@@ -371,7 +379,11 @@ def command(conn, row):
         return (f"agent-orch work-lane show {key} --composite-stream-id {row['stream_id']}\n"
                 f"agent-orch work-lane set-state {key} --to done --reason WHY --outcome RESULT {change}\n"
                 f"agent-orch work-lane bind-thread {key} THREAD {change}")
-    return f'agent-orch assistant owed close {row["owed_id"]} --void --reason "WHAT YOU DID ABOUT IT"'
+    said = ""
+    if kind == "swap":  # The label may hold only the beginning.
+        prompt = conn.execute("SELECT prompt FROM v2_thread_replacements WHERE operation_id=?", (key,)).fetchone()
+        said = f"# {' '.join(prompt[0].split())}\n" if prompt else ""
+    return f'{said}agent-orch assistant owed close {row["owed_id"]} --void --reason "WHAT YOU DID ABOUT IT"'
 
 
 def settle(conn, row, reference):

@@ -710,6 +710,36 @@ def test_a_restart_in_any_state_finishes_the_one_decision(tmp_path, monkeypatch,
     journey(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("by", ["operator", "desk"])
+def test_an_order_to_change_the_agent_is_a_word_for_going_on(tmp_path, monkeypatch, by):
+    """Also when the change fails. What the operator wrote with it is the desk's when the thread is closed after all."""
+    async def body(h, client, pane, filing, tid, lead):
+        async def refuse(*args, **kwargs):
+            raise VerbError("account_pool_unavailable", "No capacity")
+        monkeypatch.setattr(h.server.spawnctl, "_resolve_launch", refuse)
+        old, words = await show(client, tid), "Look at the northern part again. " * 8
+        if by == "operator":
+            await ask(client, tid, lead, prompt=words)
+        else:
+            await rpc(h, replace.REPLACE, seat(h, SEAT_A), thread_id=tid, request_id="replace-1", target=another(), prompt=words)
+        await reach(h, tid, "failed")
+
+        def delete(seen, key):
+            return client.rpc("thread_ledger.thread.archive.v1", thread_id=tid, request_id=key,
+                              expected_revision=seen["revision"], expected_lead=seen["lead"])
+        first = await delete(old, "before")
+        if by == "desk":
+            assert first["state"] == "finished", first
+            return
+        assert first["error_code"] == "thread_revision_conflict"
+        assert (await delete(await show(client, tid), "after"))["state"] == "finished"
+        left = (await h.composite.owed.request("list", {}, seat(h, SEAT_A)))["items"]
+        [item] = [item for item in left if "wrote for a new agent" in item["label"]]
+        assert " ".join(words.split()) in item["command"] and f"assistant owed close {item['owed_id']}" in item["command"]
+
+    journey(tmp_path, monkeypatch, body)
+
+
 @pytest.mark.parametrize("state", ["starting", "confirming", "moving"])
 def test_another_run_under_the_old_name_is_never_touched(tmp_path, monkeypatch, state):
     async def body(h, client, pane, filing, tid, lead):

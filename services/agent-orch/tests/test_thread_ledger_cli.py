@@ -4,6 +4,7 @@ import json
 import pytest
 
 import agent_orch.cli as cli
+from agent_orch import wsclient
 
 
 @pytest.mark.parametrize("tail", [
@@ -149,6 +150,35 @@ def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     assert args.func(args) == 0
     assert seen == [{"type": "thread_ledger." + verb, **fields}]
     assert capsys.readouterr().out == "ledger output\n"
+
+
+def test_one_run_of_the_finish_command_has_one_id(monkeypatch, capsys):
+    """The service knows a repeat by its ID. A lost answer repeats the same one, a new run of the command never does."""
+    frames, lost = [], [True, False, False]
+
+    async def connect(*_args, **_options):
+        return object()
+
+    async def transmit(_ws, payload, **options):
+        options["on_handoff"]()
+        frames.append(payload["request_id"])
+
+    async def answer(_ws, request_id, **_options):
+        if lost.pop(0):
+            raise ConnectionResetError("lost")
+        return {"type": "thread_ledger.thread.finish.ok", "request_id": request_id, "text": "done"}
+
+    async def close(*_args):
+        pass
+
+    monkeypatch.setattr(wsclient, "RPC_RETRY_ELIGIBLE_TYPES", {"thread_ledger.thread.finish"})
+    for name, value in dict(_connect_rpc_ready=connect, send_frame=transmit, _read_rpc_response=answer, _close_within=close).items():
+        monkeypatch.setattr(wsclient, name, value)
+    for _ in range(2):
+        args = cli.build_parser().parse_args(["thread-ledger", "thread", "finish", "key", "--reason", "All settled"])
+        assert args.func(args) == 0
+    assert capsys.readouterr().out == "done\n" * 2
+    assert frames[0] == frames[1] != frames[2] and all(frames)
 
 
 def test_reconciliation_reads_only_a_bounded_manifest(tmp_path, monkeypatch, capsys):

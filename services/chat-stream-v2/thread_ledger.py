@@ -3,7 +3,6 @@
 import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack, ExitStack, nullcontext
-import hashlib
 import json
 import logging
 import re
@@ -1475,21 +1474,14 @@ class ThreadLedger:
                 raise ValueError(UNAUTHORIZED)
             return "lead", actor, generation
 
-        def admit(conn):
-            """First in the transaction. The same instruction is the decision that is stored, and only a new one is judged."""
-            lifecycle = thread_registry.lifecycle
-            role, actor, generation = authorize(conn)
-            who, writer = dict(role=role, actor=actor, generation=generation), {"stream_id": actor, "generation": generation}
-            stored = lifecycle.decided(conn, intent, who)
-            if stored:
-                intent.clear()
-                intent.update(stored)
-            if not own:
-                return
-            if not stored:
+        def words(conn, intent, new):
+            """In the finish, once it is known whether the instruction is new. Only a new one is judged."""
+            _, actor, generation = authorize(conn)
+            writer = {"stream_id": actor, "generation": generation}
+            if new:
                 if thread_leads.current_lead(conn, identity) != writer or not thread_leads.may_act(conn, actor, generation):
                     raise ValueError(UNAUTHORIZED)
-                if not organization.told_here(conn, self, args["operator_source"], actor, identity, lifecycle.used(conn, identity)):
+                if not organization.told_here(conn, self, args["operator_source"], actor, identity):
                     raise ValueError("thread_cleanup_unauthorized")
                 if thread_registry.revision(conn, identity, self.questions_path) != intent["expected_revision"]:
                     raise ValueError("thread_revision_conflict")
@@ -1500,12 +1492,12 @@ class ThreadLedger:
                 said.append(published)
                 # The answer itself belongs to the thread. Only what comes after it is a change.
                 intent["expected_revision"] = thread_registry.revision(conn, identity, self.questions_path)
-                lifecycle.decide(conn, intent, who)
 
         def revision(conn):
-            """What this very request was finished on, or the state now."""
-            prior = conn.execute("SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=?",
-                                 (intent.get("request_id"),)).fetchone()
+            """What this very request was given on, or the state now."""
+            prior = conn.execute("""SELECT request_json FROM v2_thread_lifecycle_events WHERE request_id=:key UNION ALL
+                SELECT intent_json FROM v2_thread_finish_decisions WHERE request_id=:key AND thread_id=:thread""",
+                dict(key=intent.get("request_id"), thread=identity)).fetchone()
             return json.loads(prior[0])["expected_revision"] if prior else thread_registry.revision(conn, identity, self.questions_path)
 
         await self.store.read_feature(authorize)
@@ -1514,11 +1506,11 @@ class ThreadLedger:
                 await self.filing.tick()  # The finish files first, which would change the revision read here.
             intent["expected_revision"] = await self.store.read_feature(revision)
         intent["reason"] = intent.get("reason") or "Finished"
-        if intent.get("request_id") is None:  # The same request against the same state is the same finish.
-            intent["request_id"] = "finish-" + hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()[:32]
+        if intent.get("request_id") is None:
+            intent["request_id"] = await self.store.read_feature(lambda conn: thread_registry.lifecycle.unnamed(conn, intent))
         try:
             result = await thread_registry.lifecycle.close(self, intent, auth, authorize=authorize,
-                                                           admit=admit)
+                                                           words=words if own else None)
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
         for stored in said:

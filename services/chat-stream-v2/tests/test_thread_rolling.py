@@ -222,6 +222,34 @@ async def test_card_cannot_be_forged_or_forwarded_to_replacement(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize("word", ["not_now", "keep_open", "feedback"])
+async def test_a_card_answered_on_one_device_closes_nothing_from_another(tmp_path, monkeypatch, word, waits):
+    from test_thread_task import waits as hold_up
+
+    phone = dict(OPERATOR, operator_principal="operator:phone")
+    async with live(tmp_path) as h:
+        card = await suggest(h)  # Both devices show it.
+        reasons = hold_up(monkeypatch) if waits else []
+        if waits:
+            with pytest.raises(ValueError, match="thread_report_pending"):
+                await send(h, tap(card, key="first"))
+        answer = tap(card, None, key="word", text="Wait, one more question.") if word == "feedback" else tap(card, word, key="word")
+        said = await send(h, answer, phone)
+        assert said["outcome"] == {"not_now": "dismissed", "keep_open": "held"}.get(word, word)
+        reasons.clear()
+        for key in ("late", "first") if waits else ("late",):
+            with pytest.raises(ValueError, match="thread_revision_conflict|thread_kept_open"):
+                await send(h, tap(card, key=key))
+        assert await send(h, answer, phone) == said  # The answer was lost on its way back and is sent again.
+        assert (await show(h))["state"] == "open"
+        now = (await state(h)).get("proposal")
+        assert bool(now) == (word == "not_now")
+        if now:  # What the operator put aside can still be approved, from the card as it stands now.
+            assert (await send(h, tap(now, key="now")))["outcome"] == "closed"
+
+
+@pytest.mark.asyncio
 async def test_one_deferred_return_and_expired_suggestion(tmp_path):
     async with live(tmp_path, preview=False) as h:
         future = tags.timestamp(datetime.now(timezone.utc) + timedelta(days=1))
@@ -266,7 +294,9 @@ async def test_merge_requires_same_destination_facts_and_both_guards(tmp_path):
             await send(h, tap(card))
         assert "proposal" not in await state(h)
         await reviewed(h, h.desk, identity=target, keep_open=False)
-        card = await suggest(h, proposal)
+        # The hold was a word about the target, so the merge has to be looked at again.
+        preview = await command(h, "merge.preview", h.thread, caller=h.desk, survivor_id=target)
+        card = await suggest(h, proposal | {"expected_survivor_revision": preview["expected_survivor_revision"]})
         assert (await send(h, tap(card, key="confirmed")))["outcome"] == "merged"
         assert (await show(h))["canonical_thread_id"] == target
 

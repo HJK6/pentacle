@@ -296,6 +296,7 @@ list` with `source_kind: "thread"`. There is one entry for each source:
 | Promise | The same entry with its deadline and proof | It is kept or withdrawn. |
 | Message from the main chat | It returns to the desk's pending replies. | It is answered. |
 | Idea a planner was to answer | The first answer | The desk has answered. |
+| Words the operator gave for a new agent, when the change failed | The words | The desk closes it. |
 
 `assistant owed list` has the original IDs of each entry in
 `source_ids` and the commands that settle it in `command`, one on each line.
@@ -318,13 +319,30 @@ and returns `wait_code`, `retry_at` and `task_id`:
 | `thread_replacement_pending` | The thread is changing its agent. |
 | `thread_kept_open`, `thread_show_first` | The operator asked for it. A confirmed Delete is stronger. |
 
-The later word counts. If the thread is marked to stay open after a finish was
-asked for, that finish is withdrawn. The answer then has `finish_withdrawn: true`.
+The last word counts. Only what was asked for after it can finish the thread.
+Such a word is a new message of the operator in the thread or in the chat of the
+agent that led it at that time, an order to keep the thread open, **Not now** or
+a written reply on the card that asks to close it, and an operator's order to
+change the agent, also when that change fails. A Delete, an approval or an
+instruction to the lead from before is refused, even if it arrives later. Merging
+or reopening the thread ends them too. The end of a hold brings nothing back. An answer to a question or
+comments on a report are part of the work and end nothing.
+
+At most one finish of a thread waits. A new one takes its place, and the earlier
+one is over for good. One exception protects the operator: while their Delete or
+approval waits, a finish of the desk or the lead that would have to wait too is
+refused with `thread_operator_finish_waiting` and changes nothing. If the thread
+is marked to stay open, the waiting finish is withdrawn, and the answer has
+`finish_withdrawn: true`. When a Delete or an approval ends without closing the
+thread, the task of the desk names it with the reason, after a merge the task of
+the remaining thread.
 
 A repeat with the same ID returns the first result. A changed thread is
 refused with `thread_revision_conflict` and never finished by the repeat of a
-waiting finish. A finish that was refused or withdrawn while it waited stays so:
-the same request gets the same refusal, whoever sends it. On a daemon without an assistant nobody could take the open
+waiting finish. A finish that was replaced, refused or withdrawn stays so:
+the same request gets the same refusal, whoever sends it. Each run of the command
+sends its own ID. A request without one repeats another only while the thread is
+unchanged. On a daemon without an assistant nobody could take the open
 things over, so such a thread stays open with the refusal named after the
 first of them.
 
@@ -2371,9 +2389,9 @@ like any other answer. It settles only the messages named with `--covers`.
 All others belong to the desk from that moment, also while the finish waits,
 and what the agent writes afterwards answers none of them. The same request
 with other words or other messages is refused with `thread_request_conflict`.
-One message of the operator closes a thread once, with or without a request ID.
-If something new came while that finish waited, only a later message of the
-operator can start another one. An agent that is refused when it closes itself reads this command.
+One message of the operator closes a thread once, with or without a request ID,
+and only as long as it is their [last word](#finish-a-thread) on the thread. After
+a newer one it is refused with `thread_cleanup_unauthorized`. An agent that is refused when it closes itself reads this command.
 
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine

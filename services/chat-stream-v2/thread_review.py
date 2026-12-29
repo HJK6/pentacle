@@ -136,10 +136,15 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     conn.execute("INSERT OR REPLACE INTO v2_thread_reviews VALUES (?,?,?,?,?,?,?,?,?,?)",
                  (identity, args["expected_revision"], args["filing_position"], next_check,
                   json.dumps(places, sort_keys=True), int(keep_open), until, actor, generation, tags.timestamp()))
+    # Only the desk's own word sets a hold. One that is carried along, or has ended, says nothing new.
+    hold = keep_open and ("keep_open" in args or "keep_open_until" in args)
+    withdrawn = hold and registry.lifecycle.withdraw(conn, identity)
+    if hold:
+        registry.lifecycle.later_word(conn, identity, ledger.questions_path)
     seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0], strict=True)
     result = {"thread_id": identity, **status(conn, ledger, identity, role, seen)}
     result["text"] = f"{identity} " + ("placed" if result["placed"] else "not placed: " + ", ".join(result["unplaced"]))
-    if keep_open and ("keep_open" in args or until) and registry.lifecycle.withdraw(conn, identity):
+    if withdrawn:
         result["finish_withdrawn"] = True
         result["text"] += "\nThe finish that was waiting is withdrawn. The thread stays open."
     return result

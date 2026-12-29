@@ -1,0 +1,278 @@
+"""Only what was asked for after the last word against finishing closes a thread, through the service and its files.
+
+`test_thread_finish_orders.py` runs every order in memory. These are the cases that need the real way in."""
+import json
+from time import time
+
+import pytest
+
+from sessions import VerbError
+import thread_duties
+import thread_staffing as staffing
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+from test_shared_answering import file_store
+from test_thread_answer import save, seat
+from test_thread_archive import archive, desk, fields, led, show
+from test_thread_assets import services
+from test_thread_credit import ask, journey
+from test_thread_finish import reviewed, task
+from test_thread_last_words import close
+from test_thread_overlap import restart
+from test_thread_record import OPERATOR, opened, rpc
+from test_thread_registry import command
+from test_thread_rolling import live, send, show as shown, state, suggest, tap
+from test_thread_task import case, close_both, published, waits
+
+pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+async def refused(call):
+    with pytest.raises((ValueError, VerbError)) as error:
+        await call
+    return str(error.value).partition(":")[0]
+
+
+def finish(w, by=SEAT_A, **extra):
+    return rpc(w.h, "thread.finish", w.auth(by), **dict(dict(thread_id=w.h.thread, reason="Settled"), **extra))
+
+
+async def is_open(h):
+    return (await command(h, "show", h.thread))["state"] == "open"
+
+
+async def held_and_lifted(w):
+    await reviewed(w.h, w.auth(SEAT_A), keep_open=True)
+    await reviewed(w.h, w.auth(SEAT_A), keep_open=False)
+
+
+# -- a card, on one or two devices ---------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["not_now", "feedback", "keep_open", None])
+async def test_a_later_answer_to_the_card_ends_an_approval_that_waits(tmp_path, monkeypatch, later):
+    async with live(tmp_path) as h:
+        card, reasons = await suggest(h), waits(monkeypatch)
+        with pytest.raises(ValueError, match="thread_report_pending"):
+            await send(h, tap(card))
+        assert (await state(h))["proposal"]["revision"] == card["revision"]
+        if later:
+            await send(h, tap(card, None, key="later", text="One more question.") if later == "feedback" else tap(card, later, key="later"))
+        reasons.clear()
+        monkeypatch.setattr(staffing, "time", lambda: time() + 90)
+        await staffing.retry(h.ledger)
+        assert (await shown(h))["state"] == ("open" if later else "finished")
+        if later:
+            assert await refused(send(h, tap(card))) == ("thread_kept_open" if later == "keep_open" else "thread_revision_conflict")
+            assert (await shown(h))["state"] == "open"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame", ["old", "fresh", "carried"])
+async def test_a_hold_ends_what_was_shown_before_it_and_nothing_after(tmp_path, monkeypatch, frame):
+    monkeypatch.setattr("thread_start._operator", lambda ledger, auth: OPERATOR["operator_principal"])
+    async with live(tmp_path, preview=False) as h:
+        old = fields(await shown(h))
+        await reviewed(h, h.desk, keep_open_until="2099-01-01T00:00:00Z")
+        fresh = fields(await shown(h))
+        if frame == "carried":  # A later placement that says nothing of the hold sets none.
+            waits(monkeypatch)
+            assert await refused(h.ledger.request("thread.archive.v1", fresh, OPERATOR)) == "thread_report_pending"
+            assert "finish_withdrawn" not in await reviewed(h, h.desk) and await task(h)
+        elif frame == "old":
+            assert await refused(h.ledger.request("thread.archive.v1", old, OPERATOR)) == "thread_revision_conflict"
+        else:
+            await h.ledger.request("thread.archive.v1", fresh, OPERATOR)
+        assert (await shown(h))["state"] == ("finished" if frame == "fresh" else "open")
+
+
+# -- the operator's message to the lead ----------------------------------------
+
+
+@pytest.mark.parametrize("later", ["message", "hold", "fresh"])
+def test_only_the_last_word_of_the_operator_closes_both(tmp_path, monkeypatch, later):
+    async def scenario(w):
+        h = w.h
+        await save(h, h.thread, "close", "Close both")
+        if later == "hold":
+            await held_and_lifted(w)
+        else:
+            await save(h, h.thread, "wait", "Wait a moment")
+        if later == "fresh":
+            await save(h, h.thread, "now", "Now close both")
+        assert await refused(finish(w, SEAT_B, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
+        assert await is_open(h) and await published(w) == []
+        if later == "fresh":
+            assert (await finish(w, SEAT_B, operator_source="now", final="Done."))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("later", ["chat", "unfiled", "thread"])
+def test_a_later_word_counts_wherever_the_operator_writes_it(tmp_path, monkeypatch, later):
+    async def body(c):
+        c.h.composite.thread_ledger = c.ledger
+        await ask(c, "close")
+        if later == "thread":
+            await save(c.h, c.tid, "wait", "Wait, one more question")
+        else:
+            await ask(c, "wait", tick=later == "chat")
+        named = [["direct_message", c.sid, "close"]]
+        assert await refused(close(c, members=named)) in ("thread_cleanup_unauthorized", "thread_revision_conflict")
+        assert (await command(c.h, "show", c.tid, caller=c.desk))["state"] == "open" and await c.links() == {}
+        await ask(c, "now")
+        done = await close(c, operator_source="now", members=[["direct_message", c.sid, "now"]])
+        assert done["state"] == "finished" and set(await c.links()) == {"now"}
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_an_instruction_goes_with_its_thread_into_no_other(tmp_path, monkeypatch):
+    async def scenario(w):
+        h = w.h
+        other = await opened(h, "Survivor")
+        await save(h, h.thread, "close", "Close this and yourself")
+        await merge(h, other)
+        await command(h, "lead.set", other, stream=SEAT_B)
+        assert await refused(finish(w, SEAT_B, thread_id=other, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
+        assert (await command(h, "show", other))["state"] == "open"
+    case(tmp_path, monkeypatch, scenario)
+
+
+# -- one finish takes the place of another -------------------------------------
+
+
+@pytest.mark.parametrize("second", [False, True])
+@pytest.mark.parametrize("first", ["web", "phone"])
+def test_no_delete_from_before_a_hold_comes_back(tmp_path, monkeypatch, first, second):
+    file_store(tmp_path, monkeypatch)
+
+    async def scenario(h):
+        h.thread = tid = await led(h)
+        h.ledger.questions_path = str(tmp_path / "notify.db")
+        async with desk(h, tmp_path, monkeypatch) as d, services(h, tmp_path) as (_, assets):
+            one, two = (d.web, d.phone) if first == "web" else (d.phone, d.web)
+            old = await show(one, tid)
+            async with assets._review_lock:
+                for number, client in enumerate((one, two) if second else (one,)):
+                    assert (await archive(client, old, request_id=f"delete-{number}"))["error_code"] == "thread_review_busy"
+                assert (await reviewed(h, seat(h, SEAT_A), keep_open=True))["finish_withdrawn"] and not await task(h)
+            assert (await show(two, tid))["revision"] != old["revision"]
+            for number in range(1 + second):
+                again = await archive((one, two)[number], old, request_id=f"delete-{number}")
+                assert again["error_code"] == ("thread_revision_conflict" if second and not number else "thread_kept_open")
+                assert (await show(one, tid))["state"] == "open"
+            assert (await archive(two, await show(two, tid), request_id="delete-fresh"))["state"] == "finished"
+    _run(tmp_path, scenario, front_desk=True)
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_no_instruction_to_the_lead_comes_back_after_a_hold(tmp_path, monkeypatch, second):
+    async def scenario(w):
+        reasons = waits(monkeypatch)
+        assert (await close_both(w, request_id="both"))["wait_code"]
+        if second:
+            assert (await finish(w, request_id="desk"))["wait_code"]
+        await held_and_lifted(w)
+        reasons.clear()
+        for extra in ({}, dict(request_id="both"), dict(request_id="other")):
+            said = await refused(finish(w, SEAT_B, operator_source="close", final="All set. The legend is on the map.", **extra))
+            assert said == ("thread_revision_conflict" if second else "thread_kept_open") and await is_open(w.h)
+    case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("hold", [True, False])
+def test_no_weaker_finish_pushes_out_the_operators_delete(tmp_path, monkeypatch, hold):
+    """A Delete is stronger than a hold. The desk's finish would wait for the hold, so it leaves the Delete alone."""
+    async def scenario(w):
+        h = w.h
+        async with desk(h, tmp_path, monkeypatch) as page:
+            if hold:
+                await reviewed(h, w.auth(SEAT_A), keep_open=True)
+            reasons = waits(monkeypatch)
+            assert (await archive(page.phone, await show(page.phone, h.thread), request_id="d1"))["error_code"] == "thread_report_pending"
+            before = tuple(await w.task())
+            if not hold:
+                reasons.clear()
+                assert (await finish(w, request_id="desk"))["state"] == "finished"
+                return
+            with pytest.raises(VerbError, match="thread_operator_finish_waiting: The operator has already asked"):
+                await finish(w, request_id="desk")
+            assert tuple(await w.task()) == before
+            reasons.clear()
+            await w.pass_(600)
+            assert not await is_open(h)
+    case(tmp_path, monkeypatch, scenario)
+
+
+def test_a_check_that_fails_says_nothing_about_the_finish_that_came_in_between(tmp_path, monkeypatch):
+    async def scenario(w):
+        h, facts, write = w.h, thread_duties.review_facts, w.h.ledger.write
+        waits(monkeypatch)
+        await finish(w, request_id="first")
+
+        async def between(step, **options):
+            monkeypatch.setattr(h.ledger, "write", write)
+            await finish(w, request_id="second")
+            return await write(step, **options)
+
+        async def unread(*args):
+            monkeypatch.setattr(thread_duties, "review_facts", facts)
+            monkeypatch.setattr(h.ledger, "write", between)
+            raise ValueError("thread_ledger_source_unavailable")
+
+        monkeypatch.setattr(thread_duties, "review_facts", unread)
+        w.later = 90
+        await staffing.retry(h.ledger)
+        assert json.loads((await w.task())["finish_intent"])["request_id"] == "second"
+        assert await refused(finish(w, request_id="first")) == "thread_revision_conflict"
+    case(tmp_path, monkeypatch, scenario)
+
+
+# -- the desk's own command ----------------------------------------------------
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_repeat_of_the_desk_is_known_by_its_id(tmp_path, monkeypatch, named):
+    """One call of the program has one ID, also when its answer was lost. Without one only the state can tell."""
+    async def scenario(w):
+        h, reasons, own = w.h, waits(monkeypatch), dict(request_id="call-1") if named else {}
+        assert (await finish(w, **own))["wait_code"]
+        await reviewed(h, w.auth(SEAT_A), keep_open=True)
+        assert await refused(finish(w, **own)) == "thread_kept_open" and not await task(h)
+        await reviewed(h, w.auth(SEAT_A), keep_open=False)
+        reasons.clear()
+        if named:
+            h.composite.thread_ledger, _ = await restart(h, h.ledger)
+            assert await refused(finish(w, **own)) == "thread_kept_open" and await is_open(h)
+        assert (await finish(w, **(dict(request_id="call-2") if named else {})))["state"] == "finished"
+    case(tmp_path, monkeypatch, scenario)
+
+
+# -- what the desk hears of a Delete that ended --------------------------------
+
+
+async def merge(h, survivor):
+    one, two = [await command(h, "show", key) for key in (h.thread, survivor)]
+    await rpc(h, "thread.merge", OPERATOR, thread_id=h.thread, request_id="merge", survivor_id=survivor, reason="Same",
+              expected_revision=one["revision"], expected_survivor_revision=two["revision"])
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_a_delete_that_ended_is_named_where_the_desk_looks(tmp_path, monkeypatch, before):
+    async def scenario(w):
+        h = w.h
+        survivor = await opened(h, "Survivor")
+        async with desk(h, tmp_path, monkeypatch) as page:
+            waits(monkeypatch)
+            assert (await archive(page.phone, await show(page.phone, h.thread), request_id="d1"))["error_code"]
+            if before:  # It has ended already when the thread is merged.
+                await save(h, h.thread, "more", "Wait, one more question")
+                await w.pass_(600)
+                [item] = [item for item in await w.due() if item["thread_id"] == h.thread]
+                assert 'The operator\'s Delete of 20' in item["text"] and "Something new happened" in item["text"]
+            await merge(h, survivor)
+            await w.pass_(1200)
+            [item] = [item for item in await w.due() if item["thread_id"] == survivor]
+            assert 'for "Notes" ended without closing it.' in item["text"]
+            assert ("Something new happened" if before else "combined into another one") in item["text"]
+            assert "thread-ledger thread finish " + survivor in item["text"]
+    case(tmp_path, monkeypatch, scenario)

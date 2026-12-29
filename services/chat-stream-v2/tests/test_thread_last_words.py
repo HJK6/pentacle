@@ -144,10 +144,10 @@ def test_the_refused_agent_reads_the_command_that_closes_both(tmp_path, monkeypa
 def test_an_agent_that_closes_both_after_the_desk_waits_like_the_desk(tmp_path, monkeypatch, held):
     """The command as the refusal prints it, without a request ID, while another finish of the thread waits."""
     async def scenario(world):
-        await save(world.h, world.h.thread, "close", "Close this and yourself")
         reasons = [] if held else waits(monkeypatch)
         if held:
             await reviewed(world.h, world.auth(SEAT_A), keep_open=True)
+        await save(world.h, world.h.thread, "close", "Close this and yourself")  # A hold ends what was said before it.
         first = await rpc(world.h, "thread.finish", world.auth(SEAT_A), thread_id=world.h.thread, reason="Settled")
         fields = dict(thread_id=world.h.thread, operator_source="close", final="All set.")
         second = await rpc(world.h, "thread.finish", world.auth(SEAT_B), **fields)

@@ -306,6 +306,8 @@ def _admit(conn, ledger, args, auth, key, digest):
         (operation, identity, actor, generation, key, digest, target["host"], NOTICE + operation, *source.values(),
          json.dumps(target, sort_keys=True), args.get("prompt"), _cursor(conn), tags.timestamp(now),
          tags.timestamp(now + PAUSE_LIMIT)))
+    if actor.startswith("operator:"):  # Whoever changes the agent wants the thread to go on, also when the change fails.
+        thread_registry.lifecycle.later_word(conn, identity, ledger.questions_path)
     return pending(conn, identity)
 
 

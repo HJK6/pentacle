@@ -324,17 +324,22 @@ def _validate(conn, ledger, identity, intent, desk, report_error):
                     link_count=len(plan["links"]), released_lead=plan["released_lead"])
 
 
-def _finish(conn, ledger, identity, intent, desk, facts, finished, *, operator=None, key=None, answer=None):
-    """The one finish, for the desk's own decision or for a preview that the operator approved with `answer`."""
+def _finish(conn, ledger, identity, intent, desk, facts, finished, *, operator=None, key=None, answer=None, prior=None):
+    """The one finish, for the desk's own decision or for a preview that the operator approved with `answer`.
+
+    `prior` is that same approval as it was stored while it had to wait."""
     actor, generation = desk
     before = thread_finish_notice.latest(conn, identity)
-    args = dict(thread_id=identity, reason=intent["reason"],
-                expected_revision=registry.revision(conn, identity, ledger.questions_path))
-    if operator:
-        args.update(evidence="Operator answer " + key, answer=answer)
-    elif "ruling_message_id" in intent:
-        args["ruling_message_id"] = intent["ruling_message_id"]
-    args["request_id"] = "review-" + digest([key, identity, {name: args[name] for name in args if name != "answer"}])
+    if prior:
+        args = {name: value for name, value in prior.items() if name != "actor"}
+    else:
+        args = dict(thread_id=identity, reason=intent["reason"],
+                    expected_revision=registry.revision(conn, identity, ledger.questions_path))
+        if operator:
+            args.update(evidence="Operator answer " + key, answer=answer)
+        elif "ruling_message_id" in intent:
+            args["ruling_message_id"] = intent["ruling_message_id"]
+        args["request_id"] = "review-" + digest([key, identity, {name: args[name] for name in args if name != "answer"}])
     who = dict(role="operator" if operator else "desk", actor=operator or actor, generation=None if operator else generation)
     result = lifecycle.finish(conn, ledger, args, who, facts)
     if "duties" in result:
@@ -461,6 +466,12 @@ def _answer(conn, ledger, args, actor, report, finished):
         if (receipt["actor"], receipt["digest"]) != (actor, fingerprint):
             raise ValueError("thread_review_request_conflict")
         return dict(thread_id=identity, request_id=key, outcome=receipt["outcome"])
+    # A repeat is known by its own answer, before the card and the state are looked at, which may have moved since.
+    if prior := lifecycle.approval(conn, identity, key):
+        if (prior["answer"]["actor"], prior["answer"]["digest"]) != (actor, fingerprint):
+            raise ValueError("thread_review_request_conflict")
+        ended = _finish(conn, ledger, identity, None, events.binding(conn, ledger), report, finished, operator=actor, prior=prior)
+        return ended if "wait_code" in ended else dict(thread_id=identity, request_id=key, outcome="closed")
 
     def receipt_of(outcome, question, answer, reason, version):
         return dict(request_id=key, actor=actor, thread_id=identity, digest=fingerprint, outcome=outcome, reason=reason,
@@ -503,14 +514,20 @@ def _answer(conn, ledger, args, actor, report, finished):
         if answer.get("custom_text"):
             outcome = "feedback"
             conn.execute("UPDATE v2_thread_review_jobs SET feedback=?,suggestion=NULL WHERE thread_id=?", (key, identity))
+            lifecycle.later_word(conn, identity, ledger.questions_path)
             events.changed(conn, identity, outcome)
         elif answer["selections"] == ["not_now"]:
             outcome = "dismissed"
-            conn.execute("UPDATE v2_thread_review_jobs SET dismissed=? WHERE thread_id=?", (key, identity))
+            lifecycle.later_word(conn, identity, ledger.questions_path)
+            # The card stays as it is and can still be opened by hand. Only what was approved before is over.
+            saved["version"] = _version(conn, ledger, identity, intent, desk)
+            conn.execute("UPDATE v2_thread_review_jobs SET suggestion=?,dismissed=? WHERE thread_id=?",
+                         (status._json(saved), key, identity))
         elif answer["selections"] == ["keep_open"]:
             outcome = "held"
             conn.execute("UPDATE v2_thread_reviews SET keep_open=1,keep_open_until=NULL WHERE thread_id=?", (identity,))
             lifecycle.withdraw(conn, identity)
+            lifecycle.later_word(conn, identity, ledger.questions_path)
             conn.execute("UPDATE v2_thread_review_jobs SET suggestion=NULL WHERE thread_id=?", (identity,))
             events.changed(conn, identity, outcome)
             events.schedule(conn, identity)
@@ -546,6 +563,9 @@ async def request(ledger, action, args, auth):
         if action == ANSWER:
             row = events.job(conn, identity)
             intent = json.loads(row["suggestion"])["intent"] if row and row["suggestion"] else {}
+            waits = (lifecycle.waiting(conn, identity) or {}).get("answer")
+            if waits and waits["request_id"] == args.get("request_id"):
+                intent = {"kind": "close"}
         else:
             intent = _intent(args["review"]) if "review" in args else {}
         target = intent.get("survivor_id")
