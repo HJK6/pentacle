@@ -625,7 +625,9 @@ def _own_turn(conn, ledger, current, started):
     turns = turns if generation == current["lead_generation"] else ()
     near = [start for start in (*(turn[0] for turn in turns), started) if abs(start - at) <= START_SLACK_S]
     if not event or not _joined(conn, event):
-        return started >= max(near, default=at)  # The copy began the last turn near it.
+        # A post-landing start counts even if another follows immediately.
+        # Only use rounding slack for an early reading with no better start.
+        return started >= at or started >= max(near, default=at)
     if not any(start <= at and (end is None or end > at) for start, end in turns):
         at = min((start for start in near if start > at), default=at)  # The turn it joined, seen a moment late.
     return started > at
