@@ -24,7 +24,7 @@ and Codex. Use the Cursor command line to sign in.
    ```json
    {"machines": [{
      "name": "laptop",
-     "cursor_agent_bin": "/home/owner/.local/share/pentacle/cursor/releases/2026.10.22-27dcf5f/cursor-agent",
+     "cursor_agent_bin": "/absolute/path/to/home/.local/share/pentacle/cursor/releases/2026.10.22-27dcf5f/cursor-agent",
      "cursor_version": "2026.10.22-27dcf5f"
    }]}
    ```
