@@ -313,7 +313,14 @@ def _landed(conn, ledger, key, data, part):
             or json.loads(receipt["meta_json"]).get("_home_opening" if part["new"] else "_home_forward")
                != part["request_id"]):
         raise ValueError("home_landing_unverified")
-    part.update(receipt_id=receipt["receipt_id"], state="landed", landed_at=proof["created_at"])
+    # Native filing dates a late proof to its claim. A new Chat files its
+    # own opening receipt when registered. Follow the same clock on recovery.
+    from store import _send_late_proof
+    filed = conn.execute("""SELECT happened_at FROM v2_thread_filing_state
+        WHERE source='reply' AND subject_stream=? AND subject_id=?""",
+        (binding["stream_id"], part["request_id"])).fetchone()
+    stamp = filed[0] if filed else (receipt if _send_late_proof(proof) else proof)["created_at"]
+    part.update(receipt_id=receipt["receipt_id"], state="landed", landed_at=stamp)
     return _answer(conn, part, event, receipt["receipt_id"])
 
 

@@ -634,3 +634,28 @@ def test_delivery_deadline_is_not_the_native_answer_deadline(tmp_path, monkeypat
         assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id='timed'")) == 1
         assert not await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")
     journey_of(tmp_path, monkeypatch, body)
+
+
+def test_expiry_uses_native_filing_timestamp(tmp_path, monkeypatch):
+    """A late proof is filed at claim time, before its confirming receipt."""
+    from datetime import timedelta
+    import home_handover
+    import thread_tags as tags
+
+    async def body(h, client):
+        install_transcript(h, monkeypatch)
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        row, own = await say(h, client, "timed")
+        await classify(h, row, own, {"places": [h.thread]})
+        await pump(h)
+        await ThreadLedgerFiling(h.ledger).tick()
+        part, = (await pending(h, row))["home_parts"]
+        claim = tags.instant(tags.timestamp()) - timedelta(seconds=60)
+        def earlier(conn):
+            with conn:
+                assert conn.execute("""UPDATE v2_thread_filing_state SET happened_at=?
+                    WHERE source='reply' AND subject_id=?""", (tags.timestamp(claim), part["request_id"])).rowcount == 1
+        await h.store.submit(earlier)
+        await home_handover.drain(h.ledger, now=claim.timestamp() + 86400)
+        assert (await pending(h, row))["home_parts"][0]["state"] == "returned"
+    journey_of(tmp_path, monkeypatch, body)
