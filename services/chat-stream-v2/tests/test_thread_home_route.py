@@ -1164,6 +1164,46 @@ def test_a_turn_counts_by_its_own_input(tmp_path, monkeypatch, joined):
     journey_of(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("joined", [False, True])
+def test_short_first_turn_ends_before_the_next_turn_is_idle(tmp_path, monkeypatch, joined):
+    async def body(h, client):
+        observer = Observer(h)
+        await held(h, client, True)
+        if joined:
+            await transcript(h, "Other work", at=-1)
+        else:
+            await transcript(h, "Done", "assistant", at=-1, stop_reason="end_turn")
+        await prove_landing(h, await transcript(h, "The copy"))
+        now = time.time()
+        await observer.show(now + 1.2, 1)
+        await observer.show(now + 1.8, 0)  # Both starts are near the copy. No idle observation.
+        assert await cases(h) == ({} if joined else {"one": ["stopped"]})
+        assert len(await wakes(h)) == (0 if joined else 1)
+        await observer.show(now + 30)
+        assert await cases(h) == {"one": ["stopped"]} and len(await wakes(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("gap", [1.2, 1.8])
+def test_short_preceding_turn_does_not_spend_the_wake(tmp_path, monkeypatch, gap):
+    async def body(h, client):
+        observer = Observer(h)
+        await held(h, client, True)
+        now = time.time()
+        await transcript(h, "Other work", at=-gap)
+        await transcript(h, "Done", "assistant", at=-0.4, stop_reason="end_turn")
+        await prove_landing(h, await transcript(h, "The copy"))
+        await observer.show(now - gap + 1, 1)
+        await observer.show(now + 0.6, 0)
+        assert not await cases(h) and not await wakes(h)
+        await observer.show(now + 1.6, 1)  # The tracker needs an increasing clock before it can reset.
+        await observer.show(now + 1.9, 0)
+        assert await cases(h) == {"one": ["stopped"]} and len(await wakes(h)) == 1
+        await observer.show(now + 30)
+        assert len(await wakes(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
 @both
 def test_a_turn_that_runs_into_the_next_one_has_stopped(tmp_path, monkeypatch, acknowledged):
     async def body(h, client):
