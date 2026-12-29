@@ -5,7 +5,9 @@ import json
 import logging
 import time
 
+from launch import THREAD_OUTCOME_INSTRUCTION
 from store_assistant_binding import _seat_conn
+import thread_discussion
 import thread_leads
 import thread_registry
 import thread_remaining as remaining
@@ -18,7 +20,7 @@ KIND = "thread_status_reminder"
 LEAD_MESSAGE = (
     "Check the request and decisions. Has every message from the operator been addressed? "
     "Are all questions answered and promises delivered or handed off with dates? "
-    "If yes and no discussion remains, file decisions and lane work. Send the desk the closing list privately.\n\n"
+    f"{THREAD_OUTCOME_INSTRUCTION} Send the desk the closing list privately.\n\n"
     "Otherwise record what remains, who acts next and by when or on what dependency. "
     "Use a question card for any decision the operator owes. Link the full current plan for approval. "
     "Keep builds, QA and releases in the lane."
@@ -359,7 +361,10 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, final
     if rolling:
         if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
             return
-        gaps = remaining.gaps(conn, ledger, identity, stream, status._history(conn, identity)[0])
+        history = status._history(conn, identity)[0]
+        gaps = remaining.gaps(conn, ledger, identity, stream, history)
+        if not boundary.get("quiet") and not gaps:
+            gaps = thread_discussion.uncovered(conn, ledger, identity, stream, history)
         claimed = remaining.claims(conn, identity)
         fresh = {key: source for key, source in gaps.items() if key not in claimed}
     if not items and not fresh:
@@ -628,6 +633,8 @@ def notice_current(conn, ledger, notice, stream, generation):
         if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
             return False
         current = remaining.gaps(conn, ledger, identity, stream, history)
+        if any(k.startswith("exchange:") for k in meta["remaining"]):
+            current.update(thread_discussion.uncovered(conn, ledger, identity, stream, history))
         assigned = remaining.claims(conn, identity)
         if any(current.get(key) != source or assigned.get(key) != notice["notice_id"]
                for key, source in meta["remaining"].items()):

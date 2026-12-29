@@ -16,7 +16,7 @@ from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_outbound_notices import _DelayedUserProof
 from test_thread_direct import close_lead
 from test_thread_overlap import restart
-from test_thread_recaps import QUIET, decide
+from test_thread_recaps import decide
 from test_thread_record import APPEND, OPERATOR, rpc
 from test_thread_registry import command
 from test_thread_review import reviewed, switch
@@ -30,6 +30,7 @@ import thread_staffing as staffing
 import thread_tags as tags
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+QUIET = timedelta(hours=1)
 
 
 class Case:
@@ -467,7 +468,7 @@ async def look(h, monkeypatch, at):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("left", ["nothing", "rolling_off", "unanswered", "undone", "kept_open", "question"])
-async def test_three_quiet_hours_with_nothing_left_are_one_task(tmp_path, monkeypatch, left) -> None:
+async def test_one_quiet_hour_with_nothing_left_is_one_task(tmp_path, monkeypatch, left) -> None:
     async with live(tmp_path, preview=False) as h:
         if left == "rolling_off":
             await switch(h, tags.ROLLING, "off")
@@ -521,3 +522,340 @@ async def test_new_words_end_the_conclusion_and_the_desk_is_asked_once(tmp_path,
         assert await look(h, monkeypatch, said) == ["done"]
         await input_source(h, "more", "One more thing.")
         assert not await look(h, monkeypatch, said + timedelta(minutes=1))
+
+
+@pytest.mark.asyncio
+async def test_work_only_final_does_not_move_the_desk_check(tmp_path, monkeypatch):
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        source = await decide(h)
+        said = tags.instant(source["happened_at"])
+        later = tags.timestamp(said + timedelta(hours=2))
+        final = await provider_event(h, "ASSIST_TEXT", "Simulator checks are running.", timestamp=later)
+        await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
+        assert not await look(h, monkeypatch, said + QUIET - timedelta(seconds=1))
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        assert (await command(h, "show", h.thread))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_desk_can_record_one_open_discussion_until_the_next_input(tmp_path, monkeypatch):
+    from test_thread_status import update
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for the operator to compare layouts."})
+        final = await provider_event(h, "ASSIST_TEXT", "The comparison is ready.")
+        await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
+        await update(h, "late", [dict(kind="progress", result="Done", owner="Studio", next="Wait for feedback")])
+        for hours in (7, 11, 15):
+            assert not await look(h, monkeypatch, said + timedelta(hours=hours))
+        await decide(h, key="new")
+        assert await look(h, monkeypatch, said + timedelta(hours=19)) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_a_later_agent_turn_cannot_hide_the_operator_from_a_pending_review(tmp_path, monkeypatch):
+    from test_thread_review import answered
+    from test_thread_status import update
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        await h.store.submit(lambda conn: (staffing.require_task(conn, h.thread, staffing.DONE), conn.commit()))
+        again = await input_source(h, "again", "Let's reconsider.")
+        final = await provider_event(h, "ASSIST_TEXT", "Test results are in.")
+        await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
+        assert not await look(h, monkeypatch, said + timedelta(minutes=1))
+        await answered(h)
+        await update(h, "new-turn", [dict(kind="mark", classification="query", source=again)])
+        assert not await look(h, monkeypatch, said + QUIET)
+        assert await look(h, monkeypatch, said + QUIET + timedelta(minutes=1)) == ["done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["classified_message", "question_card"])
+async def test_a_real_exchange_never_becomes_a_quiet_review(tmp_path, monkeypatch, pending):
+    from test_thread_status import update
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        if pending == "classified_message":
+            request = await input_source(h, "unanswered", "Can I see a sample?")
+            await update(h, "mark", [dict(kind="mark", classification="query", source=request)])
+        else:
+            h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+                "question_id": "layout", "dedup_key": "layout", "producer_stream_id": h.source[0],
+                "producer_session_generation": h.source[1], "title": "Which layout?", "body": "Choose",
+                "response_mode": "free_text"})
+        for days in (1, 3):
+            assert not await look(h, monkeypatch, said + timedelta(days=days))
+
+
+@pytest.mark.asyncio
+async def test_accepted_input_releases_hold_and_supersedes_waiting_completion(tmp_path, monkeypatch):
+    from test_thread_status import update
+    from test_thread_review import answered
+
+    async with live(tmp_path, preview=False) as h:
+        original = await decide(h)
+        said = tags.instant(original.pop("happened_at"))
+        await reviewed(h, h.desk, keep_open=True)
+        await update(h, "done", [dict(kind="progress", source=original, outcome="Complete", done=True)])
+        assert not await look(h, monkeypatch, said + timedelta(minutes=1))
+        latest = await input_source(h, "next", "Please check another option.")
+        assert not await h.store.submit(lambda c: c.execute(
+            "SELECT keep_open FROM v2_thread_reviews WHERE thread_id=?", (h.thread,)).fetchone()[0])
+        await answered(h)
+        await update(h, "covered", [dict(kind="mark", classification="query", source=latest)])
+        await update(h, "stale", [dict(kind="progress", source=original, outcome="Complete", done=True)])
+        assert not await look(h, monkeypatch, said + timedelta(minutes=5))
+        assert await look(h, monkeypatch, said + timedelta(minutes=61)) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_judged_discussion_ignores_duplicate_early_completion(tmp_path, monkeypatch):
+    from test_thread_status import update
+
+    async with live(tmp_path, preview=False) as h:
+        source = await decide(h)
+        said = tags.instant(source.pop("happened_at"))
+        outcome = dict(kind="progress", source=source, outcome="Settled", done=True)
+        await update(h, "early", [outcome])
+        assert await look(h, monkeypatch, said) == ["done"]
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for comparison."})
+        for i in range(3):
+            await update(h, "repeat-" + str(i), [outcome])
+            assert not await look(h, monkeypatch, said + timedelta(hours=4+i))
+
+
+@pytest.mark.asyncio
+async def test_expired_hold_restores_an_early_completion_before_the_hour(tmp_path, monkeypatch):
+    from test_thread_status import update
+
+    async with live(tmp_path, preview=False) as h:
+        source = await decide(h)
+        said = tags.instant(source.pop("happened_at"))
+        await reviewed(h, h.desk, keep_open_until=tags.timestamp(said + timedelta(minutes=20)))
+        await update(h, "early", [dict(kind="progress", source=source, outcome="Done", done=True)])
+        assert not await look(h, monkeypatch, said + timedelta(minutes=2))
+        await h.store.submit(lambda c: (c.execute("UPDATE v2_thread_reviews SET keep_open_until='2020-01-01T00:00:00Z'"), c.commit()))
+        assert await look(h, monkeypatch, said + timedelta(minutes=21)) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_early_signal_cannot_finish_over_an_unanswered_message(tmp_path):
+    from test_thread_status import update
+    from test_thread_rolling import show
+
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        source = await input_source(h, "followup", "Tell me the result.")
+        await update(h, "early", [dict(kind="mark", source=source, classification="query"),
+                                  dict(kind="progress", source=source, outcome="Done", done=True)])
+        with pytest.raises(ValueError, match="thread_pending_reply"):
+            await reviewed(h, h.desk, review={"kind": "finish", "reason": "Settled."})
+        assert (await show(h))["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_keep_open_protects_one_input_across_agent_updates_and_a_real_send(tmp_path):
+    from test_thread_rolling import suggest, send, state, tap
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path) as h:
+        card = await suggest(h)
+        assert (await send(h, tap(card, "keep_open")))["outcome"] == "held"
+        held = (await state(h))["hold"]
+        final = await provider_event(h, "ASSIST_TEXT", "A build passed.")
+        await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
+        assert "hold" in await state(h)
+        await input_source(h, "continue", "Let us continue.")
+        assert "hold" not in await state(h)
+        await reviewed(h, h.desk, keep_open=True)
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await send(h, dict(request_id="late", revision=held["revision"], release_hold=True))
+        assert "hold" in await state(h)
+
+
+@pytest.mark.asyncio
+async def test_answer_clears_hold_but_its_late_filing_does_not_clear_a_newer_hold(tmp_path):
+    from test_thread_rolling import state
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        for key, hold_after in (("first", False), ("second", True)):
+            await reviewed(h, h.desk, keep_open=True)
+            card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+                "question_id": key, "dedup_key": key, "producer_stream_id": h.source[0],
+                "producer_session_generation": h.source[1], "title": "Which?", "body": "Choose",
+                "response_mode": "free_text"})
+            await h.ledger.request("tag.add", {"subject": "question:" + key, "tag": "thread:" + h.thread}, OPERATOR)
+            h.db.answer_agent_question_for_notification(card["notification_id"], {
+                "actor_class": "direct_operator", "actor_verified": True, "actor_stream_id": None, "text": "Large"})
+            h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+            if hold_after:
+                await reviewed(h, h.desk, keep_open=True)
+            await h.ledger.request("tag.add", {"subject": "answer:" + key, "tag": "thread:" + h.thread}, OPERATOR)
+            assert ("hold" in await state(h)) == hold_after
+
+
+@pytest.mark.asyncio
+async def test_mobile_send_clears_hold_once_and_replay_cannot_clear_another(tmp_path):
+    from test_thread_rolling import state
+    async with live(tmp_path, preview=False) as h:
+        await reviewed(h, h.desk, keep_open=True)
+        args = dict(thread_id=h.thread, request_id="mobile-first", input="Another option")
+        with pytest.raises((VerbError, ValueError)):
+            await rpc(h, APPEND, **dict(args, input=""))
+        assert "hold" in await state(h)
+        saved = await rpc(h, APPEND, **args)
+        assert saved["state"] == "saved" and "hold" not in await state(h)
+        await reviewed(h, h.desk, keep_open=True)
+        assert await rpc(h, APPEND, **args) == saved
+        assert "hold" in await state(h)
+
+
+@pytest.mark.asyncio
+async def test_admission_order_breaks_a_tie_even_if_the_older_id_sorts_last(tmp_path, monkeypatch):
+    import thread_discussion
+    from test_thread_status import update
+    from test_thread_review import answered
+
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        stamp = tags.timestamp()
+        original = tags.timestamp
+        monkeypatch.setattr(tags, "timestamp", lambda at=None: original(at) if at is not None else stamp)
+        first = await input_source(h, "z-last")
+        await answered(h)
+        await update(h, "before", [dict(kind="mark", source=first, classification="query")])
+        when = tags.instant(stamp) + QUIET + timedelta(minutes=1)
+        assert await look(h, monkeypatch, when) == ["done"]
+        await reviewed(h, h.desk, review={"kind":"open", "reason":"Check the examples."})
+        second = await input_source(h, "a-first")
+        await answered(h)
+        await update(h, "after", [dict(kind="mark", source=second, classification="query")])
+        _, key = await h.store.submit(lambda c: thread_discussion.latest(c, h.ledger, h.thread, h.source[0]))
+        assert key[2] == "a-first"
+        assert await look(h, monkeypatch, when) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_verified_promise_resolution_permits_exactly_one_new_assessment(tmp_path, monkeypatch):
+    from test_thread_lead_moves import auth
+    from test_thread_status import update
+    from test_thread_post_wire import mode
+
+    monkeypatch.setenv("PENTACLE_THREAD_PROMISES_ENABLED", "1")
+    monkeypatch.setattr("thread_promises.ready", lambda *args: True)
+    async with live(tmp_path, preview=False) as h:
+        await mode(h, "reply")
+        source = await decide(h)
+        said = tags.instant(source.pop("happened_at"))
+        async def post(key, **flags):
+            return await command(h, "post", h.thread, caller=auth(h.source), key=key, message="Map proof.", **flags)
+        opened = await post("open", owes="Send proof", owes_due="+1h")
+        oid = opened["owed_id"]
+        await update(h, "first", [dict(kind="progress", source=source, outcome="Decided", done=True)])
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Still waiting for " + oid})
+        assert not await look(h, monkeypatch, said + QUIET)
+        saved = await post("deliver", closes=[oid], expected_revision=1)
+        key = saved["publication_key"]
+        stream = await h.store.submit(lambda c: c.execute(
+            "SELECT stream_id FROM v2_assistant_composite_publications WHERE publication_key=?", (key,)).fetchone()[0])
+        proof = dict(subject_kind="publication", subject_stream=stream, subject_id=key)
+        final = dict(kind="progress", source=proof, outcome="Proof delivered", done=True)
+        await update(h, "second", [final])
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Checking the proof."})
+        await update(h, "third", [final])
+        assert not await look(h, monkeypatch, said + 2 * QUIET)
+
+
+@pytest.mark.asyncio
+async def test_admission_in_flight_blocks_quiet_check_delivery_and_judgment(tmp_path, monkeypatch):
+    from test_thread_finish import fence
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        sending = "INSERT INTO v2_chat_send_fences(request_id,thread_id) VALUES ('moving',?)"
+        await fence(h, sending)
+        assert not await look(h, monkeypatch, said + QUIET)
+        await fence(h, "DELETE FROM v2_chat_send_fences WHERE thread_id=?")
+        assert await look(h, monkeypatch, said + QUIET + timedelta(minutes=6)) == ["done"]
+        await fence(h, sending)
+        assert not await h.store.submit(lambda c: staffing.Scan(c, h.ledger).notice(h.thread))
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await reviewed(h, h.desk, review={"kind": "open", "reason": "Wait for feedback."})
+
+
+@pytest.mark.asyncio
+async def test_upgrade_rechecks_old_deadlines_and_preserves_legacy_judgment(tmp_path, monkeypatch):
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+
+        def upgrade(conn):
+            with conn:
+                conn.execute("UPDATE v2_thread_review_jobs SET task_due_at=? WHERE thread_id=?",
+                             (tags.timestamp(said + 3 * QUIET), h.thread))
+                for name in ("judgment", "early_input", "hold_frontier"):
+                    conn.execute(f"ALTER TABLE v2_thread_review_jobs DROP COLUMN {name}")
+                staffing.initialize(conn)
+        await h.store.submit(upgrade)
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        await h.store.submit(lambda c: (staffing._end(c, h.thread, "ready"), c.commit()))
+        await h.store.submit(upgrade)
+        assert not await look(h, monkeypatch, said + 4 * QUIET)
+
+
+@pytest.mark.asyncio
+async def test_ten_active_builds_get_one_discussion_check_each(tmp_path, monkeypatch):
+    from contextlib import AsyncExitStack
+    from test_thread_status import update
+    from test_thread_status_enforcement import provider_event
+
+    # The rolling fixture has a bound desk but leaves the live digest disabled.
+    def recipient(conn, composite):
+        desk = composite.owed.binding(conn)
+        return desk["stream_id"], desk["generation"]
+
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", recipient)
+
+    async def count(h):
+        return sum(n["notice_id"].startswith(f"thread-help:assignment:{h.thread}:task-") for n in await notices(h))
+
+    async with AsyncExitStack() as stack:
+        threads = []
+        for i in range(10):
+            root = tmp_path / str(i)
+            root.mkdir(mode=0o700)
+            h = await stack.enter_async_context(live(root, preview=False))
+            said = tags.instant((await decide(h))["happened_at"])
+            for minutes in (20, 40):
+                final = await provider_event(h, "ASSIST_TEXT", f"Building {i} for {minutes} minutes.",
+                                             timestamp=tags.timestamp(said + timedelta(minutes=minutes)))
+                await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
+            threads.append((h, said))
+        for h, said in threads:
+            assert not await look(h, monkeypatch, said + QUIET - timedelta(seconds=1))
+            assert await count(h) == 0
+        for h, said in threads:
+            assert await look(h, monkeypatch, said + QUIET) == ["done"]
+            task = await h.store.submit(lambda c: staffing.open_task(c, h.thread)["task_id"])
+            assert await look(h, monkeypatch, said + QUIET) == ["done"]
+            assert task == await h.store.submit(lambda c: staffing.open_task(c, h.thread)["task_id"])
+            assert await count(h) == 1
+            await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for feedback."})
+            await update(h, "work", [dict(kind="progress", result="Building.", owner="Build lead", next="Check results.")])
+            assert not await look(h, monkeypatch, said + 3 * QUIET)
+            assert await count(h) == 1
+        h, said = threads[-1]
+        assert h.store.stop()
+        h.store.start()
+        await h.ledger.initialize()
+        assert not await look(h, monkeypatch, said + 5 * QUIET)
+        assert await count(h) == 1
+        assert (await command(h, "show", h.thread))["state"] == "open"

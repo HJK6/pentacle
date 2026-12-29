@@ -672,8 +672,9 @@ def update(conn, ledger, args, role, actor, generation):
     filed = points.save(conn, ledger, identity, key, actor, generation, args["changes"], facts,
                         [*records, *changes], saved_at)
     if done:
-        import thread_staffing
-        thread_staffing.require_task(conn, identity, thread_staffing.DONE)
+        import thread_discussion
+        source = next(change["source"] for change in args["changes"] if change.get("done"))
+        thread_discussion.completion(conn, ledger, identity, actor, source)
     return _receipt(identity, {"first_sequence": first, "last_sequence": last}, filed)
 
 

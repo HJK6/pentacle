@@ -141,7 +141,12 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     hold = keep_open and ("keep_open" in args or "keep_open_until" in args)
     withdrawn = hold and registry.lifecycle.withdraw(conn, identity)
     if hold:
+        import thread_discussion
+        thread_discussion.remember_hold(conn, identity)
         registry.lifecycle.later_word(conn, identity, ledger.questions_path)
+    elif prior and prior["keep_open"] and not keep_open:
+        import thread_discussion
+        thread_discussion.released(conn, identity)
     seen = points.visible(conn, ledger, identity, actor, _history(conn, identity)[0], strict=True)
     result = {"thread_id": identity, **status(conn, ledger, identity, role, seen)}
     result["text"] = f"{identity} " + ("placed" if result["placed"] else "not placed: " + ", ".join(result["unplaced"]))
@@ -293,6 +298,11 @@ def _left(conn, ledger, identity, actor, record, started, now):
     if not written and not (started and tags.instant(started[0]) <= opened):
         return None, False, None
     last, reason = written or opened, None
+    task = conn.execute("SELECT task_due_at,task_id,judgment FROM v2_thread_review_jobs WHERE thread_id=?",
+                        (identity,)).fetchone()
+    # The ordinary desk task owns silence. Keep explicitly dated checks and coverage exceptions separate.
+    if task and any(task):
+        return written and tags.timestamp(written), True, None
     if quiet_since(last, _elsewhere(conn, ledger, last), now):
         if record is None:
             reason = "first_review"

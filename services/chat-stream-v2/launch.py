@@ -130,6 +130,12 @@ CODEX_OPERATOR_QUESTION_INSTRUCTION = (
     "operator reply in the pane."
 )
 
+THREAD_OUTCOME_INSTRUCTION = (
+    "As thread lead, record the next step and owner or ask the outstanding question. When discussion ends, "
+    "answer every message, file decisions and hand off work and dated promises. Use agent-orch thread-ledger thread update THREAD_ID --key KEY to save a "
+    "progress outcome with the latest operator input as source and done: true. This asks the desk to review closure while work continues."
+)
+
 # Visible, top-level seats are the operator's durable work surface. The idle
 # nudge remains a recovery mechanism, but it deliberately does not interrupt a
 # working provider. Injecting this launch contract prevents a busy new chat
@@ -146,7 +152,8 @@ VISIBLE_SESSION_METADATA_INSTRUCTION = (
     "Before you start implementing by changing files in a code repository, make sure your work item is in progress "
     "and assigned to you: move it if needed, then run `agent-orch spec assign <stream_id> <spec_id>` with your own "
     "stream_id (PENTACLE_STREAM_ID). Questions, planning, review and memory work need no start. "
-    "Execute these commands; do not merely describe them."
+    "Execute these commands; do not merely describe them. "
+    f"{THREAD_OUTCOME_INSTRUCTION}"
 )
 
 # The marker is deliberately stable: spawnctl uses it to distinguish a real

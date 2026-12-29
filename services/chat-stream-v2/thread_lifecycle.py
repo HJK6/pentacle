@@ -790,6 +790,12 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
     if (ruling := args.get("ruling_message_id")) is not None and not (isinstance(ruling, str) and _operator_reference(
             conn, ledger, ruling, writer, thread_id=identity)):
         raise ValueError("thread_cleanup_unauthorized")
+    if actor["role"] == "desk":
+        task = thread_staffing.open_task(conn, identity)
+        if task and thread_staffing.DONE in thread_staffing._causes(task):
+            if thread_staffing.Scan(conn, ledger)._talked(task):
+                raise ValueError("thread_revision_conflict")
+            check_close(conn, identity, ledger.questions_path, None)
     if not stored:
         _accept(conn, args, actor)
     try:
@@ -823,10 +829,24 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
             "open_owed_ids": current["open_owed_ids"]}
 
 
-def _require_quiet(conn, identity, review, *, consent):
-    """The few things a finish waits for. The operator's own confirmed Delete is stronger than an earlier hold."""
+def input_in_flight(conn, identity):
+    """The same admission barrier for a discussion review and the eventual finish."""
     from thread_native import chat_input, unfiled_sends
     from thread_registry import thread_source_ids
+
+    sources = thread_source_ids(conn, identity)
+    if conn.execute("""SELECT 1 FROM v2_chat_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))
+            UNION ALL SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))""",
+            {"ids": json.dumps(sources)}).fetchone():
+        return True
+    # A send without its receipt can still arrive. Later than this it is the desk's to find out.
+    sent = [attempts[0]["created_at"] for thread, _, _, attempts in unfiled_sends(conn) if thread in sources]
+    sent += [at for *_, at in chat_input(conn, sources) if at]
+    return any(tags.instant(at) + TRANSIT > datetime.now(timezone.utc) for at in sent)
+
+
+def _require_quiet(conn, identity, review, *, consent):
+    """The few things a finish waits for. The operator's own confirmed Delete is stronger than an earlier hold."""
     from thread_review import _kept_open, _record
     from thread_review_events import job
     import thread_replace
@@ -838,15 +858,7 @@ def _require_quiet(conn, identity, review, *, consent):
         raise Wait("thread_review_busy", soon)
     if any(item["kind"] in ("submitting", "unsent") for item in review["reports"]):
         raise Wait("thread_report_pending", soon)
-    sources = thread_source_ids(conn, identity)
-    if conn.execute("""SELECT 1 FROM v2_chat_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))
-            UNION ALL SELECT 1 FROM v2_thread_public_send_fences WHERE thread_id IN (SELECT value FROM json_each(:ids))""",
-            {"ids": json.dumps(sources)}).fetchone():
-        raise Wait("thread_pending_reply", soon)
-    # A send without its receipt can still arrive. Later than this it is the desk's to find out.
-    sent = [attempts[0]["created_at"] for thread, _, _, attempts in unfiled_sends(conn) if thread in sources]
-    sent += [at for *_, at in chat_input(conn, sources) if at]
-    if any(tags.instant(at) + TRANSIT > datetime.now(timezone.utc) for at in sent):
+    if input_in_flight(conn, identity):
         raise Wait("thread_pending_reply", soon)
     if consent:
         return

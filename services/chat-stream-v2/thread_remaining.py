@@ -104,9 +104,11 @@ def _acknowledgment(conn, identity, row):
         (identity, *(row[key] for key in status.SOURCE_FIELDS))).fetchone() is not None
 
 
-def _activity_rows(conn, ledger, identity, actor):
+def _activity_rows(conn, ledger, identity, actor, *, operator_only=False):
     """Use filed message time, never tag, retry, save or lane update time."""
-    kinds = (*coverage.INPUT_KINDS, "answer", "direct_reply", "publication")
+    kinds = (*coverage.INPUT_KINDS, "answer")
+    if not operator_only:
+        kinds += ("direct_reply", "publication")
     for row in status._rows(conn, identity, actor, kinds=kinds, own=True):
         kind = row["subject_kind"]
         if kind in ("direct_reply", "publication"):
@@ -150,35 +152,46 @@ def _snooze(conn, ledger, identity, now):
 def paused(conn, ledger, identity):
     from thread_review_events import visible
 
-    return (not visible(conn, ledger, identity) or review._kept_open(review._record(conn, identity))
+    return (not visible(conn, ledger, identity)
             or _snooze(conn, ledger, identity, None) is not None)
 
 
-def settled(conn, ledger, identity, actor, now):
-    """(latest words, None) when a discussion has been quiet long enough and nothing in it is left to discuss.
+def settled(conn, ledger, identity, actor, now, row):
+    """Return the operator input key when the desk should assess this discussion.
     Otherwise (None, the next time to look). A source that cannot be read never means that nothing is left."""
+    import thread_discussion
+    from thread_lifecycle import check_close
     from thread_promises import guard_close
-    from thread_review_events import job, obligations
+    from thread_review_events import obligations
 
     again = now + timedelta(minutes=5)
     try:
-        latest = next(_activity_rows(conn, ledger, identity, actor), None)
-        if latest is None:
+        held = review._record(conn, identity)
+        if review._kept_open(held, now):
+            return None, tags.instant(held["keep_open_until"]) if held["keep_open_until"] else again
+        said, key = thread_discussion.latest(conn, ledger, identity, actor)
+        if not key:
             return None, again
-        said = tags.instant(latest["happened_at"])
-        if said + review.QUIET > now:
-            return None, said + review.QUIET
+        early = row and row["early_input"] and json.loads(row["early_input"]) == key
+        if not early and thread_discussion.judged(row, said, key):
+            return None, now + thread_discussion.INTERVAL
+        if not early and said + thread_discussion.INTERVAL > now:
+            return None, said + thread_discussion.INTERVAL
+        lead = thread_leads.current_lead(conn, identity)
+        if lead and working(ledger, lead["stream_id"]):
+            return None, again
+        thread_discussion.require_admission(conn, identity)
         left = obligations(conn, ledger, identity, actor)
-        row = job(conn, identity)
         # A point without a place is no open discussion. The desk takes it over with the finish.
         if (any(left[name] for name in ("messages", "delegated", "questions", "hold"))
                 or row and (row["feedback"] or row["question_needed"] or row["show_first"])
                 or any(_scan(conn, ledger, identity, actor, status._history(conn, identity)[0]))):
             return None, again
+        check_close(conn, identity, ledger.questions_path, None)
         guard_close(conn, ledger.composite_stream, identity)
     except status.SOURCE_ERRORS:
         return None, again
-    return said, None
+    return key, None
 
 
 def working(ledger, stream):
@@ -219,8 +232,6 @@ def reconcile(conn, ledger, identity, desk, owner, now):
                       tags.timestamp(recap_due) if recap_due else None, identity))
 
     schedule()
-    if review._kept_open(review._record(conn, identity), now):
-        return
     if until := _snooze(conn, ledger, identity, now):
         schedule(until)
         return
