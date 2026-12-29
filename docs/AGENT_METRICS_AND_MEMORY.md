@@ -94,9 +94,9 @@ failure. Cleanup still refuses live, changed or unowned sockets.
    `StartInterval=300`, or a Linux user systemd service/timer with
    `OnBootSec=30s` and `OnUnitActiveSec=300s`. Reuse an existing owner/job rather
    than creating overlapping pollers.
-5. Enable `features.usage: true` in the private web host config and restart the
-   web host. The enrolled mobile app reads the same limits in Settings; do not
-   put provider credentials on the phone.
+5. Check that Web receives fresh limits from the daemon automatically. The
+   enrolled mobile app reads the same limits in Settings. Keep provider
+   credentials off the phone.
 
 Acceptance requires fresh Claude health `ok` in the state file and the observed
 percentage/reset in the actual client. The collector can exit zero while

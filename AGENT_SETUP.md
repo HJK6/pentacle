@@ -69,8 +69,8 @@ Afterwards the owner can choose any of the following.
    populate hostNames/hostColors and exact chatStream.hostMap aliases; verify
    the local badge. The public [microphone service](mic-server/README.md) includes the runnable
    `mic-server/mic_server.py` entrypoint and starts with capture off. Keep mic disabled
-   until its devices, models and endpoint are provisioned and verified,
-   and enable features.usage only with the daemon limits collector configured.
+   until its devices, models and endpoint are provisioned and verified.
+   Web receives usage updates automatically when the daemon limits collector supplies them.
    Machine-stat cards come from daemon hosts.stats frames (hosts payload); machineStats is ignored.
    Preserve the private overlay and existing saved Settings during upgrades.
 

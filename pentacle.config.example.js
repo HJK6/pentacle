@@ -83,7 +83,6 @@ module.exports = {
     "defaultChatView": true, // default true: new sessions open in Chat; false opens Terminal
     "chatFirstStyle": false, // default false; optional chat-first look (reload after changing)
     "inputBar": true, // compatibility-only, currently unused
-    "usage": false, // example default false; enables daemon usage/limits subscriptions
     "dashboards": false, // default false; optional dashboard adapters
     "mic": false, // default false; requires an independently installed, running mic endpoint
     "sourceTags": false, // default false; session host tags
