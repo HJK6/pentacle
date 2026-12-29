@@ -120,7 +120,7 @@ def test_continue_thread_needs_its_association(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", [
     "reply", "post", "correct_queued", "correct_landed", "no_lead",
-    "posted_cleared", "posted_followup", "posted_dashboard",
+    "posted_cleared", "posted_followup", "posted_dashboard", "posted_registered", "other_thread",
 ])
 def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     from test_thread_home_route import home
@@ -129,8 +129,10 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
     async def journey(h):
         await home(h, monkeypatch)
         assert await h.store.get(tags.HOME_ROUTE) is None
-        if mode == "no_lead":
+        if mode in ("no_lead", "posted_registered"):
             await rpc(h, "thread.lead.clear", thread_id=h.thread)
+        if mode == "posted_registered":
+            await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
         if mode == "post":
             await rpc(h, "setting.set", name=tags.LEAD_PUBLISH_MODE, value="post")
         await rpc(h, "setting.set", name=tags.HOME_DISCUSSIONS, value="enforce")
@@ -140,6 +142,21 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
             row, own = await say(h, client, "mixed", text)
             decision = dict(kind="new_discussion", title="Transcript", quotes=[proposal], attachment_ids=[])
             spec = dict(tags=["thread:" + own, "issue", "idea"], home_decision=decision, **mark(h.thread))
+            if mode == "other_thread":
+                other = await opened(h, "Captions")
+                await new_lead(h, other)
+                spec.update(mark(h.thread, other))
+                await classify_twice(h, row, spec)
+                await recipients(h, text, instruction="thread-ledger thread post " + h.thread)
+                await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.")
+                handoff, = (await pending(h, row))["home_handoffs"]
+                assert handoff["acknowledge_threads"] == ["Captions"]
+                assert not handoff.get("answer_here_threads")
+                await rpc(h, "thread.lead.clear", thread_id=other)
+                handoff, = (await pending(h, row))["home_handoffs"]
+                assert not handoff.get("acknowledge_threads")
+                assert handoff["answer_here_threads"] == ["Captions"]
+                return
             result = await classify_twice(h, row, spec)
             if mode == "no_lead":
                 assert await recipients(h, text) == []
@@ -174,12 +191,16 @@ def test_mixed_home_input_keeps_both_destinations(tmp_path, monkeypatch, mode):
                 await h.composite.owed.request("reconcile", {"home_thread_id": own, "apply_digest": plan["digest"]}, h.desk)
                 monkeypatch.setenv("PENTACLE_THREAD_PROMISES_ENABLED", "1")
                 extra = dict(owes="Report the sound check", owes_due="+1h")
-            if mode == "posted_dashboard":
+            if mode in ("posted_dashboard", "posted_registered"):
                 from test_send_dashboard_link import _catalog
                 monkeypatch.setattr(h.ledger.server, "_dashboard_catalog_boards", _catalog(), raising=False)
                 extra = dict(dashboard_link={"dashboard": "fixture-adapter"})
             posted = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key=h.post_key, message="Checking sound.", **extra)
             assert posted["publication_key"]
+            if mode == "posted_registered":
+                saved, = await query(h, "SELECT stream_id FROM v2_assistant_composite_publications WHERE publication_key=?",
+                                     posted["publication_key"])
+                assert saved["stream_id"] == SEAT_B
             if mode.startswith("posted_"):
                 handoff, = (await pending(h, row))["home_handoffs"]
                 assert not handoff.get("acknowledge_threads")
