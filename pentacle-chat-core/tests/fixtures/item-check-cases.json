@@ -1,0 +1,1362 @@
+[
+ {
+  "name": "finished, three unchecked, older service without the rows",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 0,
+   "ac_total": 3,
+   "criteria": []
+  },
+  "shown": {
+   "summary": null,
+   "warning": "3 checks unverified",
+   "notice": "Check details unavailable",
+   "groups": [],
+   "passed": []
+  }
+ },
+ {
+  "name": "finished, three unchecked",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 0,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "open"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "open"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "open"
+    }
+   ],
+   "checks": {
+    "passed": 0,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 3
+   }
+  },
+  "shown": {
+   "summary": "0 passed",
+   "warning": "3 checks unverified",
+   "notice": null,
+   "groups": [
+    [
+     "Unverified",
+     3,
+     [
+      "○  Page opens",
+      "○  Data loads",
+      "○  Changes save"
+     ]
+    ]
+   ],
+   "passed": []
+  }
+ },
+ {
+  "name": "open, two of three",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 2,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "open"
+    }
+   ],
+   "checks": {
+    "passed": 2,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 1
+   }
+  },
+  "shown": {
+   "summary": "2 passed · 1 left",
+   "warning": null,
+   "notice": null,
+   "groups": [
+    [
+     "Checks left",
+     1,
+     [
+      "○  Changes save"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads"
+   ]
+  }
+ },
+ {
+  "name": "finished, two of three",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 2,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "open"
+    }
+   ],
+   "checks": {
+    "passed": 2,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 1
+   }
+  },
+  "shown": {
+   "summary": "2 passed",
+   "warning": "1 check unverified",
+   "notice": null,
+   "groups": [
+    [
+     "Unverified",
+     1,
+     [
+      "○  Changes save"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads"
+   ]
+  }
+ },
+ {
+  "name": "finished, all passed",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 3,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "done"
+    }
+   ],
+   "checks": {
+    "passed": 3,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 0
+   }
+  },
+  "shown": {
+   "summary": "3 passed · 0 left",
+   "warning": null,
+   "notice": null,
+   "groups": [
+    [
+     "Checks left",
+     0,
+     []
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads",
+    "Changes save"
+   ]
+  }
+ },
+ {
+  "name": "finished, all passed, older service with every row",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 3,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "done"
+    }
+   ]
+  },
+  "shown": {
+   "summary": "3 passed · 0 left",
+   "warning": null,
+   "notice": null,
+   "groups": [
+    [
+     "Checks left",
+     0,
+     []
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads",
+    "Changes save"
+   ]
+  }
+ },
+ {
+  "name": "finished, two passed and one waived",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 3,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "waived"
+    }
+   ],
+   "checks": {
+    "passed": 2,
+    "waived": 1,
+    "tracked": 0,
+    "parked": 0,
+    "open": 0
+   }
+  },
+  "shown": {
+   "summary": "2 passed · 1 waived · 0 left",
+   "warning": null,
+   "notice": null,
+   "groups": [
+    [
+     "Checks left",
+     0,
+     []
+    ],
+    [
+     "Waived",
+     1,
+     [
+      "–  Changes save"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads"
+   ]
+  }
+ },
+ {
+  "name": "every result",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 2,
+   "ac_total": 5,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "waived"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "tracked"
+    },
+    {
+     "title": "Season ends",
+     "disposition": "parked"
+    },
+    {
+     "title": "Texts fit",
+     "disposition": "open"
+    }
+   ],
+   "checks": {
+    "passed": 1,
+    "waived": 1,
+    "tracked": 1,
+    "parked": 1,
+    "open": 1
+   }
+  },
+  "shown": {
+   "summary": "1 passed · 1 waived · 1 tracked · 1 parked · 1 left",
+   "warning": null,
+   "notice": null,
+   "groups": [
+    [
+     "Checks left",
+     1,
+     [
+      "○  Texts fit"
+     ]
+    ],
+    [
+     "Tracked",
+     1,
+     [
+      "→  Changes save"
+     ]
+    ],
+    [
+     "Parked",
+     1,
+     [
+      "‖  Season ends"
+     ]
+    ],
+    [
+     "Waived",
+     1,
+     [
+      "–  Data loads"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens"
+   ]
+  }
+ },
+ {
+  "name": "finished, one still tracked",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 2,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "tracked"
+    }
+   ],
+   "checks": {
+    "passed": 2,
+    "waived": 0,
+    "tracked": 1,
+    "parked": 0,
+    "open": 0
+   }
+  },
+  "shown": {
+   "summary": "2 passed · 1 tracked",
+   "warning": "1 check unverified",
+   "notice": null,
+   "groups": [
+    [
+     "Tracked",
+     1,
+     [
+      "→  Changes save"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads"
+   ]
+  }
+ },
+ {
+  "name": "a quoted waiver is an open check",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 0,
+   "ac_total": 1,
+   "criteria": [
+    {
+     "title": "Explain `(waived: reason)` in the guide",
+     "disposition": "open"
+    }
+   ],
+   "checks": {
+    "passed": 0,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 1
+   }
+  },
+  "shown": {
+   "summary": "0 passed · 1 left",
+   "warning": null,
+   "notice": null,
+   "groups": [
+    [
+     "Checks left",
+     1,
+     [
+      "○  Explain `(waived: reason)` in the guide"
+     ]
+    ]
+   ],
+   "passed": []
+  }
+ },
+ {
+  "name": "41 checks, the last one open and not listed",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 40,
+   "ac_total": 41,
+   "criteria": [
+    {
+     "title": "Check 1",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 2",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 3",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 4",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 5",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 6",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 7",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 8",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 9",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 10",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 11",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 12",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 13",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 14",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 15",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 16",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 17",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 18",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 19",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 20",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 21",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 22",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 23",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 24",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 25",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 26",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 27",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 28",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 29",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 30",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 31",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 32",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 33",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 34",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 35",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 36",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 37",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 38",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 39",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 40",
+     "disposition": "done"
+    }
+   ],
+   "checks": {
+    "passed": 40,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 1
+   }
+  },
+  "shown": {
+   "summary": "40 passed · 1 left",
+   "warning": null,
+   "notice": "Showing 40 of 41 checks",
+   "groups": [
+    [
+     "Checks left",
+     1,
+     []
+    ]
+   ],
+   "passed": [
+    "Check 1",
+    "Check 2",
+    "Check 3",
+    "Check 4",
+    "Check 5",
+    "Check 6",
+    "Check 7",
+    "Check 8",
+    "Check 9",
+    "Check 10",
+    "Check 11",
+    "Check 12",
+    "Check 13",
+    "Check 14",
+    "Check 15",
+    "Check 16",
+    "Check 17",
+    "Check 18",
+    "Check 19",
+    "Check 20",
+    "Check 21",
+    "Check 22",
+    "Check 23",
+    "Check 24",
+    "Check 25",
+    "Check 26",
+    "Check 27",
+    "Check 28",
+    "Check 29",
+    "Check 30",
+    "Check 31",
+    "Check 32",
+    "Check 33",
+    "Check 34",
+    "Check 35",
+    "Check 36",
+    "Check 37",
+    "Check 38",
+    "Check 39",
+    "Check 40"
+   ]
+  }
+ },
+ {
+  "name": "41 of 41, one not listed",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 41,
+   "ac_total": 41,
+   "criteria": [
+    {
+     "title": "Check 1",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 2",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 3",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 4",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 5",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 6",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 7",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 8",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 9",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 10",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 11",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 12",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 13",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 14",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 15",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 16",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 17",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 18",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 19",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 20",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 21",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 22",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 23",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 24",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 25",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 26",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 27",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 28",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 29",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 30",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 31",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 32",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 33",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 34",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 35",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 36",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 37",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 38",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 39",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 40",
+     "disposition": "done"
+    }
+   ],
+   "checks": {
+    "passed": 41,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 0
+   }
+  },
+  "shown": {
+   "summary": "41 passed · 0 left",
+   "warning": null,
+   "notice": "Showing 40 of 41 checks",
+   "groups": [
+    [
+     "Checks left",
+     0,
+     []
+    ]
+   ],
+   "passed": [
+    "Check 1",
+    "Check 2",
+    "Check 3",
+    "Check 4",
+    "Check 5",
+    "Check 6",
+    "Check 7",
+    "Check 8",
+    "Check 9",
+    "Check 10",
+    "Check 11",
+    "Check 12",
+    "Check 13",
+    "Check 14",
+    "Check 15",
+    "Check 16",
+    "Check 17",
+    "Check 18",
+    "Check 19",
+    "Check 20",
+    "Check 21",
+    "Check 22",
+    "Check 23",
+    "Check 24",
+    "Check 25",
+    "Check 26",
+    "Check 27",
+    "Check 28",
+    "Check 29",
+    "Check 30",
+    "Check 31",
+    "Check 32",
+    "Check 33",
+    "Check 34",
+    "Check 35",
+    "Check 36",
+    "Check 37",
+    "Check 38",
+    "Check 39",
+    "Check 40"
+   ]
+  }
+ },
+ {
+  "name": "41 checks, older service lists 40",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 40,
+   "ac_total": 41,
+   "criteria": [
+    {
+     "title": "Check 1",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 2",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 3",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 4",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 5",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 6",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 7",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 8",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 9",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 10",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 11",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 12",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 13",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 14",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 15",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 16",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 17",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 18",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 19",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 20",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 21",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 22",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 23",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 24",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 25",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 26",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 27",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 28",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 29",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 30",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 31",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 32",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 33",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 34",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 35",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 36",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 37",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 38",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 39",
+     "disposition": "done"
+    },
+    {
+     "title": "Check 40",
+     "disposition": "done"
+    }
+   ]
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Showing 40 of 41 checks",
+   "groups": [],
+   "passed": [
+    "Check 1",
+    "Check 2",
+    "Check 3",
+    "Check 4",
+    "Check 5",
+    "Check 6",
+    "Check 7",
+    "Check 8",
+    "Check 9",
+    "Check 10",
+    "Check 11",
+    "Check 12",
+    "Check 13",
+    "Check 14",
+    "Check 15",
+    "Check 16",
+    "Check 17",
+    "Check 18",
+    "Check 19",
+    "Check 20",
+    "Check 21",
+    "Check 22",
+    "Check 23",
+    "Check 24",
+    "Check 25",
+    "Check 26",
+    "Check 27",
+    "Check 28",
+    "Check 29",
+    "Check 30",
+    "Check 31",
+    "Check 32",
+    "Check 33",
+    "Check 34",
+    "Check 35",
+    "Check 36",
+    "Check 37",
+    "Check 38",
+    "Check 39",
+    "Check 40"
+   ]
+  }
+ },
+ {
+  "name": "older total counts an example waiver",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 3,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "done"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "open"
+    }
+   ]
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Results not confirmed",
+   "groups": [
+    [
+     "Checks left",
+     null,
+     [
+      "○  Changes save"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens",
+    "Data loads"
+   ]
+  }
+ },
+ {
+  "name": "older total without rows",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": 3,
+   "ac_total": 3,
+   "criteria": []
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Check details unavailable",
+   "groups": [],
+   "passed": []
+  }
+ },
+ {
+  "name": "older service lists only its own section",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 0,
+   "ac_total": 17,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "open"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "open"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "open"
+    }
+   ]
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Showing 3 of 17 checks",
+   "groups": [
+    [
+     "Checks left",
+     null,
+     [
+      "○  Page opens",
+      "○  Data loads",
+      "○  Changes save"
+     ]
+    ]
+   ],
+   "passed": []
+  }
+ },
+ {
+  "name": "rows from another reading than the total",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 2,
+   "ac_total": 3,
+   "criteria": [
+    {
+     "title": "Page opens",
+     "disposition": "done"
+    },
+    {
+     "title": "Data loads",
+     "disposition": "open"
+    },
+    {
+     "title": "Changes save",
+     "disposition": "open"
+    }
+   ],
+   "checks": {
+    "passed": 1,
+    "waived": 0,
+    "tracked": 0,
+    "parked": 0,
+    "open": 2
+   }
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "This list may be out of date",
+   "groups": [
+    [
+     "Checks left",
+     null,
+     [
+      "○  Data loads",
+      "○  Changes save"
+     ]
+    ]
+   ],
+   "passed": [
+    "Page opens"
+   ]
+  }
+ },
+ {
+  "name": "no detail",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": 1,
+   "ac_total": 3
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Check details unavailable",
+   "groups": [],
+   "passed": []
+  }
+ },
+ {
+  "name": "open, two checklists",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": null,
+   "ac_total": null,
+   "criteria": [],
+   "acceptance_error": "repeated"
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Checks cannot be read: this item has two checklists",
+   "groups": [],
+   "passed": []
+  }
+ },
+ {
+  "name": "finished, two checklists",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "ac_checked": null,
+   "ac_total": null,
+   "criteria": [],
+   "acceptance_error": "repeated"
+  },
+  "shown": {
+   "summary": null,
+   "warning": "Checks unverified",
+   "notice": "Checks cannot be read: this item has two checklists",
+   "groups": [],
+   "passed": []
+  }
+ },
+ {
+  "name": "unreadable for a reason this version does not know",
+  "member": {
+   "status": "in_progress",
+   "terminal": null,
+   "ac_checked": null,
+   "ac_total": null,
+   "criteria": [],
+   "acceptance_error": "other"
+  },
+  "shown": {
+   "summary": null,
+   "warning": null,
+   "notice": "Checks cannot be read",
+   "groups": [],
+   "passed": []
+  }
+ }
+]

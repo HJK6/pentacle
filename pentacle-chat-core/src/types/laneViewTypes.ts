@@ -19,6 +19,9 @@ export type LaneViewDefaultGoal = {
 export type LaneViewGoal = LaneViewDefaultGoal & { goal_id: string; title: string; rank: number; pos?: number; parked_at?: string };
 export type LaneViewSeat = { activity: 'working' | 'idle' | 'offline' | 'unknown' };
 export type LaneViewExternal = { state: 'working' | 'queued' | 'review'; label: string };
+export type LaneViewDisposition = 'open' | 'done' | 'waived' | 'tracked' | 'parked';
+/** Every acceptance check of an item by result, over its whole list. The daemon reads it together with `criteria`. */
+export type LaneViewChecks = { passed: number; waived: number; tracked: number; parked: number; open: number };
 export type LaneViewMember = {
   spec_id: string;
   goal_id?: string | null;
@@ -36,6 +39,14 @@ export type LaneViewMember = {
   next_action_text?: string | null;
   expected_wait?: { state: string; until: string; reason: string } | null;
   estimate?: { median: number } | null;
+  /** Passed and waived checks of `ac_total`. */
+  ac_checked?: number | null;
+  ac_total?: number | null;
+  checks?: LaneViewChecks;
+  /** Why nobody can say what the checks are; the counts are null then. */
+  acceptance_error?: string | null;
+  /** The listed checks: possibly fewer than `ac_total`, and absent outside a detail read. */
+  criteria?: Array<{ title: string; disposition: LaneViewDisposition }>;
   estimate_first?: { p25: number; median: number; p75: number } | null;
   worked?: { elapsed_h: number | null; censored: boolean; active_h: number | null; seats: number; qa_rounds: number; as_of: string } | null;
   transitions?: Array<{ status: string; at: string }>;

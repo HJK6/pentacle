@@ -15,13 +15,15 @@ const SHARED: Record<string, string | null> = {
   'src/services/laneProjects.ts': '92efcda8e171b6e29303be462252d92a0207e1cd',
   'src/services/laneSlices.ts': '85dafc4206d165ffc366f6315b6c45badfb478ae',
   'src/services/lanesMap.ts': 'd8b63b8248ef129dcb0784e8a8360726f890e21d',
-  'src/services/readableLanes.ts': '58346412545103b94c990e9f0c11d409dd268618',
-  'src/types/laneViewTypes.ts': '0d33b4b1c25362fae923c7340bc47f3a87638d19',
+  'src/services/readableLanes.ts': '8b7b87d36068d579b8ec857f730806c9e3332b85',
+  'src/types/laneViewTypes.ts': '01bb3ae5da4dc4828f026d8b525ea6f28666d7db',
+  'tests/fixtures/acceptance-cases.json': '1dd75263d54bb1ea2ee87c823b9f6152eedb0114',
+  'tests/fixtures/item-check-cases.json': '46d453586f6a86ac570de5eed6362cc060730706',
   'tests/fixtures/item-status-cases.json': '6a178d28630b2f85e7146081f12666d3085b000a',
   'tests/laneProjects.test.ts': 'cff44d36d26bc408648f54ff87e7a27db125e67b',
   'tests/laneSlices.test.ts': '85b58b81bbd5759d78f188a5c8f8d8d25cd370ac',
   'tests/lanesMap.test.ts': 'fbd519553240085598fed8ab42c1cf776358f80d',
-  'tests/readableLanes.test.ts': '4b47e90599b146682496ffa36b6ee01457e9691c',
+  'tests/readableLanes.test.ts': '966f0b1fdb1fa5caaf08136fe44b9c76ed0e1d76',
   'tests/sharedLanesPin.test.ts': null,
   'tests/support/lanesMapExhaustive.ts': '5d77ee6168987f6bb196fc0076c61827126dd851',
 };
@@ -37,6 +39,6 @@ test('every shared lanes file has the accepted bytes', () => {
 });
 
 test('the pin list names exactly the shared files', () => {
-  assert.equal(Object.keys(SHARED).length, 13);
+  assert.equal(Object.keys(SHARED).length, 15);
   assert.ok(Object.keys(SHARED).every(path => !path.startsWith('/') && !path.includes('..')));
 });
