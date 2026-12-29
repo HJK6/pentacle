@@ -221,9 +221,13 @@ async def _send(ledger, stream, key, part):
                            home_forward=(guard, request_id), home_context=hint)))
 
 
-def outstanding(conn, stream):
-    return [row[0] for row in conn.execute(f"""SELECT message_id FROM v2_home_route_marks
-        WHERE stream_id=? AND {PENDING} ORDER BY decided_at,rowid""", (stream,))]
+def outstanding(conn, stream, *, by_part=False):
+    rows = conn.execute(f"""SELECT message_id, CASE WHEN json_valid(handover_json)
+        THEN json_array_length(handover_json,'$.parts') END FROM v2_home_route_marks
+        WHERE stream_id=? AND {PENDING} ORDER BY decided_at,rowid""", (stream,))
+    if by_part:
+        return [(key, i) for key, count in rows for i in range(count or 1)]
+    return [row[0] for row in rows]
 
 
 def _return(conn, ledger, key, data):
@@ -377,14 +381,43 @@ def _landed(conn, ledger, key, data, part):
     return _answer(conn, part, event, receipt["receipt_id"])
 
 
-def _advance(conn, ledger, key, now, failed=None):
+def _defer(conn, ledger, key, now):
+    """An unreadable proof says nothing about delivery. Only queued inputs are untouched."""
+    from outbound_notices import ensure_notice_marker
+
+    stream = ledger.composite_stream
+    row = routes.saved(conn, stream, key)
+    if not row or row["state"] not in ("forwarding", "result_open"):
+        return
+    parts = json.loads(row["handover_json"])["parts"]
+    if parts and all(p["state"] == "queued" for p in parts):
+        if now >= deadline(row):
+            withdraw(conn, ledger, key, "timeout")
+        return
+    route = routes._route(conn, stream, key)
+    desk = ledger.composite.owed.binding(conn)
+    if not route or not desk.get("stream_id") or not desk.get("generation"):
+        return
+    notice = "home-handover-deferred:" + route["dispatch_id"]
+    body = (f"Thread handover pending for dispatch {route['dispatch_id']}. "
+            "The service will check again. Do not resend or answer on the lead's behalf.")
+    routing._insert_outbound_notice_conn(
+        conn, notice_id=notice, kind="assistant_filing_deferred", dedupe_key=notice,
+        recipient_stream_id=desk["stream_id"], tell_id=notice, body=ensure_notice_marker(notice, body),
+        source_stream_id=stream, metadata={"generation": desk["generation"]})
+
+
+def _advance(conn, ledger, key, now, failed=None, index=0):
     stream = ledger.composite_stream
     row = routes.saved(conn, stream, key)
     if not row or row["state"] not in ("forwarding", "result_open"):
         return [], [], []
     data = json.loads(row["handover_json"])
     before = json.dumps(data)
-    home_results.check(conn, ledger, key, data)
+    # The admitted places are immutable. Re-read the whole mark under the
+    # writer lock, but reconcile and publish only this destination.
+    selected = data["parts"][index:index + 1]
+    home_results.check(conn, ledger, key, dict(data, parts=selected))
     if row["state"] == "result_open":
         if before != json.dumps(data):
             _save(conn, stream, key, data, row["state"])
@@ -395,7 +428,7 @@ def _advance(conn, ledger, key, now, failed=None):
     if not active(conn, stream, key):
         withdraw(conn, ledger, key, "route_off")
         return [], [], []
-    for part in data["parts"]:
+    for part in selected:
         if part["state"] in ("answered", "returned"):
             continue
         if part["state"] == "queued":
@@ -451,14 +484,29 @@ async def drain(ledger, *, now=None):
     def clock():
         return time.time() if now is None else max(now, time.time())
 
-    keys = await ledger.store.read_feature(lambda c: outstanding(c, stream))
-    for key in keys:
+    work = await ledger.store.read_feature(lambda c: outstanding(c, stream, by_part=True))
+    for key, index in work:
         async def advance(failed=None):
-            sends, results, affected = await discussion._write(ledger, lambda c: _advance(c, ledger, key, clock(), failed))
+            try:
+                sends, results, affected = await discussion._write(
+                    ledger, lambda c: _advance(c, ledger, key, clock(), failed, index))
+            except Exception as exc:
+                log.warning("subsystem=home_handover advance=%s", type(exc).__name__)
+                try:
+                    await discussion._write(ledger, lambda c: _defer(c, ledger, key, clock()))
+                except Exception as warning:
+                    log.warning("subsystem=home_handover defer=%s", type(warning).__name__)
+                return []
             for stored in results:
-                await publish.fanout(ledger.composite, stored)
+                try:
+                    await publish.fanout(ledger.composite, stored)
+                except Exception as exc:
+                    log.warning("subsystem=home_handover fanout=%s", type(exc).__name__)
             if affected != []:
-                await ledger._notify_origins(affected)
+                try:
+                    await ledger._notify_origins(affected)
+                except Exception as exc:
+                    log.warning("subsystem=home_handover notify=%s", type(exc).__name__)
             return sends
 
         for part in await advance():
