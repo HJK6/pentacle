@@ -50,7 +50,8 @@ def unreadable(*args, **kwargs):
     raise RetentionError("private exception detail")
 
 
-def test_confirmed_planner_survives_failed_registration_tick(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancel", [True, False])
+def test_confirmed_planner_survives_failed_registration_tick(tmp_path, monkeypatch, cancel):
     from test_home_idea_chat import CODEX, planner
 
     async def body(h, client):
@@ -62,13 +63,20 @@ def test_confirmed_planner_survives_failed_registration_tick(tmp_path, monkeypat
         due = handover.deadline((await mark(h, "opening"))[0])
 
         def interrupt(*args):
-            raise asyncio.CancelledError
+            if cancel:
+                raise asyncio.CancelledError
+            raise RuntimeError("registration unavailable")
 
         with monkeypatch.context() as scope:
             scope.setattr(handover.discussion, "_expose", interrupt)
-            with pytest.raises(asyncio.CancelledError):
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await pump(h)
+            else:
                 await pump(h)
-        assert not await warnings(h)
+                await handover.drain(h.ledger, now=due + 1)
+        assert not await notices(h)
+        assert len(await warnings(h)) == (0 if cancel else 1)
         before = await mark(h, "opening")
         with monkeypatch.context() as scope:
             scope.setattr(handover, "_advance", unreadable)

@@ -514,9 +514,12 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
             from thread_filing import REPLY_WINDOW
             if now >= (tags.instant(part["landed_at"]) + REPLY_WINDOW).timestamp():
                 _stop(conn, stream, key, part, "timeout")
-        elif (delivery_expired and part["new"] and failed != part["request_id"]
+        elif (part["new"] and (delivery_expired or failed == part["request_id"])
               and (opening := discussion._opening(conn, stream, key)) and opening["claimed_at"]
               and discussion._confirmed(conn, opening)):
+            if failed == part["request_id"]:
+                # Registration failed after proven input. Defer to a later pass.
+                raise RuntimeError("home_discussion_registration_pending")
             # The receipt preceded a crash in registration. The claimed
             # branch of open_auto can only expose this proven input.
             sends.append(part)
