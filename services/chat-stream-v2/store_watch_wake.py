@@ -523,7 +523,7 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
             metadata["owner_generation"] = target_generation
         if (notice["kind"] == "thread_delivery" and metadata.get("report_id")
                 and metadata.get("root_generation") == generation):
-            if metadata.get("report_claim") or conn.execute(
+            if metadata.get("report_input") == "reserved" or conn.execute(
                     "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).fetchone():
                 continue
             metadata["root_generation"] = target_generation

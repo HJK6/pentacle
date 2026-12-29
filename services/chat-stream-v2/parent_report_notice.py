@@ -16,7 +16,7 @@ def reserve(row, conn, tell_id, delivery):
     if (delivery["to_stream_id"] != target or not generation or not _live(conn, target, generation)
             or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone()):
         raise VerbError("report_attempt_stale", "Parent or receipt changed during staging")
-    # A former desk can still be a live pane. Only the unclaimed notice can
+    # A former desk can still be a live pane. Only an unreserved notice can
     # follow a desk move, via the existing claim-time routing decision.
     desk = authority.configured(conn)
     if target in front_desk_aliases_conn(conn, desk):

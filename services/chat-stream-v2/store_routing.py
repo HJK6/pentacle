@@ -512,8 +512,8 @@ def _retarget_front_desk_notice_conn(
         and metadata.get("thread_subject") == ["report", row["source_stream_id"], report_id]
         and row["dedupe_key"] == f"report:{report_id}" and row["notice_id"] == row["tell_id"]
     )
-    if report and metadata.get("report_claim"):
-        # Even a failed staging attempt owns its original recipient generation.
+    if report and metadata.get("report_input") == "reserved":
+        # Possible input binds the notice to the original recipient generation.
         return None
     principal = None
     subscriber_lane = metadata.get("subscriber_lane") if row["kind"] == "lane_digest" else None

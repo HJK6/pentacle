@@ -323,13 +323,27 @@ def test_proof_while_deadline_batch_is_staged_prevents_paste(tmp_path, monkeypat
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_staged_retry_cannot_use_replaced_desk_or_its_successor(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["load-buffer", "paste-buffer"])
+@pytest.mark.parametrize("transfer", [False, True], ids=["desk", "watch"])
+def test_only_unreserved_report_follows_desk_move(tmp_path, monkeypatch, failure, transfer):
     async def journey(h):
-        queue = await prepare(h, monkeypatch, "load-buffer", parent=SEAT_A)
+        queue = await prepare(h, monkeypatch, failure, parent=SEAT_A)
+        if transfer:
+            await h.store.transfer_watch_custody(SEAT_A, h.gen[SEAT_A], SEAT_B, h.gen[SEAT_B])
+            expected = SEAT_B if failure == "load-buffer" else SEAT_A
+            assert (await _stored_notice(h.store, NOTICE))["recipient_stream_id"] == expected
         await h.move_to_b()
-        assert not await queue.deliver_now(NOTICE)
-        assert not h.pastes and not h.keys
-        assert (await _stored_notice(h.store, NOTICE))["recipient_stream_id"] == SEAT_A
+        if failure == "load-buffer":
+            assert not h.pastes and not await h.store.get_tell_delivery(NOTICE)
+            h.parent = SEAT_B
+            monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_B)
+            assert await queue.deliver_now(NOTICE)
+            assert len(h.pastes) == len(h.keys) == 1
+            assert (await _stored_notice(h.store, NOTICE))["recipient_stream_id"] == SEAT_B
+        else:
+            assert not await queue.deliver_now(NOTICE)
+            assert len(h.pastes) == 1 and not h.keys
+            assert (await _stored_notice(h.store, NOTICE))["recipient_stream_id"] == SEAT_A
     _run(tmp_path, journey, front_desk=True)
 
 
