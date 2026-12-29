@@ -53,8 +53,10 @@ def row(token, credential="phone", **fields):
 
 
 async def settle():
-    while thread_finish_notice._tasks:
-        await asyncio.gather(*thread_finish_notice._tasks)
+    # A test that ended before its notice did leaves a task of its closed loop behind, which nobody ends any more.
+    loop = asyncio.get_running_loop()
+    while tasks := [task for task in thread_finish_notice._tasks if task.get_loop() is loop]:
+        await asyncio.gather(*tasks)
 
 
 def attach(h, *rows):
