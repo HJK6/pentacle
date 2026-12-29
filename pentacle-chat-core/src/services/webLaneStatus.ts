@@ -1,6 +1,6 @@
-import type { WorkLane, WorkLaneMember } from './workLanes';
+import type { WorkLane } from './workLanes';
 
-/** Web-only lane and item words. The shared lanes rules do not carry these. */
+/** Web-only lane words. The shared lanes rules do not carry these. */
 function daemonLaneWord(lane: Pick<WorkLane, 'activity' | 'external'>): string | null {
   if (lane.activity === 'waiting_on_dot') return `waiting on ${lane.external?.label ?? 'Dot'}`;
   return lane.activity === 'blocked' ? 'blocked' : null;
@@ -24,29 +24,4 @@ export function readableLaneRowStatus(lane: WorkLane, current = true, placedQues
     questionRoute: lane.activity === 'waiting_on_you' || placedQuestion
       || (lane.progress?.members ?? []).some(member => (member.open_questions?.count ?? 0) > 0),
   };
-}
-
-const itemStageWords = new Map([
-  ['backlog', 'Backlog'],
-  ['ready_for_dev', 'Ready for dev'],
-  ['analysis', 'Analysis'],
-  ['in_progress', 'Ready'],
-  ['needs_qa', 'Needs QA'],
-  ['blocked', 'Blocked'],
-  ['completed', 'Done'],
-  ['done', 'Done'],
-  ['deprecated', 'Deprecated'],
-]);
-
-/** The item stage word, also for a missing member, a terminal state and `done`. */
-export function readableItemStage(member: WorkLaneMember | null | undefined): string | null {
-  if (member?.status === 'waiting') {
-    const state = member.expected_wait?.state;
-    return state === 'waiting' ? 'Waiting' : state === 'due' || state === 'ended' ? 'Review due' : 'Unverified';
-  }
-  // readableWaiting in readableLanes; this file is required as source by the web renderer, so it stays import-free.
-  if (member?.status === 'blocked' && member.expected_wait?.state === 'waiting') return 'Waiting';
-  if (member?.lead_seat) return 'In progress';
-  const status = member?.status || member?.terminal;
-  return status ? itemStageWords.get(status) ?? null : null;
 }

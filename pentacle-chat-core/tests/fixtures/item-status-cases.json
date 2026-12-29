@@ -1,0 +1,404 @@
+[
+ {
+  "name": "in progress, nobody assigned",
+  "member": {
+   "status": "in_progress",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null
+  },
+  "stage": "In progress",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": "No agent assigned"
+ },
+ {
+  "name": "in progress, assigned lead works",
+  "member": {
+   "status": "in_progress",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "working",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "working",
+    "eta_at": null,
+    "active_step": null
+   }
+  },
+  "stage": "In progress",
+  "kind": "working",
+  "goal_class": "w",
+  "note": null
+ },
+ {
+  "name": "in progress, assigned seat without a role works",
+  "member": {
+   "status": "in_progress",
+   "seats": [
+    {
+     "stream_id": "sample:seat",
+     "role": null,
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "working",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": null
+  },
+  "stage": "In progress",
+  "kind": "working",
+  "goal_class": "w",
+  "note": null
+ },
+ {
+  "name": "in progress, assigned seat without a role is idle",
+  "member": {
+   "status": "in_progress",
+   "seats": [
+    {
+     "stream_id": "sample:seat",
+     "role": null,
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "idle",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": null
+  },
+  "stage": "In progress",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "in progress, idle lead",
+  "member": {
+   "status": "in_progress",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "idle",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "idle",
+    "eta_at": null,
+    "active_step": null
+   }
+  },
+  "stage": "In progress",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "in progress, open lead is offline",
+  "member": {
+   "status": "in_progress",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "offline",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": null
+  },
+  "stage": "In progress",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "in progress, seats not counted",
+  "member": {
+   "status": "in_progress",
+   "lead_seat": null
+  },
+  "stage": "In progress",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "in progress, only an outside helper works",
+  "member": {
+   "status": "in_progress",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null,
+   "external": [
+    {
+     "label": "Helper",
+     "ref": "packet-1",
+     "state": "working",
+     "verified_at": "2026-12-01T10:00:00Z"
+    }
+   ]
+  },
+  "stage": "In progress",
+  "kind": "working",
+  "goal_class": "w",
+  "note": null
+ },
+ {
+  "name": "in progress, only an outside helper is queued",
+  "member": {
+   "status": "in_progress",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null,
+   "external": [
+    {
+     "label": "Helper",
+     "ref": "packet-1",
+     "state": "queued",
+     "verified_at": "2026-12-01T10:00:00Z"
+    }
+   ]
+  },
+  "stage": "In progress",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "in progress, open question",
+  "member": {
+   "status": "in_progress",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "working",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "working",
+    "eta_at": null,
+    "active_step": null
+   },
+   "open_questions": {
+    "count": 1,
+    "first_question_id": "q-1"
+   }
+  },
+  "stage": "In progress",
+  "kind": "needs",
+  "goal_class": "w",
+  "note": null
+ },
+ {
+  "name": "needs QA, nobody assigned",
+  "member": {
+   "status": "needs_qa",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null
+  },
+  "stage": "Needs QA",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "needs QA, idle lead",
+  "member": {
+   "status": "needs_qa",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "idle",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "idle",
+    "eta_at": null,
+    "active_step": null
+   }
+  },
+  "stage": "Needs QA",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "analysis, nobody assigned",
+  "member": {
+   "status": "analysis",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null
+  },
+  "stage": "Analysis",
+  "kind": "next",
+  "goal_class": "q",
+  "note": null
+ },
+ {
+  "name": "analysis, idle lead",
+  "member": {
+   "status": "analysis",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "idle",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "idle",
+    "eta_at": null,
+    "active_step": null
+   }
+  },
+  "stage": "Analysis",
+  "kind": "in_progress",
+  "goal_class": "m",
+  "note": null
+ },
+ {
+  "name": "backlog, nobody assigned",
+  "member": {
+   "status": "backlog",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null
+  },
+  "stage": "Backlog",
+  "kind": "later",
+  "goal_class": "q",
+  "note": null
+ },
+ {
+  "name": "ready for dev, nobody assigned",
+  "member": {
+   "status": "ready_for_dev",
+   "seats": [],
+   "seats_total": 0,
+   "lead_seat": null
+  },
+  "stage": "Ready for dev",
+  "kind": "next",
+  "goal_class": "q",
+  "note": null
+ },
+ {
+  "name": "blocked, idle lead",
+  "member": {
+   "status": "blocked",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "idle",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "idle",
+    "eta_at": null,
+    "active_step": null
+   }
+  },
+  "stage": "Blocked",
+  "kind": "blocked",
+  "goal_class": "b",
+  "note": null
+ },
+ {
+  "name": "finished, lead still open",
+  "member": {
+   "status": "completed",
+   "terminal": "completed",
+   "seats": [
+    {
+     "stream_id": "sample:lead",
+     "role": "lead",
+     "host": "sample",
+     "visibility": null,
+     "parent_stream_id": null,
+     "activity": "working",
+     "last_activity": null
+    }
+   ],
+   "seats_total": 1,
+   "lead_seat": {
+    "stream_id": "sample:lead",
+    "host": "sample",
+    "provider": null,
+    "activity": "working",
+    "eta_at": null,
+    "active_step": null
+   }
+  },
+  "stage": "Done",
+  "kind": "done",
+  "goal_class": "d",
+  "note": null
+ }
+]

@@ -1,4 +1,4 @@
-import type { LaneViewDefaultGoal as WorkLaneDefaultGoal, LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember } from '../types/laneViewTypes';
+import type { LaneViewChecks, LaneViewDefaultGoal as WorkLaneDefaultGoal, LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember } from '../types/laneViewTypes';
 
 export type GoalClass = 'working' | 'moving' | 'blocked' | 'queued' | 'done' | 'waiting';
 export type LaneClass = 'parked' | 'paused' | 'working' | 'moving' | 'idle';
@@ -155,39 +155,45 @@ export function readableCardGoals(lane: WorkLane, road = readableRoad(lane, { le
 export function readableDeprecated(member: WorkLaneMember) {
   return member.status === 'deprecated' || member.terminal === 'deprecated';
 }
+const readableCompleted = (member: WorkLaneMember) => member.status === 'completed' || member.terminal === 'completed';
+/** Finished or dropped: nothing is left to do on it. */
+export function readableEnded(member: WorkLaneMember) {
+  return readableCompleted(member) || readableDeprecated(member);
+}
 
 const itemStageWords = new Map([
   ['backlog', 'Backlog'],
   ['ready_for_dev', 'Ready for dev'],
   ['analysis', 'Analysis'],
-  ['in_progress', 'Ready'],
+  ['in_progress', 'In progress'],
   ['needs_qa', 'Needs QA'],
   ['blocked', 'Blocked'],
   ['completed', 'Done'],
+  ['done', 'Done'],
   ['deprecated', 'Deprecated'],
 ]);
 
+/** The item's own stage. Neither a lead nor its activity changes the word. */
 export function readableItemStage(member: WorkLaneMember): string | null {
   if (member.status === 'waiting') return waitStage(member);
   if (readableWaiting(member)) return 'Waiting';
-  if (member.lead_seat) return 'In progress';
-  return itemStageWords.get(member.status ?? '') ?? null;
+  return itemStageWords.get(member.terminal || member.status || '') ?? null;
 }
 
-/** Item kind, first match wins. It decides the mark, the goal-screen section and the row order. */
+/**
+ * Item kind, first match wins. It decides the mark, the goal-screen section and the row order. Live work is an overlay
+ * on the stored stage: without it a started item is in progress, with or without a lead.
+ */
 export function readableItemKind(member: WorkLaneMember): ItemKind {
   if ((member.open_questions?.count ?? 0) > 0) return 'needs';
   if (readableWaiting(member)) return 'waiting';
   if (member.status === 'waiting') return 'needs';
-  if (member.lead_seat) {
-    if (member.external?.some(entry => entry.state === 'working') || member.seats?.some(s => s.activity === 'working')) return 'working';
-    return 'in_progress';
-  }
-  if (member.status === 'completed') return 'done';
+  if (readableCompleted(member)) return 'done';
   if (member.external?.some(entry => entry.state === 'working')) return 'working';
   if (member.seats?.some(s => s.activity === 'working')) return 'working';
   if (member.status === 'blocked') return 'blocked';
-  if (['ready_for_dev', 'analysis', 'in_progress', 'needs_qa'].includes(member.status ?? '')) return 'next';
+  if (member.status === 'in_progress' || member.status === 'needs_qa' || member.lead_seat) return 'in_progress';
+  if (member.status === 'ready_for_dev' || member.status === 'analysis') return 'next';
   return 'later';
 }
 function waitStage(member: WorkLaneMember) {
@@ -248,6 +254,10 @@ export function readableHours(hours: number | null | undefined): string | null {
   if (hours == null || !Number.isFinite(hours) || hours < 0) return null;
   return hours < 1 ? '<1h left' : `~${Math.round(hours)}h left`;
 }
+/** An item's hours left. A finished or dropped item has none, whatever estimate it still carries. */
+export function readableItemHours(member: WorkLaneMember): string | null {
+  return readableEnded(member) ? null : readableHours(member.estimate?.median);
+}
 /** The entry that names a queued item's waiting sentence: working, then review, then queued, whatever the wire order. */
 function readableExternalEntry(member: WorkLaneMember) {
   for (const state of ['working', 'review', 'queued'] as const) {
@@ -280,6 +290,64 @@ export function readableSeatCount(member: WorkLaneMember): string | null {
   const seats = member.seats ?? [];
   const working = seats.filter(s => s.activity === 'working').length + (member.external?.filter(entry => entry.state === 'working').length ?? 0);
   return working ? `${working}${(member.seats_total ?? seats.length) > seats.length ? '+' : ''} on it now` : null;
+}
+/** Said only when the daemon counted the item's open seats and found none; an absent count is unknown. */
+export function readableUnassigned(member: WorkLaneMember): string | null {
+  return member.status === 'in_progress' && !readableEnded(member) && member.seats_total === 0 && !member.external?.length
+    ? 'No agent assigned' : null;
+}
+export type ReadableChecks = {
+  /** Resolved of all; null unless the results behind both numbers are known. */
+  bar: { done: number; total: number } | null;
+  /** "2 passed · 1 waived · 0 left", or only "3 checks" without a bar; null when the checks cannot be read. */
+  summary: string | null;
+  /** A finished item with unresolved checks. */
+  warning: string | null;
+  /** What the list below does not show. */
+  notice: string | null;
+  groups: Array<{ key: 'open' | 'tracked' | 'parked' | 'waived'; name: string; count: number | null; mark: string; titles: string[] }>;
+  passed: string[];
+};
+const checksOf = (n: number) => `${n} ${n === 1 ? 'check' : 'checks'}`;
+/**
+ * An item's checks. The total covers the whole list. Results are named only when the counts belong to that total and to
+ * the listed rows; otherwise the rows stand without a bar or counts, and nothing says that any check is resolved.
+ */
+export function readableChecks(member: WorkLaneMember, loading = false): ReadableChecks | null {
+  const { ac_total: total, ac_checked: done, criteria: rows } = member;
+  if (member.acceptance_error)
+    return { bar: null, summary: null, warning: readableCompleted(member) ? 'Checks unverified' : null,
+      notice: `Checks cannot be read${member.acceptance_error === 'repeated' ? ': this item has two checklists' : ''}`, groups: [], passed: [] };
+  if (!total || done == null) return null;
+  const titles = (of: string) => (rows ?? []).filter(row => row.disposition === of).map(row => row.title);
+  const listed = { passed: titles('done'), waived: titles('waived'), tracked: titles('tracked'), parked: titles('parked'), open: titles('open') };
+  const kinds = ['passed', 'waived', 'tracked', 'parked', 'open'] as const;
+  // An older daemon sends no counts; its rows stand for them only when they are the whole list.
+  const counts: LaneViewChecks | null = member.checks ?? (rows?.length === total
+    ? { passed: listed.passed.length, waived: listed.waived.length, tracked: listed.tracked.length, parked: listed.parked.length, open: listed.open.length } : null);
+  const known = rows && counts && counts.passed + counts.waived === done && kinds.reduce((sum, kind) => sum + counts[kind], 0) === total
+    && kinds.every(kind => listed[kind].length <= counts[kind]) ? counts : null;
+  const unverified = readableCompleted(member) && done < total;
+  const groups = ([['open', unverified ? 'Unverified' : 'Checks left', '○'], ['tracked', 'Tracked', '→'], ['parked', 'Parked', '‖'], ['waived', 'Waived', '–']] as const)
+    .map(([key, name, mark]) => ({ key, name, mark, count: known ? known[key] : null, titles: listed[key] }))
+    .filter(group => group.titles.length || group.count || (known && group.key === 'open' && !unverified));
+  return {
+    bar: known && { done, total }, groups, passed: listed.passed,
+    summary: known ? [`${known.passed} passed`, known.waived ? `${known.waived} waived` : null, known.tracked ? `${known.tracked} tracked` : null,
+      known.parked ? `${known.parked} parked` : null, unverified ? null : `${known.open} left`].filter(Boolean).join(' · ') : checksOf(total),
+    warning: unverified ? known ? `${checksOf(total - done)} unverified` : 'Checks unverified' : null,
+    notice: known ? (rows!.length < total ? `Showing ${rows!.length} of ${checksOf(total)}` : null)
+      : !rows ? (loading ? 'Loading checks' : 'Check details unavailable')
+      : member.checks ? 'This list may be out of date'
+      : !rows.length ? 'Check details unavailable'
+      : rows.length < total ? `Showing ${rows.length} of ${checksOf(total)}` : 'Results not confirmed',
+  };
+}
+/** What an entry says about the checks. Without the waived number an older daemon may have counted an open check, so it claims nothing. */
+export function readableCheckEvent(entry: { count?: number; waived?: number }): string | null {
+  const count = entry.count ?? 0, waived = entry.waived;
+  if (waived === undefined) return 'Checklist updated';
+  return [count ? `${checksOf(count)} passed` : null, waived ? `${checksOf(waived)} waived` : null].filter(Boolean).join(' · ') || null;
 }
 export function readableTrouble(member: WorkLaneMember, now = Date.now()): string[] {
   const result: string[] = [];

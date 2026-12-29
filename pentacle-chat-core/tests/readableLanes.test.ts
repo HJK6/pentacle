@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { readableAge, readableByActivity, readableGoalClass, readableLastActivity, readableMapLanes, readableHours, readableLaneClass, readableLeadGoals, readableSeatCount, readableSentence, readableTrouble } from '../src/services/readableLanes';
-import type { LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember, LaneViewSeat as WorkLaneSeat } from '../src/types/laneViewTypes';
+import type { LaneViewChecks, LaneViewLane as WorkLane, LaneViewMember as WorkLaneMember, LaneViewSeat as WorkLaneSeat } from '../src/types/laneViewTypes';
 import type { LaneClass } from '../src/services/readableLanes';
 
 const goal = { state: 'in_progress' as const, done: 0, total: 2 };
@@ -175,13 +177,83 @@ test('queued-only sentence appears without moving backlog, while blocked/questio
   assert.equal(readableSentence({ ...member, external: [] }), 'Lead status.');
 });
 
-test('item section In progress requires a projected lead, preserving active work and questions', () => {
-  const base: WorkLaneMember = { spec_id: 'sample', status: 'in_progress', lead_seat: null };
-  const lead = { stream_id: 'sample:lead', host: 'sample', provider: null, activity: 'idle' as const, eta_at: null, active_step: null };
-  assert.equal(readable.readableItemKind(base), 'next');
-  assert.equal(readable.readableItemKind({ ...base, status: 'needs_qa' }), 'next');
-  assert.equal(readable.readableItemKind({ ...base, status: 'analysis', lead_seat: lead }), 'in_progress');
-  assert.equal(readable.readableItemKind({ ...base, seats: [seat('working')] }), 'working');
+type StatusCase = { name: string; member: Omit<WorkLaneMember, 'spec_id'>; stage: string; kind: string; note: string | null };
+const statusCases: StatusCase[] = JSON.parse(readFileSync(join(__dirname, 'fixtures/item-status-cases.json'), 'utf8'));
+
+test('an item shows its own stage: started work is never Not started, and live work is an overlay', () => {
+  for (const { name, member, stage, kind, note } of statusCases) {
+    const item: WorkLaneMember = { spec_id: 'sample', ...member };
+    assert.equal(readable.readableItemStage(item), stage, name);
+    assert.equal(readable.readableItemKind(item), kind, name);
+    assert.equal(readable.readableUnassigned(item), note, name);
+  }
+});
+
+test('hours left belong to open items only, whatever estimate a finished or dropped one still carries', () => {
+  for (const [median, text] of [[0, '<1h left'], [0.4, '<1h left'], [3, '~3h left'], [null, null], [undefined, null]] as const) {
+    const estimate = median === undefined ? undefined : median === null ? null : { median };
+    for (const worked of [null, { active_h: 4, elapsed_h: 5, censored: false, seats: 1, qa_rounds: 0, as_of: '' }]) {
+      for (const status of ['backlog', 'analysis', 'ready_for_dev', 'in_progress', 'needs_qa', 'blocked'])
+        for (const terminal of [null, 'completed', 'deprecated'] as const)
+          assert.equal(readable.readableItemHours({ spec_id: 'a', status, terminal, estimate, worked }), terminal ? null : text, `${status} ${terminal} ${median}`);
+      for (const status of ['completed', 'deprecated'])
+        assert.equal(readable.readableItemHours({ spec_id: 'a', status, estimate, worked }), null, `${status} ${median}`);
+    }
+  }
+});
+
+type CheckCase = { name: string; member: Omit<WorkLaneMember, 'spec_id'>; shown: { bar: string | null; summary: string | null; warning: string | null; notice: string | null; groups: Array<[string, number | null, string[]]>; passed: string[]; recent: string[] } };
+const checkCases: CheckCase[] = JSON.parse(readFileSync(join(__dirname, 'fixtures/item-check-cases.json'), 'utf8'));
+
+test('checks: the bar stands only on results that agree with the list, a waiver is no pass, and a gap is said', () => {
+  for (const { name, member, shown } of checkCases) {
+    const checks = readable.readableChecks({ spec_id: 'sample', ...member })!;
+    const { bar, summary, warning, notice, groups, passed } = checks;
+    assert.deepEqual({ bar: bar && `${bar.done}/${bar.total}`, summary, warning, notice, groups: groups.map(g => [g.name, g.count, g.titles.map(title => `${g.mark}  ${title}`)]), passed,
+      recent: (member.recent ?? []).map(entry => readable.readableCheckEvent(entry as { count?: number })) }, shown, name);
+  }
+  const loading = readable.readableChecks({ spec_id: 'a', ac_checked: 1, ac_total: 3 }, true)!;
+  assert.deepEqual([loading.bar, loading.summary, loading.notice], [null, '3 checks', 'Loading checks']);
+  for (const none of [{}, { ac_checked: null, ac_total: null }, { ac_checked: 0, ac_total: 0, criteria: [] }])
+    assert.equal(readable.readableChecks({ spec_id: 'a', status: 'completed', ...none }), null);
+});
+
+type AcceptanceCase = { name: string; status: string; error: string | null; counts: (LaneViewChecks & { total: number }) | null; rows: Array<{ title: string; disposition: 'done' | 'waived' | 'tracked' | 'parked' | 'open' }>; complete: boolean };
+const acceptance: { cases: AcceptanceCase[] } = JSON.parse(readFileSync(join(__dirname, 'fixtures/acceptance-cases.json'), 'utf8'));
+
+test('checks: every reading the daemon can send is shown whole, with its own numbers', () => {
+  for (const { name, status, error, counts, rows, complete } of acceptance.cases) {
+    // As the daemon sends it: at most 40 rows, the unresolved ones first, in file order.
+    const kept = new Set([...rows].sort((a, b) => Number(['done', 'waived'].includes(a.disposition)) - Number(['done', 'waived'].includes(b.disposition))).slice(0, 40));
+    const criteria = rows.filter(row => kept.has(row));
+    if (!counts) {
+      const unread = readable.readableChecks({ spec_id: 'sample', status, criteria: [], acceptance_error: error, ac_checked: null, ac_total: null })!;
+      assert.deepEqual([unread.bar, unread.groups, unread.summary], [null, [], null], name);
+      assert.match(unread.notice!, /^Checks cannot be read: /, name);
+      continue;
+    }
+    const listed = error !== 'missing';
+    const item = { spec_id: 'sample', status, criteria, checks: { ...counts, listed: criteria.length },
+      ac_checked: listed ? counts.passed + counts.waived : null, ac_total: listed ? counts.total : null };
+    const checks = readable.readableChecks(item);
+    if (!counts.total) { assert.equal(checks, null, name); continue; }
+    const left = counts.open + counts.tracked + counts.parked;
+    assert.deepEqual(checks!.bar, { done: counts.total - left, total: counts.total }, name);
+    assert.equal(checks!.notice, rows.length > 40 ? `Showing 40 of ${rows.length} checks` : null, name);
+    assert.match(checks!.summary!, new RegExp(`^${counts.passed} passed\\b.* ${counts.open} left$`), name);
+    for (const { key, count, titles } of checks!.groups)
+      assert.deepEqual([count, titles], [counts[key], rows.filter(row => row.disposition === key).map(row => row.title)], `${name}: ${key}`);
+    assert.equal(checks!.groups.reduce((sum, group) => sum + group.count!, 0), counts.total - counts.passed, name);
+    const finished = readable.readableChecks({ ...item, status: 'completed' })!;
+    assert.equal(finished.warning, left ? `${left} ${left === 1 ? 'check' : 'checks'} unverified` : null, name);
+    if (complete) assert.equal(finished.warning, null, name);
+  }
+});
+
+test('activity: a waiver is never a pass, and an entry that cannot tell them apart claims neither', () => {
+  for (const [entry, text] of [[{ count: 2, waived: 0 }, '2 checks passed'], [{ count: 1, waived: 1 }, '1 check passed · 1 check waived'],
+    [{ count: 0, waived: 1 }, '1 check waived'], [{ count: 3 }, 'Checklist updated'], [{ count: 1 }, 'Checklist updated'], [{ count: 0, waived: 0 }, null]] as const)
+    assert.equal(readable.readableCheckEvent(entry), text);
 });
 
 test('expected waits: x letters read as waiting, keep their road place and never read as blocked', async () => {

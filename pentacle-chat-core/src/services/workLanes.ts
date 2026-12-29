@@ -164,7 +164,8 @@ export type WorkLaneGoalClass = 'done' | 'working' | 'moving' | 'blocked' | 'que
 /** One entry of real progress, newest first; titles come from the member. */
 export type WorkLaneProgressEntry =
   | { at: string; spec_id: string; kind: 'note'; text: string | null }
-  | { at: string; spec_id: string; kind: 'checks'; count: number }
+  /** `count` checks passed; without `waived` an older daemon counted waivers in it. */
+  | { at: string; spec_id: string; kind: 'checks'; count: number; waived?: number }
   | { at: string; spec_id: string; kind: 'done' }
   | { at: string; spec_id: string; kind: 'blocked'; text: string | null };
 
@@ -234,12 +235,16 @@ export type WorkLaneMember = {
   } | null;
   /** Detail-only facts from work_lanes.show, in source order. */
   criteria?: Array<{ title: string; disposition: 'open' | 'done' | 'waived' | 'tracked' | 'parked' }>;
+  /** Results over every check, read together with `criteria`, which may list fewer. */
+  checks?: { passed: number; waived: number; tracked: number; parked: number; open: number };
+  /** Why nobody can say what the checks are; the counts are null then. */
+  acceptance_error?: string;
   transitions?: Array<{ status: string; at: string }>;
   source_changed_at: string | null;
   observation: { quality: string | null; observed_at: string | null; error: string | null } | null;
-  /** Additive attribution; empty/zero from a daemon that predates it. */
+  /** Additive attribution. Without a count from the daemon `seats_total` is absent: unknown, not zero. */
   seats: WorkLaneSeat[];
-  seats_total: number;
+  seats_total?: number;
   open_questions: { count: number; first_question_id: string | null };
 };
 
@@ -492,8 +497,8 @@ function normalizeTrail(raw: unknown): WorkLaneProgressEntry[] {
     if (!isRec(item) || !nonEmpty(item.at) || !nonEmpty(item.spec_id) || !TRAIL_KINDS.has(item.kind as string)) return [];
     const base = { at: item.at as string, spec_id: item.spec_id as string };
     if (item.kind === 'checks') {
-      const rise = count(item.count);
-      return rise ? [{ ...base, kind: 'checks', count: rise }] : [];
+      const rise = count(item.count), waived = count(item.waived);
+      return rise || waived ? [{ ...base, kind: 'checks', count: rise ?? 0, ...(waived !== null ? { waived } : {}) }] : [];
     }
     if (item.kind === 'done') return [{ ...base, kind: 'done' }];
     return [{ ...base, kind: item.kind as 'note' | 'blocked', text: str(item.text) }];
@@ -556,6 +561,13 @@ function normalizeExternal(raw: unknown): WorkLaneExternal | null {
     review: raw.review as number, verified_at: raw.verified_at };
 }
 
+function normalizeChecks(raw: unknown): WorkLaneMember['checks'] {
+  if (!isRec(raw)) return undefined;
+  const [passed, waived, tracked, parked, open] = [raw.passed, raw.waived, raw.tracked, raw.parked, raw.open].map(count);
+  return passed === null || waived === null || tracked === null || parked === null || open === null ? undefined
+    : { passed, waived, tracked, parked, open };
+}
+
 function normalizeMember(raw: unknown): WorkLaneMember | null {
   if (!isRec(raw)) return null;
   const specId = nonEmpty(raw.spec_id);
@@ -595,13 +607,15 @@ function normalizeMember(raw: unknown): WorkLaneMember | null {
       isRec(item) && typeof item.title === 'string' && typeof item.disposition === 'string'
         && CRITERION_DISPOSITIONS.has(item.disposition)
         ? [{ title: item.title, disposition: item.disposition as 'open' | 'done' | 'waived' | 'tracked' | 'parked' }] : []) } : {}),
+    checks: normalizeChecks(raw.checks),
+    acceptance_error: nonEmpty(raw.acceptance_error) ?? undefined,
     ...(Array.isArray(raw.transitions) ? { transitions: raw.transitions.flatMap((item) =>
       isRec(item) && typeof item.status === 'string' && typeof item.at === 'string'
         ? [{ status: item.status, at: item.at }] : []) } : {}),
     source_changed_at: str(raw.source_changed_at),
     observation: obs ? { quality: str(obs.quality), observed_at: str(obs.observed_at), error: str(obs.error) } : null,
     seats: seats,
-    seats_total: Math.max(finite(raw.seats_total) ?? seats.length, seats.length),
+    seats_total: count(raw.seats_total) === null && !seats.length ? undefined : Math.max(count(raw.seats_total) ?? 0, seats.length),
     open_questions: {
       count: Math.max(0, finite(questions.count) ?? 0),
       first_question_id: str(questions.first_question_id),
