@@ -253,7 +253,9 @@ def _body(scan, task, lead, problem, *, retry=False):
                       f"{ledger} lead set {thread} --stream {lead['stream_id']} --ready-for {_ready_key(task, lead)} --reference TELL_ID"]
     else:
         lines += _new_agent(scan, task)
-    return "\n".join([*lines, "To finish it. What is still open becomes yours:", f"{ledger} finish {thread} --reason \"ONE LINE FOR THE OPERATOR\""])
+    revision = thread_registry.revision(conn, thread, scan.ledger.questions_path)
+    return "\n".join([*lines, "To finish it. What is still open becomes yours:",
+                      f'{ledger} finish {thread} --expected-revision {revision} --reason "ONE LINE FOR THE OPERATOR"'])
 
 
 def _new_agent(scan, task):

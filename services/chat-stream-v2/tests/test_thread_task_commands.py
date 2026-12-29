@@ -49,6 +49,30 @@ async def run(h, monkeypatch, line, caller=SEAT_A):
     return await rpc(h, action, seat(h, caller), **payload)
 
 
+@pytest.mark.asyncio
+async def test_printed_finish_refuses_new_input_after_discussion_task_withdrawal(tmp_path, monkeypatch):
+    from sessions import VerbError
+    from test_thread_status import update
+    from test_thread_task import decide, input_source, live, look, notices, tags
+
+    async with live(tmp_path, preview=False) as h:
+        desk = h.desk["stream_id"]
+        h.gen = {desk: h.desk["session_generation"]}
+        monkeypatch.setattr(h.composite.front_desk_digest, "binding", lambda: (desk, h.gen[desk]))
+        source = await decide(h)
+        said = tags.instant(source.pop("happened_at"))
+        await update(h, "early", [dict(kind="progress", source=source, outcome="Settled", done=True)])
+        assert await look(h, monkeypatch, said) == ["done"]
+        [body] = [n["body"] for n in await notices(h) if n["notice_id"].startswith(f"thread-help:assignment:{h.thread}:")]
+        [finish] = lines(body, "finish")
+
+        await input_source(h, "again", "Wait, one more thing.")
+        assert not await look(h, monkeypatch, said)
+        with pytest.raises(VerbError, match="thread_revision_conflict"):
+            await run(h, monkeypatch, finish, caller=desk)
+        assert (await command(h, "show", h.thread))["state"] == "open"
+
+
 async def meter(h, lead, *, spare):
     """The account of this agent has nothing left. Another one has, or has not."""
     def update(conn):
