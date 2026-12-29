@@ -51,6 +51,16 @@ Legacy `local` and `ssh` speech modes require an absolute `MIC_VOICE_SPEAKER_SCR
 
 The standard listener needs caller-provisioned audio and ASR dependencies. MLX AppleASR imports lazily and is optional; portable tests fake hardware/model/process boundaries and do not download models. Platform launcher/recovery files are source tools requiring explicit template/output/plist inputs; publishing them is not installation or signing proof. The recovery helper's restart rules are in [`server/README.md`](../server/README.md) (`mic:start-server`).
 
+Keep the Torch and Silero VAD versions in `requirements.txt` pinned together.
+The listener loads the bundled speech detector with `torch.jit.load`. Some
+newer Torch releases omit that loader. After a clean install, check that the
+detector scores a silent frame without opening a microphone or downloading
+a transcription model.
+
+```sh
+python -c 'import torch, silero_vad; model = silero_vad.load_silero_vad(); print(model(torch.zeros(512), 16000).item())'
+```
+
 Always-on capture detects missing callbacks from its existing idle processing loop after three seconds. It attempts one input-stream reopen per callback stall and rearms when frames resume, including silence. A stopped or replaced capture cannot apply a queued reopen. If the reopen fails after an audio-device topology change, health remains explicitly unhealthy; an authorized off/on transition or service restart refreshes the backend. This does not globally reset audio while a concurrent meeting stream may be open.
 
 Resident speech, conversation capabilities, policy reload, captured clips and null-sink validation are documented in [local spoken conversations](../docs/voice_speaker.md). `MIC_VOICE_SPEAKER_MODE=resident` is the default for local-action speech; explicitly configured script/SSH consumers retain their existing contract.
