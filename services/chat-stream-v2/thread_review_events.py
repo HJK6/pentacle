@@ -676,4 +676,4 @@ async def drain(ledger, now=None):
     for turn in await ledger.store.read_feature(turns):
         await turn_ended(ledger, *turn, resume=True)
     if await ledger.store.read_feature(pending) and await ledger.write(write):
-        await ledger._notify_origins()
+        await ledger._notify_origins([])  # Review jobs change no message links or reading rights.
