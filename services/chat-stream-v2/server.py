@@ -3396,7 +3396,7 @@ class Server:
                             "thread_ledger.thread.show", "thread_ledger.timeline", "thread_ledger.assistant.home.history"}:
                     timing = request_timing.get()
                     if timing is not None:
-                        timing.foreground_reads = self._registered_operator_admission(websocket, auth) is not None
+                        timing.foreground_reads = self._registered_operator_trust(websocket, auth) is not None
                 if websocket is not None and (handler == self._on_send
                                               or getattr(handler, "takes_operator_admission", False) is True):
                     reply = await handler(
@@ -4557,17 +4557,22 @@ class Server:
             and trust.client_kind in operator_auth.CLIENT_KINDS
         )
 
-    def _registered_operator_admission(self, websocket, auth):
-        """Mint an in-process capability whose socket must still be trusted at INSERT."""
+    def _registered_operator_trust(self, websocket, auth):
+        """Check the current binding for scheduling without minting send authority."""
         trust = self._connection_trust.get(websocket)
         if (websocket not in self._client_send_locks or not self._operator_authenticated(websocket)
                 or trust is None or not trust.credential_id
                 or auth.get("token_verified") or auth.get("service_attempted")
                 or auth.get("local_admin_verified")):
             return None
-        principal = f"operator:{trust.credential_id}"
-        if auth.get("operator_principal") != principal:
+        return trust if auth.get("operator_principal") == f"operator:{trust.credential_id}" else None
+
+    def _registered_operator_admission(self, websocket, auth):
+        """Mint an in-process capability whose socket must still be trusted at INSERT."""
+        trust = self._registered_operator_trust(websocket, auth)
+        if trust is None:
             return None
+        principal = f"operator:{trust.credential_id}"
 
         def current_principal():
             if (websocket in self._client_send_locks and self._operator_authenticated(websocket)
