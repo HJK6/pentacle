@@ -238,6 +238,12 @@ def seat_live(row):
                 and row.get("pane_status") == "pane_alive" and row.get("offline_since_ts") is None)
 
 
+def reported_owner(row, spec):
+    """Atlas and fleet coverage only. A planner does not acquire lead permissions."""
+    return row.get("role") in LEAD_ROLES or (
+        row.get("role") == "planner" and effective_assignment(row) == spec)
+
+
 def item_lead_live(row):
     """Qualify a lead using the current generation's persisted liveness."""
     return row.get("role") in LEAD_ROLES and seat_live(row)
@@ -250,9 +256,11 @@ def attendance_desk_conn(conn):
     return (desk["stream_id"], desk["session_generation"]) if desk else None
 
 
-def attendance_rows_conn(conn, specs=None):
+def attendance_rows_conn(conn, specs=None, *, include_unbound=False):
     """Open seats that lead, or claim an item. With `specs`, only seats that may claim one of those items."""
-    if specs is None:
+    if include_unbound:
+        where, params = "1", ()
+    elif specs is None:
         where, params = ("(s.role IN ('lead','nexus') OR s.assigned_spec_id IS NOT NULL "
                          "OR s.spec_id IS NOT NULL OR s.spec_ids IS NOT NULL)"), ()
     else:

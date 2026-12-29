@@ -113,6 +113,10 @@ def run(body, *rows):
 @pytest.mark.timeout(30)
 def test_activity_only_inventory_changes_run_no_reconcile_and_still_emit():
     async def body(rig):
+        async def healthy_questions():
+            return {}
+        rig.inv.open_questions = healthy_questions
+
         def seed(conn):
             link_specs_conn(conn, "spec_fixture")
             conn.execute("UPDATE v2_assistant_composite_lanes SET bound_stream_id=?,bound_generation=? WHERE lane_id=?",

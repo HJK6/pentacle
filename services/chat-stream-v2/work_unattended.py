@@ -138,3 +138,80 @@ def report_disposition_context_conn(conn, report: dict) -> dict:
                       "quality": "fresh" if fresh else "unknown", "other_owners": owners.get(identity, [])})
     return {"report_id": report.get("report_id"), "review": REVIEW,
             "bindings_quality": "known" if session and ids else "unknown", "items": items}
+
+
+ASSIGNMENT_GRACE_S = 180
+_GAP = "atlas.assignment:"
+
+
+def assignment_gaps(conn, store, now, *, snapshot=None, seats=None, persist=False, timers=None, take_breaks=None):
+    """The doctor reads current agents immediately. Only the periodic writer advances grace."""
+    from message_envelopes import build_notice_body
+    from store_routing import _insert_outbound_notice_conn
+    from store_watch_wake import _id, _stamp
+    from store_work_lanes import _presence_snapshot
+    from work_activity import focus_rows, observed_work
+    from work_attendance import attendance_desk_conn
+
+    try:
+        desk = attendance_desk_conn(conn)
+    except ValueError:
+        desk = False
+    presence = _presence_snapshot(getattr(store, "lane_presence_reader", None),
+                                  getattr(store, "lane_capture_age_reader", None))
+    interrupted = take_breaks() if take_breaks else ()
+    snapshot = snapshot or effective_membership_ids_conn(conn)
+    available = bool(snapshot["state"]["available"] and presence and desk is not False)
+    prior = {key: json.loads(v) for key, v in conn.execute("SELECT k,v FROM kv WHERE k GLOB 'atlas.assignment:*'")}
+    current = {}
+    agents = []
+    if available:
+        live, captured, max_age = presence
+        if seats is None:
+            seats = focus_rows(conn, snapshot, desk)
+        for stream, row in seats.items():
+            focus = row["_focus"]
+            if focus is None or focus.item:
+                continue
+            busy = observed_work(row, live.get(stream), captured, max_age)
+            if busy is None or focus.unknown:
+                available = False
+                continue
+            if not busy:
+                continue
+            gen = row["session_generation"]
+            key = _GAP + gen
+            start, last = prior.get(key, (now, now))
+            # A missing sweep or downtime must not stand in for continuous work.
+            if gen in interrupted or not 0 <= now - last <= 120:
+                start = now
+            current[key] = [start, now]
+            if timers is not None:
+                timers[stream] = gen
+            reason = "ambiguous" if focus.possible else "missing"
+            agents.append({"stream_id": stream, "age_s": int(now - start), "reason": reason})
+            if not persist or not desk or now - start < ASSIGNMENT_GRACE_S:
+                continue
+            nid = _id("assignment_gap", stream, gen)
+            if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (nid,)).fetchone():
+                continue
+            text = (f"{stream} has been busy for at least three minutes without a clear work item "
+                    f"({reason} assignment). Check pentacle doctor and confirm the current item.")
+            _insert_outbound_notice_conn(
+                conn, notice_id=nid, tell_id=nid, kind="assignment_gap", dedupe_key=nid,
+                body=build_notice_body(nid, text), recipient_stream_id=desk[0],
+                created_at=_stamp(now), metadata={"root_generation": desk[1],
+                                                  "assignment_gap": stream, "agent_generation": gen})
+    if persist:
+        conn.executemany("DELETE FROM kv WHERE k=?", [(k,) for k in prior.keys() - current.keys()])
+        conn.executemany("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                         [(k, json.dumps(v)) for k, v in current.items() if prior.get(k) != v])
+    return {"available": available, "agents": sorted(agents, key=lambda a: a["stream_id"])}
+
+
+def interrupt_gaps(conn, store, generations):
+    # One keyed delete per generation. No change to the once-per-run receipt.
+    with conn:
+        conn.executemany("DELETE FROM kv WHERE k=?", [(_GAP + gen,) for gen in generations])
+    store._assignment_timers = {stream: gen for stream, gen in store._assignment_timers.items()
+                                if gen not in generations}

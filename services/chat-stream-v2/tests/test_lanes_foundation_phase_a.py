@@ -35,7 +35,7 @@ def test_case_1_assignment_and_explicit_grants(role):
     ])
     actual = attribute_members([{"spec_id": spec} for spec in (A, B, C)], {"fixture:seat": row}, None)
     assert [m["seats_total"] for m in actual] == [1, 1, 0]
-    assert [m["lead_seat"] is not None for m in actual] == [role == "nexus", role == "nexus", False]
+    assert [m["lead_seat"] is not None for m in actual] == [role in {"nexus", "planner"}, role == "nexus", False]
 
 
 @pytest.mark.parametrize("provenance,expected", [
@@ -746,7 +746,8 @@ async def test_case_1_durable_qualification_survives_presence_transitions(
         else:
             overlay = dict.fromkeys(LIVE_OVERLAY_FIELDS)
             overlay.update(pane_status=live, working=True, online=live == "pane_alive",
-                           capture_liveness="busy", background_busy=True, preview="new pane")
+                           capture_generation=row["session_generation"], capture_observed_at=time.time(),
+                           capture_liveness="idle", background_busy=True, preview="new pane")
             sessions.apply_live(stream, **overlay)
         assert sessions.get(stream)["pane_status"] == live
         assert (await s.store.fetch_session(host, name))["pane_status"] == durable

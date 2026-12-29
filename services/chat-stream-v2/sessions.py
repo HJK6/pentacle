@@ -405,6 +405,7 @@ class Sessions:
         self._graph_lock = getattr(store, "session_graph_lock", None) or asyncio.Lock()
         if store is not None:
             store.lane_presence_reader = self.lane_presence
+            store.lane_assignment_retired = self._assignment_retired
         #: Ledger callback for confirmed-dead close resolution. The callback is
         #: optional so the registry remains usable in focused lifecycle tests.
         self._awaiter_resolver: Any = None
@@ -886,6 +887,13 @@ class Sessions:
             self._replace_inventory_locked(rebuilt)
         with self._inventory_context():
             return len(self._inv)
+
+    def _assignment_retired(self, stream, generation, old):
+        from store_specs import UNASSIGNED, effective_assignment
+        with self._inventory_context():
+            row = self._inv.get(stream)
+            if row and row.get("session_generation") == generation and effective_assignment(row) == old:
+                row["assigned_spec_id"] = UNASSIGNED
 
     def lane_presence(self) -> list[dict[str, Any]]:
         """Copy actual observer rows, without the wire inventory's fallbacks."""
