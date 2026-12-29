@@ -6,7 +6,7 @@ import hashlib
 import logging
 import sqlite3
 from bisect import bisect_right
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 
 from submission_events import EventProof, provider_text_digest
@@ -369,7 +369,10 @@ class ProjectionDeliveries:
             self._legacy = True
         if self._legacy:
             return None
-        if self._by_target is None:
+        if self._by_target is not None:
+            return self._by_target.get(target, [])
+        # Only this page owns the timer. Include failures that select legacy SQL.
+        with getattr(self.reuse, "rebuild_timer", nullcontext)():
             by_target, by_input = {}, {}
             cache = getattr(conn, "delivery_parse_cache", None)
             live_tell_ids = [] if cache is not None else None
