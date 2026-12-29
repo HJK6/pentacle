@@ -5,7 +5,9 @@ import json
 import logging
 import time
 
+from launch import THREAD_OUTCOME_INSTRUCTION
 from store_assistant_binding import _seat_conn
+import thread_discussion
 import thread_leads
 import thread_registry
 import thread_remaining as remaining
@@ -18,7 +20,7 @@ KIND = "thread_status_reminder"
 LEAD_MESSAGE = (
     "Check the request and decisions. Has every message from the operator been addressed? "
     "Are all questions answered and promises delivered or handed off with dates? "
-    "If yes and no discussion remains, file decisions and lane work. Send the desk the closing list privately.\n\n"
+    f"{THREAD_OUTCOME_INSTRUCTION} Send the desk the closing list privately.\n\n"
     "Otherwise record what remains, who acts next and by when or on what dependency. "
     "Use a question card for any decision the operator owes. Link the full current plan for approval. "
     "Keep builds, QA and releases in the lane."
@@ -356,11 +358,28 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
     from thread_review_events import enabled
     rolling = enabled(conn)
     fresh = {}
+    extend = None
     if rolling:
         if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
             return
-        gaps = remaining.gaps(conn, ledger, identity, stream, status._history(conn, identity)[0])
+        history = status._history(conn, identity)[0]
+        gaps = remaining.gaps(conn, ledger, identity, stream, history)
+        if not boundary.get("quiet") and not gaps:
+            gaps = thread_discussion.uncovered(conn, ledger, identity, stream, history)
         claimed = remaining.claims(conn, identity)
+        for group in gaps.keys() & claimed.keys():
+            if not group.startswith("exchange:"):
+                continue
+            # A newer turn can supersede an unattempted notice before dispatch.
+            # Keep the one claim and refresh its proofs in the same transaction.
+            old = conn.execute("""SELECT n.* FROM v2_outbound_notices n
+                WHERE n.notice_id=? AND n.recipient_stream_id=? AND n.attempts=0
+                AND n.delivered_at IS NULL AND n.lease_owner IS NULL AND n.terminal_at IS NULL
+                AND NOT EXISTS(SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)""",
+                (claimed[group], stream)).fetchone()
+            if old and json.loads(old["metadata"])["root_generation"] == generation:
+                extend = old
+                del claimed[group]
         fresh = {key: source for key, source in gaps.items() if key not in claimed}
     if not items and not fresh:
         return
@@ -383,6 +402,8 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
             AND json_extract(metadata,'$.root_generation')=? AND json_extract(metadata,'$.thread_id')=?
             AND json_extract(metadata,'$.input_event')=? LIMIT 1""",
             (KIND, stream, generation, identity, boundary["input_event"])).fetchone()
+    if extend and not existing:
+        existing = extend
     if existing:
         # An explicit final can occur during the same native turn as another
         # final. Combine only while no recipient input can have started.
@@ -390,7 +411,8 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
             return
         notice_id = existing["notice_id"]
         previous = json.loads(existing["metadata"])
-        freshness = {name: previous[name] for name in freshness}
+        if existing is not extend:
+            freshness = {name: previous[name] for name in freshness}
         history, _ = status._history(conn, identity)
         if rolling:
             fresh.update({key: gaps[key] for key in previous.get("remaining", {}) if key in gaps})
@@ -633,6 +655,11 @@ def notice_current(conn, ledger, notice, stream, generation):
         if remaining.paused(conn, ledger, identity) or remaining.working(ledger, stream):
             return False
         current = remaining.gaps(conn, ledger, identity, stream, history)
+        if any(k.startswith("exchange:") for k in meta["remaining"]):
+            from thread_lifecycle import input_in_flight
+            if input_in_flight(conn, identity, strict=True):
+                return False
+            current.update(thread_discussion.uncovered(conn, ledger, identity, stream, history))
         assigned = remaining.claims(conn, identity)
         if any(current.get(key) != source or assigned.get(key) != notice["notice_id"]
                for key, source in meta["remaining"].items()):

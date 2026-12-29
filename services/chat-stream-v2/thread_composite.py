@@ -105,7 +105,10 @@ class ThreadSource:
         # The native send fence freezes tag writes. In that interval the
         # immutable route itself proves membership to the timeline.
         if native.filing_held(conn, self.identity):
-            tags.ensure_entry(conn, tags.operator_entry(record))
+            import thread_discussion
+            entry = tags.operator_entry(record)
+            tags.ensure_entry(conn, entry)
+            thread_discussion.filed(conn, self.identity, entry)
         else:
             _file_input(conn, record, self.identity)
 

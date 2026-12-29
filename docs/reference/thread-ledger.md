@@ -1355,10 +1355,23 @@ threads and Home. The thread gets one task for the desk when a lead is
 missing or stopped, its seat is lost, or the current account has a confirmed
 refusal or exhausted usage. Idle time and missing or stale usage readings do
 not establish a loss. It also gets one when its lead saves that the
-discussion is over, or after three quiet hours with nothing left to discuss:
-no unanswered message, question, feedback, promise, hold or decision without a
-next step. Unreadable evidence never counts as nothing left. New words of the
-operator end that conclusion.
+discussion is over. A fallback asks once after an hour from the latest
+accepted operator message or verified card answer. Lead replies and work
+updates never move that deadline. Outstanding replies, questions, feedback,
+promises, holds, missing next steps and uncertain evidence block the quiet
+assessment. A new operator input supersedes an older discussion assessment,
+even when two messages have the same timestamp. A timer cannot close a thread.
+
+Use an open assessment to record what remains. This ends the discussion
+check and preserves independent tasks. No more timed reviews are due until
+the next operator input. When a specific promise is outstanding, include
+its owed ID as a separate word in the reason. The lead may cite a subsequent
+publication resolving that promise to request a new assessment once.
+
+During the ordinary desk sweep, check new or changed generated titles.
+Replace a garbled name or placeholder only when the discussion gives a
+clear topic. Leave operator titles, uncertain origins and unchanged titles
+alone. A name check never triggers another discussion review.
 
 A thread has one task at a time, with every reason in it. The desk is told
 at once, then every five minutes, never once per message. While a
@@ -2262,7 +2275,7 @@ boundary, desk records, holds, show-first requirements and answer receipts.
 ### Working the queue
 
 While rolling review is on, `thread due` reads changed obligations and
-actual checkpoints. Elapsed inactivity never creates a review. Admission,
+actual checkpoints, including the one-hour desk task. Admission,
 verified replies, classification, filing, question answers, handoffs, lead
 loss, promises and lane changes mark affected threads in the writing
 transaction. The existing filing consumer resumes unfinished checks after
@@ -2291,7 +2304,7 @@ desk's assessment, use the normal placement command with every current
 | `{"kind":"defer","reason":"Wait for the delivery","due_at":"2030-01-15T12:00:00Z"}` | Propose a future return. An optional `return_event` names a different thread and state `finished`. |
 | `{"kind":"merge","reason":"Both cover the same plan","survivor_id":"THREAD_ID","expected_survivor_revision":"REVISION"}` | Check related objectives and use the destination revision from `thread merge-preview SOURCE_ID DESTINATION_ID`. |
 | `{"kind":"question","reason":"Choose the destination"}` | Reuse an existing question card. Route a missing decision once through the desk or authorized question holder. |
-| `{"kind":"open","reason":"The planner is revising the options"}` | Account for any feedback or resolved missing-card request and keep unresolved work with its owner. |
+| `{"kind":"open","reason":"The planner is revising the options"}` | Record the remaining exchange. While assessing completion, outstanding feedback and requests for a question stay pending. |
 
 A successful finish releases the conversational lead and uses the existing
 single milestone and notification path. A continuing lane keeps its own
@@ -2317,8 +2330,12 @@ with `thread_id`, `revision`, stable `request_id`, `question_id`,
 preserve the choice and go to the lead as feedback without granting any
 action. An unqualified `approve` applies only the exact proposed action.
 `not_now` dismisses this suggestion until facts change, leaving it available
-for manual review with fresh IDs. `keep_open` records a hold. To release it,
-send only `thread_id`, the hold revision, `request_id` and `release_hold:true`.
+for manual review with fresh IDs. `keep_open` protects this exchange from
+ordinary closure until a new operator message or ordinary card answer.
+A dated hold can also expire. Work, owed replies, outstanding questions and
+requested previews remain active. Drafts, retries and agent messages do
+not release a hold. The latest accepted operator action wins. Older clients
+can also explicitly release the current hold by sending only `thread_id`, the hold revision, `request_id` and `release_hold:true`.
 
 The service authenticates the operator and rechecks the current desk,
 evidence, both merge sides and obligations at commit. Success echoes
@@ -2419,10 +2436,13 @@ closes itself reads this command.
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine
 both gaps into one private reminder. A final alone is never a reason to ask.
-The existing worker rechecks the affected thread after three quiet hours
+A confirmed turn can also need a next step when the latest exchange has
+neither a current question nor a covering progress update. Combine the
+reminder for the entire uncovered group and check again before delivery.
+The separate recap worker rechecks the affected thread after three quiet hours
 from its latest operator input, card answer or completed lead reply.
 A retry, restart or another quiet interval does not renew a claim.
-A hold, snooze, active turn or outstanding Home opening prevents delivery.
+A snooze, active turn or outstanding Home opening prevents delivery.
 No timeout closes a thread. Disabling rolling review stops these checks
 and fences queued rolling reminders. Ordinary status enforcement continues.
 
@@ -3427,8 +3447,9 @@ asked to review first, a proposed return date or a merge. Check the survivor
 and linked work before choosing a merge. Any words on a recommendation go
 to the lead as feedback, together with the choice. They authorize no change.
 **Not now** dismisses that suggestion until the facts change. **View
-suggestion** reopens it in chat. **Keep open** puts the thread on hold.
-**Release hold** requests a fresh review. Questions remain available on hold.
+suggestion** reopens it in chat. **Keep open** pauses routine review.
+The next accepted message or ordinary question answer resumes it. Questions
+remain available and the list keeps showing the usual preview.
 
 The scoped Web bridge sends one `thread_ledger.thread.review.answer` with
 the observed revision and a stable request ID. A changed thread requires a

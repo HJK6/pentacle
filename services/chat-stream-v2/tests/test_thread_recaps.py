@@ -25,7 +25,10 @@ PROGRESS = {"kind": "progress", "result": "The trail map will use large labels."
 LEAD = (
     "Check the request and decisions. Has every message from the operator been addressed? "
     "Are all questions answered and promises delivered or handed off with dates? "
-    "If yes and no discussion remains, file decisions and lane work. Send the desk the closing list privately.\n\n"
+    "As thread lead, record the next step and owner or ask the outstanding question. When discussion ends, "
+    "answer every message, file decisions and hand off work and dated promises. Use agent-orch thread-ledger thread update THREAD_ID --key KEY to save a "
+    "progress outcome with the latest operator input as source and done: true. This asks the desk to review closure while work continues. "
+    "Send the desk the closing list privately.\n\n"
     "Otherwise record what remains, who acts next and by when or on what dependency. "
     "Use a question card for any decision the operator owes. Link the full current plan for approval. "
     "Keep builds, QA and releases in the lane."
@@ -123,15 +126,15 @@ async def test_processed_card_resets_quiet_time_without_exposing_card_contents(t
         assert await lead_messages(h) == pings
 
 
-async def test_hold_blocks_even_a_real_unclassified_turn(tmp_path):
+async def test_new_operator_message_ends_hold_and_permits_one_reminder(tmp_path):
     async with live(tmp_path, preview=False) as h:
         await reviewed(h, h.desk, keep_open=True)
         await input_source(h, "blocked", "Revise the map.")
         await answered(h)
         await turn(h, "Work on the question")
         await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
-        assert not await lead_messages(h)
-        assert "hold" in (await show(h))["rolling"]
+        assert len(await lead_messages(h)) == 1
+        assert "hold" not in (await show(h)).get("rolling", {})
         assert not h.phones.sent
 
 
@@ -291,3 +294,76 @@ async def test_visible_final_keeps_quiet_boundary_after_lead_clears(tmp_path):
         await events.drain(h.ledger, due + QUIET)
         assert not await review_notices(h) and await h.store.read_feature(lambda c: staffing.open_task(c, h.thread))
         assert not await lead_messages(h) and not h.phones.sent
+
+
+@pytest.mark.parametrize("covered", ["none", "question", "progress"])
+async def test_five_classified_messages_get_one_idle_check_for_the_whole_exchange(tmp_path, covered):
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        group = [await input_source(h, f"burst-{i}", "Another detail") for i in range(5)]
+        await answered(h)
+        await update(h, "burst", [dict(kind="mark", source=msg, classification="query") for msg in group])
+        if covered == "question":
+            h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+                "question_id": "burst", "dedup_key": "burst", "producer_stream_id": h.source[0],
+                "producer_session_generation": h.source[1], "title": "Which size?", "body": "Pick a size",
+                "response_mode": "free_text"})
+        if covered == "progress":
+            await update(h, "plan", [dict(PROGRESS, source=group[-1])])
+        await turn(h, "Addressed the group")
+        await turn(h, "Follow-up")
+        assert len(await lead_messages(h)) == int(covered == "none")
+
+
+async def test_hold_does_not_suppress_an_owed_reply_reminder(tmp_path):
+    async with live(tmp_path, preview=False) as h:
+        await input_source(h, "awaiting", "Need an answer")
+        await reviewed(h, h.desk, keep_open=True)
+        await turn(h, "Check the question")
+        assert len(await lead_messages(h)) == 1
+        assert "hold" in (await show(h))["rolling"]
+
+
+async def test_idle_group_extends_before_delivery_and_ignores_unrelated_progress(tmp_path):
+    from thread_status_reminders import notice_current
+
+    async with live(tmp_path, preview=False) as h:
+        old = await decide(h)
+        old.pop("happened_at")
+        for name in ("first", "second"):
+            source = await input_source(h, name)
+            await answered(h)
+            await update(h, name, [dict(kind="mark", source=source, classification="query")])
+            await turn(h, name)
+        rows = await lead_messages(h)
+        active = [r for r in rows if await h.store.submit(lambda c: notice_current(c, h.ledger, r, *h.source))]
+        assert len(active) == 1
+        await update(h, "build", [dict(PROGRESS, source=old, result="More testing")])
+        await turn(h, "Build output")
+        assert len(await lead_messages(h)) == len(rows)
+
+
+async def test_old_question_does_not_hide_new_exchange_or_its_failed_reminder(tmp_path):
+    import thread_remaining
+
+    async with live(tmp_path, preview=False) as h:
+        await decide(h)
+        h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "old", "dedup_key": "old", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Old question", "body": "Choose",
+            "response_mode": "free_text"})
+        new = await input_source(h, "another")
+        await answered(h)
+        await update(h, "another", [dict(kind="mark", source=new, classification="query")])
+        await turn(h, "Another turn")
+        [ping] = await lead_messages(h)
+
+        def fail(conn):
+            with conn:
+                conn.execute("UPDATE v2_outbound_notices SET terminal_at=? WHERE notice_id=?",
+                             (tags.timestamp(), ping["notice_id"]))
+        await h.store.submit(fail)
+        await events.drain(h.ledger, datetime.now(timezone.utc) + QUIET)
+        assert await h.store.submit(lambda c: thread_remaining.required(
+            c, h.ledger, h.thread, h.source[0], "failed", ping["notice_id"]))
+        assert any(row["recipient_stream_id"] != h.source[0] for row in await review_notices(h))
