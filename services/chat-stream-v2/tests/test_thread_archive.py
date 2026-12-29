@@ -191,7 +191,8 @@ def test_an_agent_with_other_work_stays(tmp_path, monkeypatch, duty):
                                 lambda _, stream, generation: (stream, generation) == (SEAT_B, h.gen[SEAT_B]))
         else:
             import assistant_owed
-            monkeypatch.setattr(assistant_owed, "source", lambda *_: {"created_at": "2026-01-01T00:00:00Z"})
+            monkeypatch.setattr(assistant_owed, "source", lambda *_: {
+                "created_at": "2026-01-01T00:00:00Z", "canonical_payload_json": "{}"})
 
             def owe(conn):
                 with conn:
