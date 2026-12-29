@@ -1602,6 +1602,10 @@ class _LaneActivitySnapshot:
                         return False, (), (), "presence"
                     observed = live.get(row["stream_id"])
                     if automatic:
+                        # A dead pane for this generation is conclusive even if its last capture was busy.
+                        if (observed and observed.get("session_generation") == generation
+                                and observed.get("pane_status") == "pane_dead"):
+                            continue
                         from work_activity import observed_work
                         busy = observed_work(row, observed, now, max_age)
                         if busy is None:

@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -119,6 +120,17 @@ async def spawn_controller():
         store.stop()
 
 
+def assert_codex_guard(command, python, tools):
+    args = shlex.split(shlex.split(command)[-1])
+    assert [arg for arg in args if arg.startswith("PENTACLE_HOOK_PYTHON=")] == [f"PENTACLE_HOOK_PYTHON={python}"]
+    assert [arg for arg in args if arg.startswith("PENTACLE_HOOK_DIR=")] == [f"PENTACLE_HOOK_DIR={tools}"]
+    hooks = tomllib.loads("\n".join(arg for arg in args if arg.startswith("hooks.")))["hooks"]
+    guard, = (entry for entry in hooks["PreToolUse"] if entry["matcher"] == "^Bash$")
+    hook, = guard["hooks"]
+    assert '"$PENTACLE_HOOK_DIR/search_root_guard.py"' in hook["command"]
+    assert 'exec "$PENTACLE_HOOK_PYTHON" -I "$guard"' in hook["command"]
+
+
 def test_each_start_takes_the_entry_of_the_seats_own_machine():
     async def run():
         async with spawn_controller() as (runtime, start):
@@ -140,19 +152,23 @@ def test_each_start_takes_the_entry_of_the_seats_own_machine():
                     assert seat_hook(command) == f"test -f {guard} && test -r {guard} && exec /host-b/python -I {guard}"
                 # A seat that moves back to the daemon's machine has the daemon's script again.
                 assert seat_hook(await start("host-a")) == own
-                assert "search_root_guard" not in await start("host-b", "codex")
+                assert_codex_guard(await start("host-b", "codex"), "/host-b/python", f"/host-b/{release}/tools")
 
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("executors", [None, [], "broken"])
-def test_unusable_executors_leave_every_start_as_it_was(executors):
+def test_unusable_executors_leave_every_start_as_it_was(executors, monkeypatch):
     async def run():
         async with spawn_controller() as (runtime, start):
-            own = seat_hook(await start("host-a"))
+            monkeypatch.setattr(launch.uuid, "uuid4", lambda: "fixture-session")
+            claude = await start("host-b")
+            codex = await start("host-b", "codex")
+            assert seat_hook(claude) == seat_hook(await start("host-a"))
+            assert_codex_guard(codex, sys.executable, GUARD.parent)
             runtime.policy["executors"] = executors
-            assert seat_hook(await start("host-b")) == own
-            assert "search_root_guard" not in await start("host-b", "codex")
+            assert await start("host-b") == claude
+            assert await start("host-b", "codex") == codex
 
     asyncio.run(run())
 
