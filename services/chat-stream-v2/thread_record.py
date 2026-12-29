@@ -1,6 +1,6 @@
 """Thread-owned operator requests. The composite route is also the durable work item."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 
 from retention import history_query
@@ -194,6 +194,13 @@ def advertise(conn, ledger, current, auth):
     except ValueError:
         return
     current.update(append_protocol=PROTOCOL, append_target=None, media_protocol=MEDIA_PROTOCOL)
+    videos = getattr(ledger.server, "chat_videos", None)
+    if current["state"] == "open" and videos and videos.operator.enabled:
+        from sessions import VerbError
+        try:
+            current["operator_video_target"] = videos.operator.thread_target(conn, current["thread_id"])[2]
+        except (ValueError, VerbError):
+            pass
 
 
 @dataclass(frozen=True)
@@ -215,6 +222,10 @@ class Destination(composite.ThreadSource):
             raise ValueError(composite.CONFLICT)
         registry.require_enabled(conn)
         self.require_sources(conn)
+        if self.auth.get("video_sender"):
+            media = self.ledger.server.chat_videos.operator
+            if self.auth.get("operator_video_target") != media.thread_target(conn, self.identity)[2]:
+                raise ValueError("thread_revision_conflict")
         prior = composite.route(conn, key)
         if prior:
             composite._bound(prior, actor, self.identity)
@@ -267,10 +278,10 @@ def _fields(args, *fields):
     return composite._identity(args), thread_direct._key(args.get("request_id"))
 
 
-def text(value):
+def text(value, *, video_caption=False):
     from server import WS_MAX_SIZE
 
-    value = thread_direct._input(value)
+    value = thread_direct._input(value, video_caption=video_caption)
     try:
         size = len(value.encode("utf-8"))
     except UnicodeEncodeError as exc:
@@ -289,7 +300,23 @@ async def submission(ledger, args, auth):
         if "attachments" in args:
             if "voice" in args or not args["attachments"]:
                 raise invalid
-            attachments = await ledger.server._validate_assistant_input_attachments(args["attachments"])
+            import operator_videos
+            if operator_videos.video(args["attachments"]):
+                if not auth.get("new_media_append") or not auth.get("operator_video_target"):
+                    operator_videos.reject("chat_video_other_chat")
+                videos = ledger.server.chat_videos
+                if not videos:
+                    operator_videos.reject(operator_videos.DISABLED)
+                media = videos.operator
+                sender = media.sender(auth, auth.get("video_socket"))
+                attachments = await media.resolve(args["attachments"], sender)
+                target, _, pin = await videos.store.read_feature(
+                    lambda conn: media.thread_target(conn, args["thread_id"]))
+                if pin != auth["operator_video_target"]:
+                    raise ValueError("thread_revision_conflict")
+                auth["video_sender"] = replace(sender, receiver_target=await media.require_receiver(target))
+            else:
+                attachments = await ledger.server._validate_assistant_input_attachments(args["attachments"])
         else:
             voice = args["voice"]
             if not isinstance(voice, dict) or set(voice) != {"duration_s"}:
@@ -300,7 +327,7 @@ async def submission(ledger, args, auth):
             meta = {"voice": {"duration_s": seconds}}
     body = args.get("input")
     if not attachments or body != "":
-        body = text(body)
+        body = text(body, video_caption=bool(attachments and auth.get("video_sender")))
     return dict(body=body, attachments=attachments, meta=meta)
 
 
@@ -314,6 +341,10 @@ def media(conn, saved, *, operator_view=False, receipt_meta=None):
             images = [dict(item, filename=name) if name else item
                       for item, name in zip(images, staged_names(images))]
         result["attachments"] = images
+        if operator_view and saved["delivery_state"] == "failed" and saved["error_code"] == "dropped":
+            from operator_videos import video
+            if video(images):
+                result["delivery"] = "not_delivered"
     else:
         if receipt_meta is None:
             receipt = conn.execute(f"""SELECT meta_json FROM {tags.RECEIPT_TABLE}
@@ -330,7 +361,8 @@ async def admit(ledger, args, auth):
         import thread_closed
         return await thread_closed.admit(ledger, args, auth)
     actor = thread_direct.operator(auth)
-    identity, key = _fields(args, "input", "attachments", "voice")
+    identity, key = _fields(args, "input", "attachments", "voice", "operator_video_target")
+    auth = dict(auth, new_media_append=True, operator_video_target=args.get("operator_video_target"))
     destination = Destination(ledger, identity, key, auth)
     record = await destination.save(actor, auth=auth, **await submission(ledger, args, auth))
     return {"thread_id": identity, "request_id": key, **_response(record)}

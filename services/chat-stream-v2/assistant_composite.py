@@ -1155,6 +1155,7 @@ class AssistantComposite:
             home_ledger=self.thread_ledger if msg.get("thread_home_v2") is True else None,
             body=body,
             attachments=attachments,
+            **({"video_sender": msg["_video_sender"]} if msg.get("_video_sender") else {}),
             meta=msg.get("meta"),
             reply_to_message_id=_optional_id(msg.get("reply_to_message_id")),
             reply_to_question_id=_optional_id(msg.get("reply_to_question_id")),
@@ -1622,6 +1623,9 @@ class AssistantComposite:
         if isinstance(admission, dict) and admission.get("admission_mode") == "direct_primary":
             # This lock serializes route resolution with rebind. The store's
             # BEGIN IMMEDIATE commits each resolved route or new pin in order.
+            from operator_videos import video
+            from sessions import VerbError
+            film = video(json.loads(route.get("attachments_json") or "[]"))
             pending_direct: dict[str, Any] | None = None
             async with self._binding_lock:
                 if not self.config.direct_primary:
@@ -1661,6 +1665,16 @@ class AssistantComposite:
                     host, _, session_name = guard["stream_id"].partition(":")
                     decision = {"holder": await self.store.fetch_session(host, session_name)}
                     origin = admission.get("direct_binding_origin")
+                    if film:
+                        videos = getattr(self.store, "chat_videos", None)
+                        if not videos or origin != guard:
+                            await finish_predispatch("routing_failed", "attachment_unavailable")
+                            return
+                        try:
+                            await videos.operator.pending_home(route, guard)
+                        except VerbError as exc:
+                            await finish_predispatch("routing_failed", exc.code)
+                            return
                     continuation = None
                     if origin:
                         lookup = getattr(self.store, "transfer_successor", None)
@@ -1705,7 +1719,7 @@ class AssistantComposite:
                     dispatch_id = "assistant-direct-" + uuid.uuid4().hex
                     voice_answers = await self._voice_answers_for(route)
                     # Question and voice answers never join a batch.
-                    batchable = voice_answers is None and not route.get("reply_to_question_id")
+                    batchable = not film and voice_answers is None and not route.get("reply_to_question_id")
 
                     strict_publication = (await self.store.strict_publication_state(self.config.stream_id))["enabled"]
                     reminder_ref = await self.owed.reminder_for(str(route.get("input_identity") or ""))
@@ -1746,6 +1760,9 @@ class AssistantComposite:
                     if updated is not None:
                         pending_direct = updated
                 except _DirectTargetUnbound as exc:
+                    if film:
+                        await finish_predispatch("routing_failed", "attachment_unavailable")
+                        return
                     # The bound pane is dead/preserved-dead (awaiting the recovery
                     # owner's rebind).  Re-queue this input unchanged (lease
                     # cleared) so it replays IN ORDER to the live successor, then
@@ -2168,6 +2185,14 @@ class AssistantComposite:
         try:
             result = await self.dispatch(dict(route))
         except Exception as exc:  # physical boundary is ambiguous
+            from operator_videos import video
+            from sessions import VerbError
+            if (isinstance(exc, VerbError) and video(json.loads(route.get("attachments_json") or "[]"))
+                    and exc.code in {"operator_videos_disabled", "operator_video_sender_unverified",
+                                     "attachment_unavailable", "operator_video_receiver_unavailable",
+                                     "stale_session_generation", "chat_video_other_chat"}):
+                await receipt("failed", exc.code)
+                return
             await receipt("uncertain", f"dispatch_exception:{type(exc).__name__}")
             return
         delivery = str(

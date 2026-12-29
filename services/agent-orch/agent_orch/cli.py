@@ -7231,6 +7231,13 @@ def build_parser() -> argparse.ArgumentParser:
     send_file_parser.add_argument("--timeout", type=float, default=30.0)
     send_file_parser.set_defaults(func=send_file)
 
+    from .fetch_attachments import run as fetch_attachments
+    fetch_parser = subparsers.add_parser("fetch-attachments", help="Retrieve a message's files on this seat")
+    fetch_action = fetch_parser.add_mutually_exclusive_group(required=True)
+    fetch_action.add_argument("locator", nargs="?", help="Message locator from the attachment instruction")
+    fetch_action.add_argument("--release-proof", action="store_true", help="Check this host's active receiver release")
+    fetch_parser.set_defaults(func=fetch_attachments)
+
     send_image_parser = subparsers.add_parser(
         "send-image",
         description=(

@@ -888,7 +888,11 @@ from its tracks when it has to be, and stored under its own id. Each setting has
 | `PENTACLE_CHAT_VIDEO_PREPARE_SECONDS` | 120 | time limit of one preparation |
 | `PENTACLE_CHAT_VIDEO_FFMPEG`, `PENTACLE_CHAT_VIDEO_FFPROBE` | from `PATH` | the tools; without both, no new film is taken |
 
-Only verified agents can upload. Completed films and their stills have no expiry, including films
+Verified agents can upload when the service takes new films. To enable operator sending, install and
+verify the receiving command on each eligible host. Follow the
+[operator video setup](../../docs/chat_protocol.md#sending-from-the-operator) for host and sender settings.
+
+Completed films and their stills have no expiry, including films
 that have not been posted. The service removes temporary files from interrupted uploads and
 failed preparations. It never modifies the sender's original. When storage is unavailable the
 player shows "Not available right now". The regular storage notice runs with retention.

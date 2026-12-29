@@ -58,3 +58,17 @@ export function chatVideoDurationLabel(durationMs: number): string {
 export function chatVideoSizeLabel(bytes: number): string {
   return `${Math.max(1, Math.ceil(bytes / 1_000_000))} MB`;
 }
+
+/** Include malformed video references in the guarded path, never the image fallback. */
+export function hasChatVideo(attachments: readonly ChatAttachment[] | undefined): boolean {
+  return Array.isArray(attachments) && attachments.some(item =>
+    item?.mime === 'video/mp4' || (typeof item?.upload_id === 'string' && item.upload_id.startsWith('vid-')));
+}
+
+export function sameChatVideo(left?: readonly ChatAttachment[], right?: readonly ChatAttachment[]): boolean {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== 1 || right.length !== 1) return false;
+  const a = left[0], b = right[0];
+  return a?.mime === 'video/mp4' && b?.mime === a.mime && typeof a.key === 'string' && SHA256.test(a.key)
+    && typeof a.upload_id === 'string' && VIDEO_ID.test(a.upload_id)
+    && b.key === a.key && b.upload_id === a.upload_id;
+}

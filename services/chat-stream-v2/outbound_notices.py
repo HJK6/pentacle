@@ -612,6 +612,10 @@ class OutboundNoticeQueue:
         tracking = kind == "work_item_tracking" or resolved_notice(row, metadata)
         work_notice = False
         if kind == "thread_delivery":
+            # A subsequent filing cannot turn a private home film into files for another lead.
+            if any(item.get("mime") == "video/mp4" for item in metadata.get("attachments") or ()):
+                await self._terminal(row, "attachment_unavailable", "video belongs to the original recipient")
+                return "terminal"
             import thread_work_notice
             work_notice = thread_work_notice.owns(row["notice_id"])
             if work_notice and (not self.thread_ledger or not self.thread_ledger.available
@@ -779,6 +783,8 @@ class OutboundNoticeQueue:
                     or kind == "thread_delivery" and metadata.get("delivery_path") == "thread_lead"):
                 from thread_reply_duty import check_notice
                 message["_thread_work_check"] = partial(check_notice, self.owner)
+            if kind == "thread_delivery" and metadata.get("delivery_path") == "operator_attachment":
+                message["_operator_video_owner"] = self.owner
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,_pool_notice_kind=kind)
@@ -936,6 +942,8 @@ class OutboundNoticeQueue:
                     # Small in-process test transports and older adapters expose
                     # only the established tell seam. Production Comms always has
                     # deliver_outbound_notice, which is where marker scans live.
+                    if "_operator_video_owner" in message:
+                        raise RuntimeError("video delivery requires receipt reconciliation")
                     reply = await self.comms.tell(message)
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             if desk_copy:
@@ -963,6 +971,14 @@ class OutboundNoticeQueue:
             if refusal:
                 return await self._retry(row, code or "promise_input_pending", "verify current desk and original receipt",
                                          proof_pending=True)
+            if metadata.get("delivery_path") == "operator_attachment" and code in {
+                "operator_videos_disabled", "operator_video_receiver_unavailable",
+            }:
+                await self._terminal(row, code, "check the receiver installation before resending")
+                return "terminal"
+            if metadata.get("delivery_path") == "operator_attachment" and code == "thread_reply_superseded":
+                await self._terminal(row, code, "attachment recipient is no longer authorized")
+                return "terminal"
             if reminder and code == "assistant_owed_stale":
                 await self._terminal(row, code, "select the current handler and revision", failure_code=code)
                 return "terminal"

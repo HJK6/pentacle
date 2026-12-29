@@ -2661,6 +2661,7 @@ class _RoutingStoreMixin:
         expected_origin_generation: str | None = None,
         outbound_operation_id: str | None = None,
         operator_admission: Callable[[], str | None] | None = None,
+        video_sender=None,
         home_ledger=None,
         destination=None,
         open_thread=None,
@@ -2754,7 +2755,8 @@ class _RoutingStoreMixin:
             receipt_id = original_receipt or "assistant-receipt-" + hashlib.sha256(
                 (stream_id + "\x00" + input_identity + "\x00" + input_request_id).encode("utf-8"),
             ).hexdigest()[:32]
-            kind = ("image_and_text" if attachments and body else
+            kind = ("video_and_text" if video(attachments) and body else
+                    "image_and_text" if attachments and body else
                     "attachment_only" if attachments else "text")
             conn.execute(
                 """INSERT INTO v2_send_receipts (
@@ -2767,6 +2769,15 @@ class _RoutingStoreMixin:
                  stamp, actor_stream_id, 1, json.dumps({"assistant_composite": True, **(voice_meta if frozen_meta is None else frozen_meta)}, sort_keys=True)),
             )
             return receipt_id
+
+        def media(conn, replay):
+            if not attachments or self.chat_videos is None:
+                return
+            sender = video_sender
+            if destination is not None:
+                sender = getattr(destination, "auth", {}).get("video_sender")
+            self.chat_videos.operator.composite(conn, sender, stream_id, input_identity, input_request_id,
+                                                body, attachments, destination, direct_binding, replay=replay)
 
         def _claim_scoped_request(conn: sqlite3.Connection) -> None:
             if scoped_credential_id is None:
@@ -2832,6 +2843,7 @@ class _RoutingStoreMixin:
                     if record["payload_digest"] != digest:
                         raise ValueError("assistant_input_idempotency_conflict")
                     operator_origin()
+                    media(conn, True)
                     prior_payload = json.loads(record["route_json"] or "{}")
                     if prior_payload.get("home_report_submit") != home_report:
                         raise ValueError("assistant_input_idempotency_conflict")
@@ -2998,6 +3010,7 @@ class _RoutingStoreMixin:
                     thread_tags.add_tags(conn, thread_tags.operator_entry(row),
                                          [("thread", admission_payload["home_thread_id"])],
                                          origin="admission", actor=actor_stream_id)
+                media(conn, False)
                 row["event"] = event | {"daemon_seq": event_id}
                 row["receipt_id"] = receipt_id
                 row["duplicate"] = False
@@ -3016,6 +3029,11 @@ class _RoutingStoreMixin:
                     log.debug("Home start committed during loop shutdown")
             return row
 
+        from operator_videos import video
+        if video(attachments):
+            if self.chat_videos is None:
+                raise ValueError("operator_videos_disabled")
+            return await self.chat_videos.write(_op)
         return await self.commit_attachment_input(attachments, _op)
 
     async def pending_assistant_home_answers(self, stream_id: str) -> list[tuple[str, str]]:
@@ -5055,6 +5073,9 @@ class _RoutingStoreMixin:
                 if row["kind"] == "thread_delivery":
                     from thread_work_notice import record_stop
                     record_stop(conn, row, terminal_transport_code)
+                    if notice_id.startswith("attachment-delivery:"):
+                        from operator_videos import fail_thread_video
+                        fail_thread_video(conn, notice_id)
                 if adverse_terminal(row["kind"], reason, terminal_transport_code, notice_id=row["notice_id"]):
                     enqueue_delivery_outcome_conn(conn, row, reason[:400])
                 return True

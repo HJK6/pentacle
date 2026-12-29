@@ -3139,6 +3139,13 @@ class Server:
             return [self._auth_error_frame(verb, request_id, "system_producer_payload_invalid")]
         if websocket is not None:
             dispatch_msg["_auth_context"] = await self._auth_context(websocket, msg)
+            if (verb in {"send", "thread_ledger.thread.append.v2"} and msg.get("attachments")
+                    or verb.startswith("chat_video.")):
+                # The trusted host adds the viewer after browser RPC validation.
+                viewer = dispatch_msg.pop("video_viewer", None)
+                if viewer is not None:
+                    dispatch_msg["_auth_context"]["video_viewer"] = viewer
+                dispatch_msg["_auth_context"]["video_socket"] = websocket
             if self._rejected_rpc(websocket, verb):
                 self._diag_auth_failure(websocket, "authentication_required")
                 return [self._auth_error_frame(verb, request_id, "authentication_required")]
@@ -3327,7 +3334,8 @@ class Server:
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
                 "upload_prompt_blob_init", "upload_prompt_blob_chunk",
-                *(f"chat_video.{action}" for action in ("begin", "append", "finish", "get", "cancel")),
+                *(f"chat_video.{action}" for action in ("begin", "append", "finish", "get", "cancel", "limits")),
+                "chat_attachment.open", "chat_attachment.read", "chat_attachment.complete",
                 # Bind both steps to the signing phone connection.
                 "secret.reveal_open", "secret.reveal",
             }:
@@ -4974,6 +4982,8 @@ class Server:
                     and websocket not in self._client_authenticated_streams
                 ) else {}),
                 **({"assistant_composite_v1": True} if self._any_composite_enabled() else {}),
+                **({"operator_videos_v1": True} if self.chat_videos is not None
+                   and self.chat_videos.operator.offered(msg, snapshot=True) else {}),
                 **({"chat_videos_v1": True} if self.chat_videos is not None and self.chat_videos.takes_films else {}),
                 **({operator_documents.ABILITY: True} if operator_documents.enabled()
                    and operator_documents.plain_operator(msg.get("_auth_context")) else {}),
@@ -5889,6 +5899,19 @@ class Server:
             raise VerbError("thread_direct_unauthorized", "Use the direct thread input operation")
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         composite = self._composite_for(stream_id)
+        if self.chat_videos and self.chat_videos.operator.video(msg.get("attachments")):
+            if (desk_dispatch or msg.get("meta") or msg.get("sanitize") or not msg.get("request_id")
+                    or msg.get("from_stream_id") or msg.get("actor_stream_id") or msg.get("urgent")
+                    or not isinstance(msg.get("message", msg.get("text", "")), str)
+                    or not str(msg.get("msg_id" if composite else "optimistic_id") or "").strip()
+                    or not self.chat_videos.sends_to(stream_id)
+                    or composite is not None and (not composite.config.direct_primary or composite is not self.assistant_composite)):
+                raise VerbError("chat_video_other_chat", "A video cannot be sent to this chat.")
+            sender = self.chat_videos.operator.sender(auth, auth.get("video_socket"))
+            items = await self.chat_videos.operator.resolve(msg["attachments"], sender)
+            target = (await composite.binding()).get("stream_id") if composite else stream_id
+            checked = await self.chat_videos.operator.require_receiver(target or "")
+            msg = dict(msg, attachments=items, _video_sender=replace(sender, receiver_target=checked))
         if composite is not None:
             if expected_chat is not None:
                 raise VerbError("thread_chat_stale", "The assistant is no thread's Chat", phase="not_started")
@@ -5935,7 +5958,8 @@ class Server:
             admission = (operator_admission if composite is self.assistant_composite
                          and (literal is None or isinstance(literal, str)) else None)
             try:
-                attachments = await self._existing_composite_documents(composite, msg)
+                attachments = (msg["attachments"] if msg.get("_video_sender") else
+                               await self._existing_composite_documents(composite, msg))
                 if attachments is None:
                     attachments = await self._validate_assistant_input_attachments(
                         msg.get("attachments"), document_auth=auth)
@@ -5967,7 +5991,7 @@ class Server:
         # A scoped client may send ONLY to its own scope stream (the composite).
         if auth.get("scoped_principal"):
             raise VerbError(SCOPE_DENIED_CODE, "scoped client may send only to its own stream")
-        if self.lane_rulings is not None:
+        if self.lane_rulings is not None and not msg.get("_video_sender"):
             try:
                 pending = await self.lane_rulings.request_send(msg, target=stream_id)
             except ValueError as exc:

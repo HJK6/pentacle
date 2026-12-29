@@ -36,6 +36,7 @@ from chat_video_types import (
 )
 from sessions import VerbError
 from store_attachments import auth_fingerprint
+import operator_videos
 
 log = logging.getLogger("chat_streamd_v2.chat_videos")
 
@@ -96,6 +97,8 @@ def attachment(row: dict, publisher: dict | None = None) -> dict:
         "still": {"key": row["still_sha256"], "mime": "image/jpeg", "bytes": row["still_bytes"],
                   "width": row["still_width"], "height": row["still_height"]},
     }
+    if row["auth_kind"] == "operator":
+        del result["uploader"]
     if publisher is not None:
         result["publisher"] = publisher
     return result
@@ -115,6 +118,7 @@ class _Upload:
     size: int
     request_key: str
     path: Any
+    sender: Any = None
     offset: int = 0
     hasher: Any = field(default_factory=hashlib.sha256)
     state: str = "receiving"
@@ -144,6 +148,7 @@ class ChatVideos:
         self.sends_to = sends_to
         self.tell_desk = tell_desk
         self.broadcast = broadcast
+        self.operator = operator_videos.OperatorVideos(self)
         self._uploads: dict[str, _Upload] = {}
         self._storing: set[str] = set()
         self._one = asyncio.Lock()
@@ -159,6 +164,7 @@ class ChatVideos:
     async def start(self) -> None:
         def create(conn):
             conn.execute(DDL)
+            conn.execute(operator_videos.DDL)
             conn.commit()
         await self.write(create)
 
@@ -182,6 +188,7 @@ class ChatVideos:
 
     def wire_handlers(self) -> dict[str, Callable[[dict], Awaitable[dict]]]:
         return {
+            **{"chat_attachment." + action: self.operator.pull for action in ("open", "read", "complete")},
             "chat_video.begin": self._on_begin,
             "chat_video.append": self._on_append,
             "chat_video.finish": self._on_finish,
@@ -193,24 +200,29 @@ class ChatVideos:
         }
 
     async def _on_limits(self, msg: dict) -> dict:
-        upload = self.takes_films and self._uploader(msg)["auth_kind"] == "seat"
+        upload = self.takes_films and ((msg.get("_auth_context") or {}).get("token_verified") is True
+                                       or self.operator.offered(msg))
         if upload and self.settings.requires_desk:
             try:
                 await self._check_room(still_bytes=2 + PREPARATION_OVERHEAD)
             except VerbError:
                 upload = False
-        return {"type": "chat_video.limits.ok", "request_id": msg.get("request_id"),
-                "upload": upload, "max_bytes": self.settings.max_bytes}
+        reply = {"type": "chat_video.limits.ok", "request_id": msg.get("request_id"),
+                 "max_bytes": self.settings.max_bytes}
+        if "recipient" in msg:
+            upload = reply["receiver_ready"] = bool(upload and await self.operator.receiver_ready(msg))
+        return dict(reply, upload=upload)
 
     # -- upload ------------------------------------------------------------
 
     async def _on_begin(self, msg: dict) -> dict:
         await self._await_ready()
-        if not self.takes_films:
+        auth = msg.get("_auth_context") or {}
+        if not self.takes_films and auth.get("token_verified"):
             raise refusal("chat_video_off", SWITCHED_OFF)
-        identity = self._uploader(msg)
-        if identity["auth_kind"] != "seat":
-            raise refusal("chat_video_off", SWITCHED_OFF)
+        sender = (self.operator.sender(auth, msg.get("_client_websocket"))
+                  if auth.get("operator_authenticated") and not auth.get("token_verified") else None)
+        identity = sender.uploader() if sender else self._uploader(msg)
         try:
             filename = video_filename(msg.get("name"))
         except AttachmentError as exc:
@@ -239,12 +251,12 @@ class ChatVideos:
         video_id = "vid-" + uuid.uuid4().hex
         self._uploads[video_id] = _Upload(
             video_id, msg.get("_client_websocket"), identity, filename, size, request_key or video_id,
-            self.place.scratch / f"{video_id}.upload")
+            self.place.scratch / f"{video_id}.upload", sender=sender)
         return {"type": "chat_video.begin.ok", "request_id": msg.get("request_id"),
                 "video_id": video_id, "state": "receiving", "next_offset": 0}
 
     async def _on_append(self, msg: dict) -> dict:
-        up = self._own(msg)
+        up = await self._own(msg)
         async with up.lock:
             if up.state != "receiving":
                 raise refusal("chat_video_not_receiving", INTERRUPTED)
@@ -276,7 +288,7 @@ class ChatVideos:
                     "video_id": up.video_id, "next_offset": up.offset}
 
     async def _on_finish(self, msg: dict) -> dict:
-        up = self._own(msg)
+        up = await self._own(msg)
         async with up.lock:
             if up.state == "receiving":
                 if up.offset != up.size:
@@ -292,11 +304,11 @@ class ChatVideos:
         await self._await_ready()
         up = self._uploads.get(str(msg.get("video_id") or ""))
         if up is not None and up.owner is msg.get("_client_websocket"):
-            return self._state(msg, up)
+            return self._state(msg, await self._own(msg))
         return self._answer("chat_video.get.ok", msg, await self._visible(msg))
 
     async def _on_cancel(self, msg: dict) -> dict:
-        await self._drop(self._own(msg))
+        await self._drop(await self._own(msg))
         return {"type": "chat_video.cancel.ok", "request_id": msg.get("request_id")}
 
     def _state(self, msg: dict, up: _Upload) -> dict:
@@ -316,6 +328,8 @@ class ChatVideos:
                                                        self._check_room)
                     # The remux can change the size. Check actual free space before committing the still.
                     await self._check_room(prepared=up, still_bytes=len(film.still))
+                    if up.sender:
+                        self.operator.check(up.sender)
                     still = await self.blobs.store_managed(
                         request_id="video-still:" + up.video_id, filename="still.jpg",
                         data=film.still, identity=up.identity)
@@ -359,6 +373,8 @@ class ChatVideos:
         }
 
         def insert(conn):
+            if up.sender:
+                self.operator.check(up.sender)
             with conn:
                 conn.execute(f"INSERT INTO v2_chat_videos({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                              tuple(row.values()))
@@ -397,6 +413,7 @@ class ChatVideos:
                 await self._drop(up)
 
     async def abort_connection(self, owner: Any) -> None:
+        self.operator.connections.pop(owner, None)
         for up in list(self._uploads.values()):
             if up.owner is owner:
                 await self._drop(up)
@@ -428,19 +445,30 @@ class ChatVideos:
 
     # -- who ---------------------------------------------------------------
 
-    @staticmethod
-    def _uploader(msg: dict) -> dict:
+    def _uploader(self, msg: dict) -> dict:
         try:
             identity = verified_uploader(msg.get("_auth_context"))
         except AttachmentError as exc:
             raise refusal(exc.code, "An upload needs a verified sender.") from exc
         if identity["auth_kind"] == "scoped":
             raise refusal("chat_video_other_chat", OTHER_CHAT)
+        if identity["auth_kind"] == "operator":
+            return self.operator.sender(msg["_auth_context"], msg.get("_client_websocket")).uploader()
         return identity
 
-    def _own(self, msg: dict) -> _Upload:
+    async def _own(self, msg: dict) -> _Upload:
         up = self._uploads.get(str(msg.get("video_id") or ""))
-        if up is None or up.owner is not msg.get("_client_websocket") or up.identity != self._uploader(msg):
+        if up and up.sender:
+            if up.owner is not msg.get("_client_websocket"):
+                operator_videos.reject(operator_videos.UNVERIFIED)
+            try:
+                if up.identity != self._uploader(msg):
+                    operator_videos.reject(operator_videos.UNVERIFIED)
+            except VerbError:
+                # Only the owning connection can terminate this upload.
+                await self._drop(up)
+                raise
+        elif up is None or up.owner is not msg.get("_client_websocket") or up.identity != self._uploader(msg):
             raise refusal("chat_video_unknown_upload", INTERRUPTED)
         return up
 
@@ -469,6 +497,10 @@ class ChatVideos:
                and row["seat_stream_id"] is not None and row["seat_stream_id"] == auth.get("stream_id"))
         operator = (auth.get("operator_authenticated") is True and auth.get("token_verified") is not True
                     and not auth.get("scoped_principal") and not auth.get("dot_principal"))
+        if row and row["auth_kind"] == "operator" and row["sent_at"] is None and operator:
+            sender = self.operator.sender(auth, msg.get("_client_websocket") or auth.get("video_socket"))
+            if row["auth_fingerprint"] != auth_fingerprint(sender.uploader()):
+                operator_videos.reject(operator_videos.UNVERIFIED)
         if row is None or not (own or operator):
             raise refusal("chat_video_unknown", "This video does not exist.")
         return row
@@ -530,7 +562,7 @@ class ChatVideos:
         if len(upload_ids) != 1:
             raise refusal("chat_video_one_per_message", "A message carries one video.")
         row = await self.row(upload_ids[0])
-        if row is None or row["state"] != "ready" or uploader is not None and row["seat_stream_id"] != uploader:
+        if row is None or row["auth_kind"] != "seat" or row["state"] != "ready" or uploader is not None and row["seat_stream_id"] != uploader:
             raise ValueError("assistant_publish_attachment_unverified")
         try:
             if await self._place(row).size(row["place_key"]) != row["size_bytes"]:
@@ -544,7 +576,7 @@ class ChatVideos:
         def publish(conn):
             row = conn.execute("SELECT * FROM v2_chat_videos WHERE video_id=? AND state='ready'",
                                (upload_ids[0],)).fetchone() if len(upload_ids) == 1 else None
-            if row is None or [attachment(dict(row), publisher)] != expected:
+            if row is None or row["auth_kind"] != "seat" or [attachment(dict(row), publisher)] != expected:
                 raise ValueError("assistant_publish_attachment_unverified")
             self._mark_sent(conn, row["video_id"])
             try:
