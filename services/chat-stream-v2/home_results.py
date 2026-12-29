@@ -49,7 +49,7 @@ def show(conn, stream, identity, assignment):
     results = []
     for row in rows:
         part = json.loads(row[0])
-        if available(part) and all(part["binding"].get(k) == v for k, v in assignment.items()):
+        if not part.get("service_result") and available(part) and all(part["binding"].get(k) == v for k, v in assignment.items()):
             request = part["request_id"]
             results.append(dict(request_id=request, pending=bool(pending(part)), command=handover.command(request)))
     return results
@@ -94,7 +94,7 @@ def link(conn, ledger, identity, lead, request, stored):
         raise ValueError(UNAVAILABLE)
     data = json.loads(mark["handover_json"])
     part = next((p for p in data["parts"] if p["request_id"] == request and p["thread_id"] == identity), None)
-    if not part or part.get("result_return") or part.get("receipt_id") != claim["receipt_id"]:
+    if not part or part.get("service_result") or part.get("result_return") or part.get("receipt_id") != claim["receipt_id"]:
         raise ValueError(UNAVAILABLE)
     if part["state"] != "answered":
         if part["state"] == "landed" and _awaiting_first(conn, ledger, key, data, part, lead):

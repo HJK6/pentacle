@@ -192,7 +192,7 @@ async def tick(ledger):
 
 
 def owns(identity):
-    return identity.startswith((WORK, HELP))
+    return identity.startswith((WORK, HELP, "home-follow:"))
 
 
 STALE = "thread_work_superseded"
@@ -225,6 +225,9 @@ def check_input(ledger, owner, conn, tell_id, delivery):
     if meta.get("thread_work_prepared") or conn.execute(
             "SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone():
         raise VerbError(MISSING, MISSING, phase="not_started")
+    if tell_id.startswith("home-follow:"):
+        import home_continuation
+        return home_continuation.reserve(conn, ledger, notice, delivery)
     _, stream, key = meta["thread_subject"]
     scan = thread_staffing.Scan(conn, ledger)
     if tell_id.startswith(ASSIGNMENT):

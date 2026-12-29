@@ -9,6 +9,13 @@ from thread_filing import ThreadLedgerFiling
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 
+@pytest.fixture(autouse=True)
+def historical_admissions(monkeypatch):
+    """Before service-owned follow-ups, new parts did not carry the protocol marker."""
+    import home_handover
+    monkeypatch.setattr(home_handover, "NEW_PART", {})
+
+
 async def deliver(h, client, monkeypatch, ongoing=True):
     await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
     install_transcript(h, monkeypatch)

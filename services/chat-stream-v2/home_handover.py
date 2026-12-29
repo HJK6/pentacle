@@ -14,6 +14,7 @@ from retention import RetentionError
 from message_envelopes import HOME_HINT, HOME_WAKE_HINT
 import home_discussion as discussion
 import home_results
+import home_continuation
 import store_routing as routing
 import thread_chat
 import thread_home
@@ -25,6 +26,7 @@ import thread_reply_duty as duty
 import thread_tags as tags
 
 log = logging.getLogger(__name__)
+NEW_PART = {"service_result": True}
 PENDING = "state IN ('forwarding','result_open')"
 INSTRUCTIONS = (
     'In classification_template replace each undecided places:null with your choice for that input. '
@@ -39,7 +41,7 @@ INSTRUCTIONS = (
     'one-step task use [] and inline:"completed". Add issue for defects, idea for suggestions, '
     "both if needed. Keep the relevant lane or goal. Reserve management for running the assistant. "
     'Plain requests to do work need a place even without an issue or idea. Add "ongoing":true '
-    'when a result will follow the first answer. Check home_parts for result_open. '
+    'when a result will follow the first answer. The service follows up. '
     "Never open a discussion manually. The service opens it and delivers the original message. "
     "Answer only inputs left with you."
 )
@@ -170,7 +172,11 @@ def context(conn, stream, key, request=None):
     hint = HOME_HINT if len(parts) == 2 else ""
     part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
     if part.get("ongoing"):
-        hint += result_steps(part["request_id"])
+        if part.get("service_result"):
+            hint += (HOME_WAKE_HINT + "The service will ask you separately for the result. "
+                     "Do not repeat the action or send a second copy.]")
+        else:
+            hint += result_steps(part["request_id"])
     return hint
 
 
@@ -229,7 +235,7 @@ def admit(conn, stream, key, entry):
             request = "home-forward-" + hashlib.sha256(json.dumps([stream, key, identity]).encode()).hexdigest()
         parts.append(dict(thread_id=identity, request_id=request, new=new, state="queued", reason=None,
                           ongoing=entry.get("ongoing", False),
-                          binding=bindings.get(identity)))
+                          binding=bindings.get(identity), **NEW_PART))
     _save(conn, stream, key, dict(source=source, parts=parts))
     conn.execute("UPDATE v2_home_route_marks SET admitted_at=? WHERE stream_id=? AND message_id=?", (now, stream, key))
     duty.project_turn(conn, route)
@@ -494,12 +500,18 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
     # writer lock, but reconcile and publish only this destination.
     selected = data["parts"][index:index + 1]
     home_results.check(conn, ledger, key, dict(data, parts=selected))
+    results = []
+    for part in selected:
+        if part.get("service_result") and home_results.pending(part):
+            result = home_continuation.advance(conn, ledger, key, data, part, now)
+            if result:
+                results.append(result)
     if row["state"] == "result_open":
         if before != json.dumps(data):
             _save(conn, stream, key, data, row["state"])
-        return [], [], []
+        return [], results, [r["event_id"] for r in results]
     landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
-    sends, results = [], []
+    sends = []
     delivery_expired = now >= deadline(row)
     if not active(conn, stream, key):
         withdraw(conn, ledger, key, "route_off")
@@ -524,6 +536,8 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
             continue
         if answer is not None:
             results.append(_publish(conn, ledger, key, data, part, answer[1]))
+            if part.get("service_result") and home_results.pending(part):
+                home_continuation.start(conn, ledger, key, data, part, answer[0], now)
         elif part["state"] == "landed":
             # Native filing validates final event time and sole membership.
             # Check for its committed answer before expiring on a delayed tick.

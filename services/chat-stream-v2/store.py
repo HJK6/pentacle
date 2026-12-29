@@ -6959,7 +6959,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, host: str, session_name: str, payload: dict[str, Any], *,
         request_id: str | None = None, nonce: str | None = None,
         expected_spec_sources=(), prepared_qa=None, lane_admission=None, small_item_spec_id=None,
-        grant_reads=None, resumed_from=None,
+        grant_reads=None, resumed_from=None, on_intent=None,
     ) -> bool:
         """Persist what it would take to finish this spawn's row, BEFORE the
         pane exists. Written to the reservation the spawn already holds."""
@@ -7031,6 +7031,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "UPDATE v2_stream_reservations SET payload=? WHERE host=? AND session_name=?",
                 (json.dumps(prior_intent, separators=(",", ":")), host, session_name),
             )
+            if on_intent and cursor.rowcount == 1 and res.get("payload") is None:
+                on_intent(conn, f"{host}:{session_name}", identity, prior_intent)
             normalization = prior_intent.get("parent_closed_resume_top_level")
             if cursor.rowcount == 1 and isinstance(normalization, dict):
                 # The admission decision and recoverable intent commit together;

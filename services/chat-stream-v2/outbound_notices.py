@@ -946,7 +946,7 @@ class OutboundNoticeQueue:
             reason = str(exc)[:400]
             if code == "report_attempt_stale":
                 return "retry"
-            if never_typed(exc):
+            if never_typed(exc) or (work_notice and code == "home_follow_busy"):
                 await self.store.fail_outbound_notice(
                     row["notice_id"], owner=self._claim_owner(row), error=code, next_attempt_at=time.time() + NOTICE_INTERVAL_S,
                     next_action="wait until the agent takes input again", count_attempt=False)

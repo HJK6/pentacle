@@ -78,6 +78,15 @@ class StartThreads:
     def __init__(self, ledger):
         self.ledger = ledger
 
+    def helper_claim(self, msg, parent):
+        from functools import partial
+        import home_helpers
+
+        auth = msg.get("_auth_context") or {}
+        if (auth.get("stream_id") == parent and auth.get("session_generation")
+                and not msg.get("no_thread_reason")):
+            return partial(home_helpers.bind, self.ledger, parent, auth["session_generation"], msg)
+
     def _commission(self, msg):
         from spawnctl import front_desk_commission
         # A predecessor name alone does not engage the successor launch path.
