@@ -284,7 +284,7 @@ def test_planner_wakes_after_commentary_and_links_one_result(tmp_path, monkeypat
     from agent_orch.cli import main
     from test_codex_setup_opening import normalize
     from test_home_idea_chat import planner
-    from test_thread_home_route import Fenced, OutboundNoticeQueue
+    from test_thread_home_route import OutboundNoticeQueue
     from watch_wake import WatchWake
 
     async def body(h, client):
@@ -338,19 +338,35 @@ def test_planner_wakes_after_commentary_and_links_one_result(tmp_path, monkeypat
         assert "agent-orch wake " in refused["error"]
         guidance = refused["error"].split(": ", 1)[1]
         assert guidance in wire and post in guidance and "progress notes do not count" in guidance
-        assert guidance.index("agent-orch wake ") < guidance.index("end this turn") < guidance.index("--result-for")
         wake = guidance.split("`")[1]
         alarm = (await run(wake))["wake"]
-        assert request in alarm["note"] and alarm["owner_generation"] == item["target_generation"]
-        assert (await run(wake))["wake"]["id"] == alarm["id"]
-        await answer("final_answer", "I will prepare the itinerary.")
-        transport = Fenced(h.store)
-        queue = OutboundNoticeQueue(h.store, transport)
+        assert alarm["owner_generation"] == item["target_generation"]
+        # The first alarm arrives while this turn is still busy. Use the real
+        # notice queue and delivery proof, then rearm just before ending it.
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda stream: stream == target)
+        queue = OutboundNoticeQueue(h.store, h.comms)
         watcher = WatchWake(h.store, h.sessions, queue, clock=lambda: alarm["due_at"])
-        for _ in range(2):
+
+        async def fire(expected):
             await watcher.wake_tick()
             await queue.drain_once(force=True)
-        assert [to for to, text in transport.pasted if alarm["note"] in text] == [target]
+            await watcher.wake_tick()
+            await queue.drain_once(force=True)
+            assert sum(alarm["note"] in text for _, text in h.tmux.inputs[1:]) == expected
+            await ThreadLedgerFiling(h.ledger).tick()
+            await pump(h)
+
+        await fire(1)
+        assert not (await run("agent-orch thread-ledger thread show mine --json")).get("home_results")
+        previous = alarm
+        alarm = (await run(wake))["wake"]
+        assert alarm["state"] == "active" and alarm["id"] != previous["id"]
+        assert alarm["due_at"] - alarm["registered_at"] == 60
+        assert "thread show mine" in alarm["note"] and "another wake" in alarm["note"]
+        assert guidance.index("prepare your first final answer") < guidance.index("last action") < guidance.index(wake)
+        assert "--request-id" not in wake and 'run `' + post + '` once' in guidance
+        await answer("final_answer", "I will prepare the itinerary.")
+        await fire(2)
         shown = await run("agent-orch thread-ledger thread show mine --json")
         entry, = shown["home_results"]
         assert entry["pending"] and entry["command"] == post
@@ -361,6 +377,16 @@ def test_planner_wakes_after_commentary_and_links_one_result(tmp_path, monkeypat
         events = await history(client, include_thread_origins=True)
         assert [e["text"] for e in events if e.get("reply_to_message_id") == "plan"] == [
             "I will prepare the itinerary.", "Finished"]
+        # The operator can also read the native stream, including notice rows.
+        stream = await history(client, stream_id=target)
+        wakes = [e["text"] for e in stream if "Timed wake:" in e.get("text", "")]
+        assert len(wakes) == 2 and all(alarm["note"] in text and request not in text for text in wakes)
+        timeline = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
+        page = await client.rpc("thread_ledger.thread.show", thread_id=item["thread_id"])
+        assert timeline["entries"] and page["type"] == "thread_ledger.thread.show.ok"
+        public = json.dumps([events, stream, timeline, page])
+        for private in ("agent-orch wake", "agent-orch thread-ledger", "--result-for", "home_result_unavailable"):
+            assert private not in public
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -395,12 +421,13 @@ def test_early_guidance_requires_live_exact_delivery(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_both_result_hints_are_private():
+def test_result_hints_are_private():
     from message_envelopes import has_home_hint
     from store import _private_provider_spans
 
     for hint in ("\n[Service: after your first answer, set RESULT to your finished work and run ",
-                 "\n[Service: first set a wake to continue "):
+                 "\n[Service: first set a wake to continue ",
+                 "\n[Service: prepare your first final answer. "):
         note = hint + "example.]"
         assert has_home_hint("User words" + note)
         assert note.strip() in _private_provider_spans(["User words" + note])

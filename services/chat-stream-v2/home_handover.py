@@ -153,11 +153,15 @@ def command(request):
 
 
 def result_steps(request):
-    wake = (f"agent-orch wake --in 30s --request-id continue-{request} "
-            f"--note 'Continue {request}. Check agent-orch thread-ledger thread show mine for the result command'")
-    return (f"{HOME_WAKE_HINT}the work. Run `{wake}`. Then end this turn with your first final answer. "
-            "Commentary and progress notes do not count. On the next turn, finish the work, "
-            f"set RESULT to your finished work and run `{command(request)}` once.]")
+    post = command(request)
+    wake = ("agent-orch wake --in 60s --note 'Finish the work and use thread show mine when ready. "
+            "If you have not sent your first answer yet, set another wake just before ending "
+            "this turn with that answer'")
+    return (f"{HOME_WAKE_HINT}Commentary and progress notes do not count. "
+            f"As your last action immediately before you end this turn, run `{wake}`. "
+            "If the wake fires early, run that wake command again. End this turn with your first final answer. "
+            f"On the next turn, finish the work, set RESULT and run `{post}` once. "
+            "Recover with agent-orch thread-ledger thread show mine.]")
 
 
 def context(conn, stream, key, request=None):
