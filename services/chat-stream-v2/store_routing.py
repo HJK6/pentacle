@@ -2963,6 +2963,47 @@ class _RoutingStoreMixin:
                                  (stamp, stream_id, question_id))
         await self.submit(_op)
 
+    @staticmethod
+    def _requeue_desk_choice(conn, route_id, generation, target, dispatch_id, stamp):
+        # Keep the original operator admission and binding provenance. The old
+        # dispatch has a terminal send receipt and must never be used again.
+        conn.execute("""UPDATE v2_assistant_composite_routes
+            SET routing_state='queued', delivery_state=NULL, dispatch_id=NULL,
+                route_target=NULL, route_target_generation=NULL, batched_into_dispatch_id=NULL,
+                route_json=json_remove(route_json,'$.direct_envelope','$.home_reply','$.timings.routed_at',
+                    '$.schema_version','$.disposition','$.reason','$.lane_id','$.depends_on_message_id'),
+                error_code=NULL, updated_at=?
+            WHERE route_id=? AND dispatch_id=? AND route_target=? AND route_target_generation=?
+              AND routing_state='resolved' AND delivery_state='intent' AND answered_by_event_id IS NULL
+              AND json_extract(route_json,'$.admission_mode')='direct_primary'
+              AND actor_stream_id GLOB 'operator:*'""", (stamp, route_id, dispatch_id, target, generation))
+
+    @staticmethod
+    def _next_assistant_route(conn, stream_id, now, public_home):
+        import thread_tags
+        hold = public_home and thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
+        return conn.execute(
+            """SELECT * FROM v2_assistant_composite_routes
+               WHERE stream_id=? AND routing_state='queued'
+                 AND route_id NOT GLOB 'thread-route-*'
+                 AND json_extract(route_json,'$.home_question_answer_pending') IS NOT 1
+                 AND (lease_until IS NULL OR lease_until<?)
+                 AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1
+                      OR json_extract(route_json,'$.home_thread_id') IS NOT NULL)
+               ORDER BY created_at,route_id LIMIT 1""",
+            (stream_id, now, hold),
+        ).fetchone()
+
+    async def next_desk_input(self, stream_id: str) -> tuple[str, str] | None:
+        """Peek at the same queue head as the worker without acquiring its lease."""
+        def read(conn):
+            row = self._next_assistant_route(conn, stream_id, time.time(), True)
+            if row and str(row["actor_stream_id"]).startswith("operator:"):
+                admission = json.loads(row["route_json"] or "{}")
+                if admission.get("admission_mode") == "direct_primary" and not admission.get("desk_dispatch"):
+                    return row["route_id"], row["created_at"]
+        return await self.read_feature(read)
+
     async def claim_assistant_composite_route(
         self, *, stream_id: str, owner: str, lease_seconds: float = 60.0, public_home: bool = False,
     ) -> dict[str, Any] | None:
@@ -2972,19 +3013,7 @@ class _RoutingStoreMixin:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                import thread_tags
-                hold = public_home and thread_tags.setting(conn, thread_tags.LEGACY_CUTOFF) == "on"
-                row = conn.execute(
-                    """SELECT * FROM v2_assistant_composite_routes
-                       WHERE stream_id=? AND routing_state='queued'
-                         AND route_id NOT GLOB 'thread-route-*'
-                         AND json_extract(route_json,'$.home_question_answer_pending') IS NOT 1
-                         AND (lease_until IS NULL OR lease_until<?)
-                         AND (NOT ? OR actor_stream_id GLOB 'scoped:*' OR json_extract(route_json,'$.desk_dispatch')=1
-                              OR json_extract(route_json,'$.home_thread_id') IS NOT NULL)
-                       ORDER BY created_at,route_id LIMIT 1""",
-                    (stream_id, now, hold),
-                ).fetchone()
+                row = self._next_assistant_route(conn, stream_id, now, public_home)
                 if row is None:
                     conn.commit()
                     return None

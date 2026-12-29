@@ -564,6 +564,7 @@ def heartbeat_entry(conn, subject):
     pointer = {"source": "heartbeat_failure", "id": identity, "placement": "unknown",
                "placement_reason": "seatless_timer", "reason": row["reason"], "mail": row["mail"]}
     title = {"daemon_unreachable": "Heartbeat could not reach the daemon",
+             "choice_wait": "A choice is holding an operator message",
              "dispatch_unanswered": "Operator dispatch is unanswered"}.get(row["reason"],
                                                                            "Heartbeat could not reach the desk")
     return Entry(subject, "failure", happened, "heartbeat", title, pointer, detail="heartbeat")

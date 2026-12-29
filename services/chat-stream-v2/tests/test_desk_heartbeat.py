@@ -333,7 +333,7 @@ def test_outside_incidents_record_their_own_failure_titles(tmp_path):
         await feature.initialize()
         now = feature.clock()
         carriers = []
-        for reason in ("daemon_unreachable", "dispatch_unanswered"):
+        for reason in ("daemon_unreachable", "dispatch_unanswered", "choice_wait"):
             incident = {"id": str(uuid4()), "first_at": now - 30, "reason": reason,
                         "version": 1, "mail": "sent", "stream": ROOT}
             carriers.append(sample(now - 10, reason="incident", failure=incident))
@@ -341,7 +341,8 @@ def test_outside_incidents_record_their_own_failure_titles(tmp_path):
         rows = await h.store.read_feature(lambda conn: sorted(tuple(row) for row in conn.execute(
             "SELECT opening_words,json_extract(pointer_json,'$.reason') FROM v2_thread_entries "
             "WHERE subject_kind='heartbeat_failure'")))
-        assert rows == [("Heartbeat could not reach the daemon", "daemon_unreachable"),
+        assert rows == [("A choice is holding an operator message", "choice_wait"),
+                        ("Heartbeat could not reach the daemon", "daemon_unreachable"),
                         ("Operator dispatch is unanswered", "dispatch_unanswered")]
         with pytest.raises(ValueError, match="heartbeat_run_invalid"):
             await feature.ping(sample(now, "refused", "daemon_unreachable"), [], None)
