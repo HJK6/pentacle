@@ -67,7 +67,7 @@ def _create_chat(agent: str, cwd: str, timeout: float = 20) -> str:
 # One sentence per refusal code. Every path that refuses a Cursor start uses it.
 REFUSALS = {
     'cursor_not_authenticated': 'Cursor is signed out on this machine. Sign in with the Cursor command line, then start again.',
-    'provider_executable_missing': 'Cursor is not installed or not set up on this machine.',
+    'provider_executable_missing': 'Set cursor_agent_bin to the full path of the pinned Cursor launcher on this machine.',
     'cursor_version_mismatch': 'The Cursor release on this machine is not the one Pentacle is set to use.',
     'cursor_status_unreadable': 'Cursor did not answer the sign-in check. Try again in a minute.',
     'cursor_chat_create_failed': 'Cursor could not create a chat. Try again in a minute.',
@@ -127,7 +127,7 @@ def prepare_cursor(machine, *, cwd: str | None = None, chat_id: str | None = Non
                 raise OSError()
     except (OSError, RuntimeError):
         raise ValueError('cursor_cwd_invalid') from None
-    agent = shutil.which(machine.cursor_agent_bin)
+    agent = machine.cursor_agent_bin and shutil.which(machine.cursor_agent_bin)
     if not agent:
         raise ValueError('provider_executable_missing')
     agent = str(Path(agent).resolve())
