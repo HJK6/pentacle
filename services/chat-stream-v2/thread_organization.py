@@ -474,7 +474,10 @@ def _latest(conn, thread_id, subject):
     from thread_native import chat_input
 
     sources = registry.thread_source_ids(conn, thread_id)
-    receipt = tags.receipt_rows(conn, subject[2], subject[1]).fetchone()
+    # The apps give a message of the main chat an ID of its own. Its receipt stands under the request that brought it.
+    sent = f"SELECT input_request_id FROM {tags.ROUTE_TABLE} WHERE stream_id={{}} AND input_identity={{}}"
+    route = conn.execute(sent.format("?", "?"), subject[1:]).fetchone()
+    receipt = tags.receipt_rows(conn, route[0] if route else subject[2], subject[1]).fetchone()
     if not receipt or receipt["receipt_rowid"] <= registry.lifecycle.spoken_against(conn, sources):
         return False
     if any(place > receipt["receipt_rowid"] for _, _, place, _ in chat_input(conn, sources)):
@@ -484,9 +487,9 @@ def _latest(conn, thread_id, subject):
         AND t.subject_kind IN ('operator_message','direct_message') AND coalesce(e.author,'operator')='operator'
         AND (t.subject_stream,t.subject_id)<>(:stream,:key)
         AND coalesce((SELECT min(r.rowid) FROM {tags.RECEIPT_TABLE} r WHERE r.to_stream_id=t.subject_stream
-                      AND r.request_id=t.subject_id)>:place, substr(e.happened_at,1,19)>=:second, 1) LIMIT 1""",
+                      AND r.request_id=coalesce(({sent.format("t.subject_stream", "t.subject_id")}),t.subject_id))>:place, {tags.second('e.happened_at')}>={tags.second(':at')}, 1) LIMIT 1""",
         dict(sources=json.dumps(sources), stream=subject[1], key=subject[2], place=receipt["receipt_rowid"],
-             second=receipt["created_at"][:19])).fetchone()
+             at=receipt["created_at"])).fetchone()
 
 
 def _operator_reference(conn, ledger, reference, actor, *, thread_id=None, registered=False):

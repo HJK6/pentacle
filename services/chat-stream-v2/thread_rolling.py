@@ -81,7 +81,7 @@ def _question_ids(conn, ledger, identities):
 def _facts(conn, ledger, identity):
     row = events.job(conn, identity)
     record = review._record(conn, identity)
-    return [registry.revision(conn, identity, ledger.questions_path), review._position(conn, identity),
+    return [registry.state(conn, identity, ledger.questions_path), review._position(conn, identity),
             row and (row["version"], row["show_first"], row["question_needed"], row["feedback"]),
             record and tuple(record[key] for key in ("filing_position", "places_json", "keep_open",
                 "keep_open_until", "next_check", "actor", "generation"))]
@@ -99,7 +99,7 @@ def _hold(conn, ledger, identity, record):
             "until": record["keep_open_until"]}
 
 
-def _question(identity, suggestion, dismissed):
+def _question(conn, identity, suggestion, dismissed):
     intent = suggestion["intent"]
     kind = intent["kind"]
     reason = intent["reason"]
@@ -111,7 +111,8 @@ def _question(identity, suggestion, dismissed):
     elif kind == "defer":
         extra["due_at"] = intent["due_at"]
         label, title = "Defer thread", f"Return on {intent['due_at']}?"
-    revision = digest([suggestion["version"], suggestion["created_at"], reason, dismissed])
+    # A card outlives the update to this version. An answer that was given before it does not.
+    revision = digest([suggestion["version"], suggestion["created_at"], reason, dismissed, *lifecycle.later_words(conn, [""])])
     qid, nid = "q-" + revision, "n-" + revision
     actor, generation = suggestion["desk"]
     options = [{"value": "approve", "label": label}, {"value": "not_now", "label": "Not now"},
@@ -140,7 +141,7 @@ def _current(conn, ledger, identity, row):
             return
     except status.SOURCE_ERRORS:
         return
-    return _question(identity, saved, row["dismissed"])
+    return _question(conn, identity, saved, row["dismissed"])
 
 
 def _recap_sources(conn, ledger, identity, actor, facts):
@@ -316,7 +317,8 @@ def _validate(conn, ledger, identity, intent, desk, report_error):
         target = intent["survivor_id"]
         _ready(conn, ledger, target, actor, report_error)
         plan = lifecycle._merge_plan(conn, ledger.composite_stream, identity, target, ledger.questions_path)
-        if plan["expected_survivor_revision"] != intent["expected_survivor_revision"]:
+        if intent["expected_survivor_revision"] not in (plan["expected_survivor_revision"],
+                                                        registry.state(conn, target, ledger.questions_path)):
             raise ValueError(STALE)
         thread_public_append.guard_unfiled_merge(conn, identity)
         thread_record.guard_merge(conn, ledger, identity, target)
@@ -353,6 +355,8 @@ def _apply(conn, ledger, identity, intent, desk, report_error, *, operator=None,
     action = "thread." + kind
     args = {name: value for name, value in intent.items() if name not in {"kind", "show_first_message_id"}}
     args.update(thread_id=identity, expected_revision=registry.revision(conn, identity, ledger.questions_path))
+    if kind == "merge":
+        args["expected_survivor_revision"] = registry.revision(conn, intent["survivor_id"], ledger.questions_path)
     args["request_id"] = "review-" + digest([key, identity, args])
     actor, _ = desk
     registry.request(conn, ledger.composite_stream, action, args, operator, None,

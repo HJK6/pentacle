@@ -70,13 +70,22 @@ def retained_lead(conn, thread_id):
 
 
 def terms(conn, thread_ids):
-    """Each time an agent led one of these threads: the agent, from when, and until when if another decision followed."""
-    return [tuple(row) for row in conn.execute(f"""SELECT l.lead_stream_id,e.created_at,(SELECT b.created_at
+    """Each time an agent led one of these threads: the agent, from when, and until when if another decision followed.
+
+    An agent that a replacement started exists for its thread alone. It has no beginning here, and it counts while the
+    change runs or when it never led."""
+    return [tuple(row) for row in conn.execute(f"""SELECT l.lead_stream_id,CASE WHEN EXISTS (
+            SELECT 1 FROM v2_thread_replacements r WHERE r.thread_id=e.thread_id AND r.successor_stream=l.lead_stream_id)
+            THEN '' ELSE e.created_at END,(SELECT b.created_at
             FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
             WHERE b.thread_id=e.thread_id AND b.sequence>e.sequence AND {BINDING_DECISION} ORDER BY b.sequence LIMIT 1)
         FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
-        WHERE e.operation='lead_set' AND l.lead_stream_id IS NOT NULL AND e.thread_id IN (SELECT value FROM json_each(?))
-        ORDER BY e.sequence""", (json.dumps(thread_ids),))]
+        WHERE e.operation='lead_set' AND l.lead_stream_id IS NOT NULL AND e.thread_id IN (SELECT value FROM json_each(:ids))
+        UNION ALL SELECT r.successor_stream,'',r.settled_at FROM v2_thread_replacements r
+        WHERE r.thread_id IN (SELECT value FROM json_each(:ids)) AND r.successor_stream IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
+            WHERE e.thread_id=r.thread_id AND e.operation='lead_set' AND l.lead_stream_id=r.successor_stream)""",
+        dict(ids=json.dumps(thread_ids)))]
 
 
 def lead_thread_of(conn, stream_id):

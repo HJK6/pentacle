@@ -302,8 +302,8 @@ def chat_input(conn, sources):
     """What the operator sent to the agents of these threads and no thread holds, whatever became of it: stream, ID and place.
 
     An agent that took a thread over has no served Chat there. All it was sent while it led counts, filed or not, also
-    after the next change. `unfiled_sends` cannot see that either, so the fourth value is when one was sent that is not
-    filed yet."""
+    after the next change. What came in the same second as a change counts too. `unfiled_sends` cannot see any of that,
+    so the fourth value is when one was sent that is not filed yet."""
     from thread_leads import terms
 
     return [tuple(row) for row in conn.execute(f"""WITH served AS (
@@ -317,7 +317,8 @@ def chat_input(conn, sources):
             FROM chats c CROSS JOIN {tags.RECEIPT_TABLE} r ON r.to_stream_id=+c.stream_id AND r.rowid>c.floor
                 AND (c.ceiling IS NULL OR r.rowid<=c.ceiling)
             WHERE r.rowid>(SELECT coalesce(max(entries),0) FROM v2_thread_finish_decisions WHERE request_id=:mark)
-            AND CASE WHEN c.since IS NULL THEN NOT filed ELSE r.created_at>=c.since AND r.created_at<=coalesce(c.until,r.created_at)
+            AND CASE WHEN c.since IS NULL THEN NOT filed ELSE {tags.second('r.created_at')}>={tags.second('c.since')}
+                AND ({tags.second('r.created_at')}<={tags.second('c.until')} OR c.until IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM served s WHERE s.stream_id=r.to_stream_id AND r.rowid>s.floor
                     AND (s.ceiling IS NULL OR r.rowid<=s.ceiling)) END
             AND r.actor_trusted=1 AND r.actor_stream_id LIKE 'operator:%'

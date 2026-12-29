@@ -18,8 +18,8 @@ import subprocess
 import sys
 
 SERVICE = Path(__file__).resolve().parents[1]
-FIRST = "WwPpDdQqHTLENnjSsJMGAaOoVvUKXfZ"
-STARTS = ("thread", "chat", "legacy")
+FIRST = "WwPpDdQqHTLENbnjSsJMIiGAaczOoVvUeKXfZ"
+STARTS = ("thread", "chat", "main", "legacy", "plain")
 MARK = "FINISH ORDERS "
 #: Longer than any part takes. The parts have no other limit.
 LIMIT_S = 3000
@@ -37,9 +37,9 @@ def run(part):
 def parts(args):
     if args.order:
         return [dict(start=args.start, orders=args.order)]
-    # With the first message in an agent's chat no merge is possible.
-    orders = [dict(start=start, first=first, depth=args.depth) for start in STARTS for first in FIRST
-              if args.depth and (start, first) != ("chat", "M")]
+    # With the first message in an agent's chat no merge is possible. An old preview matters only for what comes from before.
+    orders = [dict(start=start, first=first, depth=args.depth) for start in STARTS for first in ("Uer" if start == "plain" else FIRST)
+              if args.depth and not (start == "chat" and first in "MIi")]
     share, rest = divmod(args.random, args.workers)
     shares = [share + (number < rest) for number in range(args.workers)]
     # Every worker has its own seed, made from the one that is printed.
