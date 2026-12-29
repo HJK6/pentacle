@@ -107,9 +107,11 @@ distinct from exhaustion. Uncapped pools gain no meter prerequisite. Controls
 persist across resets; a fresh below-cap observation restores eligibility.
 Selection and serialized final launch admission both check the control,
 including scheduled and delayed launches. The read-only pool check at selection
-has a one-second deadline. On timeout the daemon returns
-`account_pool_meter_unavailable` with reason `pool_check_timeout`.
-Reader contention can cause this refusal. A late result cannot start a launch.
+uses the bounded admission reader so lane updates on the feature reader cannot
+queue ahead of it. The usual freshness and reset checks apply to the last healthy
+usage reading. A full queue or a one-second timeout returns `account_pool_busy`
+with `retryable=true` and `action_committed=false`. The daemon records no refusal.
+Retry with the same idempotency key. A late result cannot start a launch.
 The final check still runs in the admission transaction. A direct operator credential can
 start a chat on an ineligible account by explicitly naming it, or resume a
 chat on its retained account. An ineligible default is refused. A trusted

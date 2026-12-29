@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 import launch
@@ -229,6 +230,55 @@ def test_explicit_schedule_survives_restart_and_refuses_drift(tmp_path, recurrin
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("pct", [0, 21])
+def test_spawn_checks_cap_while_lane_detail_holds_feature_reader(tmp_path, monkeypatch, pct):
+    from contextlib import contextmanager
+    import threading
+    import store_work_lanes
+
+    async def run():
+        store, runtime, pane, ctl, _, message = await fixture(tmp_path)
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        transaction = store_work_lanes.hue_transaction
+
+        @contextmanager
+        def hold(conn, **kwargs):
+            with transaction(conn, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(10)
+                yield
+
+        lane = None
+        try:
+            await cap_fixture_pool(runtime, pct=pct)
+            with monkeypatch.context() as patch:
+                patch.setattr(store_work_lanes, "hue_transaction", hold)
+                lane = asyncio.create_task(store.get_work_lane("fixture", read=True, with_updates=True))
+                await asyncio.wait_for(entered.wait(), 3)
+            request = message("spawn", spec_id=SPEC, provider="codex", account="spare",
+                              model="gpt-6.2-sol", effort="high", initial_prompt="native user prompt",
+                              objective="Check admission during lane read", idempotency_key="lane-busy")
+            if pct == 21:
+                with pytest.raises(VerbError) as refused:
+                    await asyncio.wait_for(ctl.spawn(request, "localhost"), 4)
+                assert refused.value.code == "account_pool_cap_reached"
+                assert not pane.launches
+            else:
+                first = await asyncio.wait_for(ctl.spawn(dict(request), "localhost"), 4)
+                replay = await asyncio.wait_for(ctl.spawn(dict(request), "localhost"), 4)
+                assert first["stream_id"] == replay["stream_id"] and pane.launches == 1
+            assert not lane.done()
+        finally:
+            release.set()
+            if lane is not None:
+                await lane
+            await asyncio.gather(*tuple(ctl._background_spawns), return_exceptions=True)
+            store.stop()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("pct", [21, 0], ids=["capped", "late-eligible"])
 def test_slow_capped_spawn_does_not_block_hello_or_stats(tmp_path, monkeypatch, pct):
     import json
@@ -259,6 +309,8 @@ def test_slow_capped_spawn_does_not_block_hello_or_stats(tmp_path, monkeypatch, 
             server._register_client(existing)
             await server._serve(existing, authenticated)
             assert existing in server._host_stats_clients
+            monkeypatch.setattr(ctl.hooks, "on_spawn_refused", AsyncMock())
+            monkeypatch.setattr(runtime, "record_spawn_refusal", AsyncMock())
             monkeypatch.setattr(runtime, "_pool_decision", slow_decision)
             request = message(
                 "spawn", spec_id=SPEC, provider="codex", account="spare", model="gpt-6.2-sol",
@@ -285,11 +337,13 @@ def test_slow_capped_spawn_does_not_block_hello_or_stats(tmp_path, monkeypatch, 
                 assert [f["type"] for f in socket.sent[:3]] == ["hello", "snapshot", "hosts.stats"]
             with pytest.raises(VerbError) as refused:
                 await asyncio.wait_for(asyncio.shield(spawn), 2)
-            assert refused.value.code == "account_pool_meter_unavailable"
-            assert refused.value.extra["reason"] == "pool_check_timeout"
+            assert refused.value.code == "account_pool_busy"
+            assert refused.value.extra == {"retryable": True, "action_committed": False}
+            ctl.hooks.on_spawn_refused.assert_not_awaited()
+            runtime.record_spawn_refusal.assert_not_awaited()
             assert not pane.launches
             resume.set()
-            await store.read_feature(lambda conn: None)  # drain the late decision
+            await store.read_admission(lambda conn: None)  # drain the late decision
             assert not pane.launches
             if pct == 0:
                 retry = await ctl.spawn(dict(request), "localhost")
@@ -307,6 +361,14 @@ def test_slow_capped_spawn_does_not_block_hello_or_stats(tmp_path, monkeypatch, 
 
 
 def test_capped_advisor_attempt_keeps_covered_spawn_pending(tmp_path, caplog):
+    _covered_spawn(tmp_path, caplog, busy=False)
+
+
+def test_busy_advisor_check_keeps_same_attempt_until_real_cap_decision(tmp_path, caplog):
+    _covered_spawn(tmp_path, caplog, busy=True)
+
+
+def _covered_spawn(tmp_path, caplog, *, busy):
     import json
     from types import SimpleNamespace
 
@@ -336,6 +398,16 @@ def test_capped_advisor_attempt_keeps_covered_spawn_pending(tmp_path, caplog):
                 requester_generation=owner["session_generation"], binding=await rulings.request_binding("spawn"),
                 target="localhost:requested", target_generation="", covered=True)
             advisors = rulings.advisor_sessions
+            if busy:
+                from store import StoreReadBusy
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(store, "read_admission", AsyncMock(side_effect=StoreReadBusy("full")))
+                    await advisors.tick()
+                    await asyncio.wait_for(asyncio.gather(*advisors.tasks.values()), 2)
+                    await advisors.tick()
+                    assert not advisors.tasks
+                    assert await store.submit(lambda c: [tuple(r) for r in c.execute(
+                        "SELECT end_reason, failed FROM v2_advisor_sessions")]) == [(None, 0)]
             await advisors.tick()
             assert len(advisors.tasks) == 1
             await asyncio.wait_for(asyncio.gather(*advisors.tasks.values()), 2)
