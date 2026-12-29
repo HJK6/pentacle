@@ -137,14 +137,29 @@ You can still use **New thread** with the [manual prerequisites](thread-ledger.m
 
 ## Service defaults
 
-On a new installation or upgrade, the service keeps your saved choices.
-A damaged mode disables that check.
+These defaults apply to new installations and upgrades. An explicit
+choice for one of these features takes precedence.
 
 - The front desk names a [thread](reference/thread-ledger.md) for each new start, including scheduled starts, or gives a reason with `--no-thread`. Existing schedules still run.
-- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) follows status counting. Rolling review waits for its sources.
+- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) stays off by default. [Rolling review](reference/thread-ledger.md#rolling-review-cutover) needs that check and its other prerequisites.
 - [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.
 - [Plan cards](typed_question_cards.md#plans) are available by default. Set `PENTACLE_PLAN_CARDS=0` in the daemon environment to stop new ones.
 - [Version 2 reports](report_assets.md#version-2) are enabled by default. Older readers receive version 1.
+
+With a bound desk, the service also delivers [verified guidelines](#supplying-assistant-guidelines)
+and [ordinary error alerts](contracts/error-alerts-v1.md#facts-and-delivery).
+Muted alerts stay muted. With the digest enabled, [held messages](front_desk_wake_reduction.md)
+can arrive the next time the desk wakes. Their original deadline still applies.
+
+When the primary desk sends a final prose reply to an operator message,
+the updated CLI requires a [follow-up choice](assistant-owed-items.md#legacy-due-delivery-and-switch)
+unless you use direct promise posts. Older clients can still reply.
+
+[Video uploads](../services/chat-stream-v2/README.md#videos-in-chat)
+need a bound desk, `ffmpeg` and `ffprobe` by default. Size and free space limits still apply.
+
+[Automatic desk recovery](reference/assistant.md#automatic-restore-of-the-bound-seat)
+remains off by default. It supports eligible Claude desks only. Restart a Codex desk by hand.
 
 ## Bootstrap your own assistant
 

@@ -95,7 +95,7 @@ has read the thread or the discussion ends.
 
 ## Thread settings
 
-For automatic discussions, follow [the three settings in order](assistant.md#supplying-assistant-guidelines).
+For automatic discussions, [check the routing settings and planner](assistant.md#supplying-assistant-guidelines).
 Manual threads need no setting. [Five settings are fixed](reference/thread-ledger.md#thread-settings).
 For command syntax, message routing and client behavior, see the
 [thread reference](reference/thread-ledger.md).

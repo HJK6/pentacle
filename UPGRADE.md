@@ -38,9 +38,11 @@ changes before resuming work.
 - **Threads.** Check any discussion that was waiting to close. If you still
   want to finish it, ask again or confirm **Delete** on the current thread.
   A request from before this update can’t close it. See [what stays open](docs/thread-ledger.md#finish-a-discussion).
-- **Thread settings.** Saved choices, including `off`, are preserved.
-  Otherwise `thread.status.enforcement.enabled` and `thread.close.notice`
-  default to `on`. The first reminds agents about messages they haven’t
+- **Assistant.** Review the [service defaults](docs/assistant.md#service-defaults).
+  Check the planner and try a new idea. Keep any explicit opt-outs you still need.
+- **Thread settings.** `thread.status.enforcement.enabled` and `thread.close.notice`
+  default to `on`. Each keeps any saved choice, including `off`.
+  The first reminds agents about messages they haven’t
   accounted for. The second lets the assistant report a closure in the
   thread’s lane and notify registered phones when it gives a reason.
   Reconnect each phone once after the upgrade to receive these notices.
@@ -230,9 +232,14 @@ open SQLite stores; backup verifies copies only after both processes stop.
    Open **Threads** with the owner’s login. Local Web needs no pairing
    command. Check your drafts in the original browser. Other browsers
    keep their own drafts. For [access from another device](https://github.com/HJK6/pentacle-web#threads-on-another-device),
-   check the Tailscale operator login. Upgrades keep saved thread settings.
-   If **New thread** is missing, check the [thread settings](docs/thread-ledger.md#thread-settings).
-   Keep existing kinds when adding `thread` to a saved list.
+   check the Tailscale operator login. If **New thread** is missing, check the
+   [thread settings](docs/thread-ledger.md#thread-settings). The list of tag
+   kinds already includes `thread` and is fixed.
+
+   For an assistant installation, run the checks below in the
+   [operator shell](docs/assistant.md#2-check-your-installation). If you
+   changed the bootstrap credential path, export `OPERATOR_CREDENTIAL` with
+   that file path in this shell only.
 
    ```bash
    set -eu
@@ -249,10 +256,8 @@ open SQLite stores; backup verifies copies only after both processes stop.
    ```
 
    The last check reports disabled delivery, a pending or stale delivery,
-   or the identity loaded by the bound assistant. When enabled, use the
-   [operator shell](docs/assistant.md) for the delivery check. For a custom
-   bootstrap path, export `OPERATOR_CREDENTIAL` as the file path in that
-   shell only. For pending delivery, repeat `bin/pentacle update --verify-rules` in that shell
+   or the identity loaded by the bound assistant. For pending delivery,
+   repeat `bin/pentacle update --verify-rules` in that shell
    after the next eligible context reading. New planners use the updated
    text at launch.
 
