@@ -22,9 +22,9 @@ _FENCE = re.compile(_LEAD + r"(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^#{1,2}[ \t]")
 _SECTION = re.compile(r"^##[ \t]+Acceptance Criteria[ \t]*$", re.I)
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
-# A box makes the line a check. After a list sign any one word in it does, so an unknown mark
+# A box makes the line a check, also in a heading. After a list sign any one word in it does, so an unknown mark
 # stays open instead of disappearing. Links, footnotes and numbered notes are none.
-_BOX = re.compile(_LEAD + r"\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])[ \t]*(.*)$")
+_BOX = re.compile(_LEAD.replace(">", ">#", 1) + r"\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])[ \t]*(.*)$")
 # An empty box anywhere else in the text cannot be placed, so its row is open.
 _LOOSE = re.compile(r"\[\s+\]")
 _CODE = re.compile(r"(`+).*?\1", re.S)
@@ -60,7 +60,7 @@ def visible_lines(text: str) -> list[str]:
     for at, line in enumerate(lines):
         opened = _FENCE.match(line)
         if at <= close:
-            line = "" if clear or _FENCE.match(line) or line.lstrip().startswith("#") else line
+            line = "" if clear or _FENCE.match(line) else re.sub(r"^\s*#+", "-", line)
         elif opened and not (opened[2][0] == "`" and "`" in opened[3]):  # That is code within one line.
             column, depth, line = len(opened[1]), opened[1].count(">"), ""
             for end in range(at + 1, len(lines)):
@@ -101,9 +101,12 @@ def _waiver(text: str) -> tuple[int, int] | None:
 
 
 def _box(line: str) -> tuple[str, str] | None:
-    """``(mark, text)`` when a box starts this line. Without a list sign only a mark of one character counts."""
+    """``(mark, text)`` of the check in this line. Without a list sign only a mark of one character
+    counts. An empty box that stands elsewhere in the line makes the whole line an open check."""
     box = _BOX.match(line)
-    return (box[2], box[3]) if box and (box[1].strip(" >") or len(box[2]) < 2) else None
+    if box and (box[1].strip(" >#") or len(box[2]) < 2):
+        return box[2], box[3]
+    return ("", line.strip()) if _LOOSE.search(_CODE.sub("", line)) else None
 
 
 def _row(mark: str, body: str, line: int, parked: bool) -> dict:
@@ -158,22 +161,20 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
     for number, line in enumerate(visible_lines(text), 1):
         heading = re.match(r"^(#{1,6})[ \t]+(.*?)[ \t]*$", line)
         box = _box(line)
-        if heading:
-            finish()
-            if len(heading[1]) <= 2:
-                inside, group = bool(_SECTION.match(line)), ""
-                sections += inside
-            elif len(heading[1]) == 3:
-                group = heading[2]
-        elif inside and box:
-            finish()
-            current = [*box, number, group == "Custom"]
-        elif current and line.strip() and not _ITEM.match(line) and line.lstrip()[0] not in ">|":
+        if heading and not box and len(heading[1]) <= 2:
+            inside, group = bool(_SECTION.match(line)), ""
+            sections += inside
+        elif heading and len(heading[1]) == 3:
+            group = heading[2]
+        if (current and not box and not heading and line.strip()
+                and not _ITEM.match(line) and line.lstrip()[0] not in ">|"):
             current[1] += "\n" + line.strip()
-        else:
-            finish()
-            if inside and _LOOSE.search(_CODE.sub("", line)):
-                current = ["", line.strip(), number, False]
+            continue
+        finish()
+        if inside and box:
+            current = [*box, number, group == "Custom"]
+            if heading:
+                finish()
     finish()
     counts = {name: 0 for name in ("passed", "waived", "open", "tracked", "parked")}
     for row in rows:
