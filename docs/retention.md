@@ -185,6 +185,22 @@ changes no table, marker or pair id, and older code reads and writes an indexed
 archive the same way. To remove it, run
 `DROP INDEX IF EXISTS idx_archive_session_event_tail_identity` on the archive.
 
+The index also serves the replay check of a resumed seat (`retention.ArchivedEvents`).
+Ingest reads a resumed transcript from the start, and a record an earlier
+lifecycle of the stream holds in the live table or in the archive is not a new
+event. The check reads the live table first and the archive second, which is safe
+because the archive copy is committed before the live row is deleted. It uses its
+own read-only connection for one append transaction or one routing check of a
+stored record. Each releases the connection even if the archive is unavailable.
+The check waits at most 100 ms for a lock and never scans the archive. If the
+index is missing or the archive is missing, locked or foreign, the check lets the
+append proceed. Archived records count as new again and the daemon logs one
+`archived events unavailable` line per outage.
+The sent-message lookup after each append is a historical read and still fails
+closed on a missing, locked or foreign archive, which stops ingest of that chat.
+An older copy of the same archive hides nothing new; only records moved after
+that copy repeat.
+
 Late receipt reconciliation treats one empty-identity event that is found in both
 files with the same id and bytes as a single match.
 

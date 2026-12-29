@@ -1416,6 +1416,101 @@ def archive_events(
 
 
 # --------------------------------------------------------------------------- #
+# the replay check's reads
+# --------------------------------------------------------------------------- #
+
+# INDEXED BY makes SQLite refuse the statement when the optional index is
+# missing. A scan of the archive would hold the writer for seconds.
+_INDEXED_EVENTS = f"{EVENT_TABLE} INDEXED BY {ARCHIVE_IDENTITY_INDEX}"
+ARCHIVED_LIFECYCLES = f"""
+WITH RECURSIVE lifecycles(created) AS (
+    SELECT min(session_created_at) FROM {_INDEXED_EVENTS} WHERE stream_id=?1
+    UNION ALL
+    SELECT (SELECT min(session_created_at) FROM {_INDEXED_EVENTS}
+            WHERE stream_id=?1 AND session_created_at > lifecycles.created)
+    FROM lifecycles WHERE lifecycles.created IS NOT NULL)
+SELECT created FROM lifecycles WHERE created IS NOT NULL
+"""
+ARCHIVED_EVENT = (f"SELECT 1 FROM {_INDEXED_EVENTS} "
+                  "WHERE stream_id=? AND session_created_at=? AND identity=? LIMIT 1")
+
+
+class ArchivedEvents:
+    """Has a pass already moved this transcript record? For the replay check of a resumed seat.
+
+    The check reads the live table first. `_move_copies` commits the archive
+    copy before it deletes the live row, so a record missing there is already
+    visible here.
+
+    The reads use their own read-only connection, opened on first use and
+    released after each append transaction or stored-row check, not the `receipt_archive`
+    attachment: ATTACH is illegal inside that transaction, and an attachment
+    left on the Store connection would contend with a pass's own at its next
+    archive commit (see `RetentionJob.run_pass`). Store thread only.
+    """
+
+    def __init__(self) -> None:
+        self._archive: sqlite3.Connection | None = None
+        self._opened = self._failed = self._reported = False
+
+    def lifecycles(self, hot: sqlite3.Connection, stream_id: str) -> list[str] | None:
+        """The stream's archived lifecycles, or None when the archive cannot tell."""
+        rows = self._read(hot, ARCHIVED_LIFECYCLES, (stream_id,))
+        return None if rows is None else [str(row[0]) for row in rows]
+
+    def holds(self, hot: sqlite3.Connection, stream_id: str, lifecycle: str, identity: str) -> bool:
+        return bool(self._read(hot, ARCHIVED_EVENT, (stream_id, lifecycle, identity)))
+
+    def release(self) -> None:
+        archive, self._archive = self._archive, None
+        self._opened = self._failed = False
+        if archive is not None:
+            archive.close()
+
+    def _read(self, hot: sqlite3.Connection, sql: str, parameters: tuple) -> list[Any] | None:
+        """None on an outage: reading a chat never stops because of the archive.
+
+        The first failure ends the lookups of this transaction, so a locked
+        archive costs the writer one busy timeout and not one per record.
+        """
+        if self._failed:
+            return None
+        pair = None if self._opened else _binding_key(_sequence(hot))
+        try:
+            if pair is not None:
+                self._archive = self._open(*pair)
+            self._opened = True
+            rows = [] if self._archive is None else self._archive.execute(sql, parameters).fetchall()
+        except (RetentionError, sqlite3.Error) as exc:
+            self._failed = True
+            if not self._reported:
+                self._reported = True
+                log.warning("archived events unavailable, a resumed chat may repeat archived records: %s: %s",
+                            type(exc).__name__, exc)
+            return None
+        self._reported = False
+        return rows
+
+    @staticmethod
+    def _open(path, pair_id: str) -> sqlite3.Connection | None:
+        """The paired archive, or None while retention has moved no event yet."""
+        archive = _open_archive(path, readonly=True)
+        try:
+            marker = archive.execute(
+                "SELECT version,pair_id FROM v2_receipt_route_archive WHERE singleton=1").fetchone()
+            if marker is None or tuple(marker) != (1, pair_id):
+                raise RetentionError("history archive pair mismatch")
+            if archive.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                               (EVENT_TABLE,)).fetchone():
+                return archive
+        except BaseException:
+            archive.close()
+            raise
+        archive.close()
+        return None
+
+
+# --------------------------------------------------------------------------- #
 # sizes
 # --------------------------------------------------------------------------- #
 
