@@ -12,9 +12,20 @@ from _shared.specs_parser import WORK_SPEC_ID_RE as SPEC_ID_RE
 TITLE_ID_RE = re.compile(r"(^|\W)(v2-[0-9a-f]{8}|spec_[a-z0-9_]+|wl-[0-9a-f]{24}|assistant-lane-[0-9a-f]+)")
 
 
-def validate_title(title: str) -> str:
+class WorkTitleTooLong(ValueError):
+    def __init__(self, kind: str):
+        self.code = f"work_{kind}_title_too_long"
+        super().__init__(f"Please choose a shorter {kind} name (20 characters or fewer).")
+
+
+def validate_title(title: str, *, current: str | None = None, kind: str = "lane") -> str:
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError(f"work_{kind}_title_invalid")
+    title = title.strip()
     if TITLE_ID_RE.search(title):
-        raise ValueError("work_lane_title_invalid")
+        raise ValueError(f"work_{kind}_title_invalid")
+    if title != current and len(title) > 20:
+        raise WorkTitleTooLong(kind)
     return title
 
 

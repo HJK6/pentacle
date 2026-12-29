@@ -59,19 +59,13 @@ def shown_projects_conn(conn):
     return [project for project in counted_projects_conn(conn) if project['open_lanes'] >= PROJECT_MIN_OPEN_LANES]
 
 
-def _title(value):
+def _title(value, current=None):
     if not isinstance(value, str):
         raise ValueError('work_project_title_invalid')
     value = ' '.join(value.split())
     if any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise ValueError('work_project_title_invalid')
-    try:
-        if not 1 <= len(value) <= 60:
-            raise ValueError()
-        validate_title(value)
-    except ValueError:
-        raise ValueError('work_project_title_invalid') from None
-    return value
+    return validate_title(value, current=current, kind='project')
 
 
 def _icon(value, title):
@@ -184,7 +178,8 @@ class WorkProjects:
                             raise ValueError('work_project_payload_invalid')
                         accepted = {}
                         if 'title' in payload:
-                            accepted['title'] = _title(payload['title']); _title_unique(conn, accepted['title'], stream_id, pid)
+                            accepted['title'] = _title(payload['title'], project['title'])
+                            _title_unique(conn, accepted['title'], stream_id, pid)
                         if 'icon' in payload:
                             accepted['icon'] = _icon(payload['icon'], accepted.get('title', project['title']))
                         project.update(accepted)

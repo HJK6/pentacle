@@ -6406,6 +6406,7 @@ class Server:
                 "source_confirmed": stored_answer.get("source") == answer_source}
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
+        from work_lane_members import WorkTitleTooLong
         from store_work_lanes import (LaneIconRefused, WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
                                       WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
         composite = self._composite_for_message(msg)
@@ -6449,7 +6450,7 @@ class Server:
             raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
         except LaneIconRefused as exc:
             raise VerbError(exc.code, str(exc), suggestions=exc.suggestions) from exc
-        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
+        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse, WorkTitleTooLong) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
             raise VerbError(str(exc), str(exc)) from exc
