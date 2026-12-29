@@ -2832,7 +2832,9 @@ export function replaceThreadOrigins(
         next.set(event.daemon_seq, undefined);
       } else if (id && prior?.direction === 'for' && prior.threadIds.includes(id)) {
         const threadIds = prior.threadIds.filter(key => key !== id);
-        next.set(event.daemon_seq, threadIds.length ? { direction: 'for', threadIds } : undefined);
+        const sentThreadIds = prior.sentThreadIds?.filter(key => key !== id);
+        next.set(event.daemon_seq, threadIds.length ? { direction: 'for', threadIds,
+          ...(sentThreadIds && { sentThreadIds }) } : undefined);
       }
     } else if (row && row.message_id === event.message_id && row.kind === event.kind) {
       const origin = decodeThreadOrigin(row);
@@ -2862,7 +2864,9 @@ export function replaceThreadOrigins(
       const link = parent && (next.has(parent.daemon_seq) ? next.get(parent.daemon_seq) : parent[acceptedOrigin]);
       if ((!page && withdrawal?.sequences?.has(origin.parent.daemonSeq)) ||
           (parent && (parent.kind !== 'USER' || parent.message_id !== origin.parent.messageId ||
-            link?.direction !== 'for' || link.threadIds.length !== 1 || link.threadIds[0] !== origin.threadId))) {
+            link?.direction !== 'for' || (origin.handover
+              ? !link.sentThreadIds?.includes(origin.threadId)
+              : link.threadIds.length !== 1 || link.threadIds[0] !== origin.threadId)))) {
         const { parent: _quote, ...label } = origin;
         origin = label;
       }
