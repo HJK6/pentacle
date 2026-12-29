@@ -77,6 +77,14 @@ The report counts distinct flags, confirmed legitimate calls among them and
 reviewed receipts missing from the input. A flag without a review is
 unclassified. Keep review notes and log files outside the repository.
 
+## Shell command protection
+
+A separate Codex Bash hook runs the same `tools/search_root_guard.py` as
+managed Claude accounts. It refuses searches rooted at the filesystem root,
+home or configured extra roots, and `plutil` extractions that overwrite their
+input. The helper supplies the same explanation to both clients. This check
+is independent of work status. Ship both helpers with the host release.
+
 ## Controls
 
 Authenticated operator clients and current token/generation-verified seats can

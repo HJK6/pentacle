@@ -36,6 +36,7 @@ def launched(tmp_path, route):
         helper = tmp_path / 'helper release'
         (helper / 'tools').mkdir(parents=True)
         shutil.copy(Path(launch.__file__).parent / 'tools/edit_gate.py', helper / 'tools')
+        shutil.copy(Path(launch.__file__).parent / 'tools/search_root_guard.py', helper / 'tools')
         extra = {'peer_helper': {'python': sys.executable, 'script': str(helper / 'remote.py')}}
     if route == 'resume':
         extra.update(resume_session_id=RESUME_ID,
@@ -170,3 +171,21 @@ def test_shell_redirects_and_directory(tmp_path, cmd):
     tree = repo(tmp_path / 'code')
     cwd = tmp_path if cmd.startswith('cd ') else tree
     assert list(repositories(event(cwd, 'Bash', cmd), tmp_path / 'memory', time.monotonic()+4)) == [tree]
+
+
+@pytest.mark.parametrize('route', ['account', 'bare', 'peer', 'resume'])
+def test_same_command_protections_as_claude(tmp_path, route):
+    from test_search_root_guard import run_guard
+    hooks, environ = launched(tmp_path, route)
+    guard, = [row for row in hooks if re.fullmatch(row['matcher'], 'Bash')
+              and not re.fullmatch(row['matcher'], 'apply_patch')]
+    command = guard['hooks'][0]['command']
+    for text, expected in [('find / -name target', 2), ('rg --files /', 2), ('find . -name target', 0),
+                           ('plutil -extract key json file.plist', 2), ('plutil -extract key json -o - file.plist', 0)]:
+        data = event(tmp_path, 'Bash', text)
+        actual = call(command, environ, data)
+        reference = run_guard(json.dumps(data), str(tmp_path))
+        assert actual.returncode == reference.returncode == expected
+        assert actual.stderr == reference.stderr
+    missing = call(command, environ | {'PENTACLE_HOOK_DIR': str(tmp_path / 'gone')}, data)
+    assert missing.returncode != 2

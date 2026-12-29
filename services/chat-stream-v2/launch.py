@@ -609,6 +609,9 @@ _CODEX_HOOKS = (
     ("^(Bash|apply_patch)$",
      '"$PENTACLE_HOOK_PYTHON" -I "$PENTACLE_HOOK_DIR/edit_gate.py" codex "$PENTACLE_HOOK_MEMORY" >/dev/null 2>&1 || :',
      "sha256:a66ced16bd043477e04d4a45ea216889a94f1fbdd6598512d065d19ba5701461"),
+    ("^Bash$",
+     'guard="$PENTACLE_HOOK_DIR/search_root_guard.py"; test -f "$guard" && test -r "$guard" && exec "$PENTACLE_HOOK_PYTHON" -I "$guard"',
+     "sha256:dc8d4238df81324f085cdcef1254a5b0b852d3e6b0a7aa2cc39e5a981527d9aa"),
 )
 
 
