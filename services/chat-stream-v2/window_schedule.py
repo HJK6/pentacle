@@ -2720,7 +2720,7 @@ class WindowSchedule:
         action: str, reason: str, assignments: dict[str, Any] | None, result_type: str,
     ) -> Callable[[sqlite3.Connection], dict[str, Any]]:
         """Build the override transaction: re-prove the FD, compare-and-set the generation read at lookup,
-        and write the change (or an audited no-op pause) with its receipt."""
+        and write the change or audited no-op with its receipt."""
         request_id = _valid_uuid(msg.get("request_id"))
         recurring_id = str(row["recurring_id"])
         expected = msg.get("expected_generation")
@@ -2750,12 +2750,19 @@ class WindowSchedule:
                     raise VerbError("generation_conflict", "recurring schedule changed; re-read and retry")
                 if current["generation"] != row["generation"]:
                     raise VerbError("generation_conflict", "recurring schedule changed; re-read and retry")
-                timestamp = _iso(datetime.now(timezone.utc))
+                now = datetime.now(timezone.utc)
+                timestamp = _iso(now)
                 values = dict(assignments or {})
                 if action == "set":
                     values["account_owner_json"] = None if values["account"] is None else _compact({
                         "kind": "front_desk", "binding": fd["binding"], "set_by": actor,
                         "set_generation": fd["generation"], "request_id": request_id})
+                elif action == "resume":
+                    if current["state"] != "active":
+                        values["state"] = "active"
+                        values["next_fire_at_utc"] = self._next_fire(_decode(current["recurrence_json"], {}), now)
+                        if current.get("routing_pause_code"):
+                            values["routing_pause_code"] = None
                 elif current["state"] != "paused":
                     values["state"] = "paused"
                 if values:
@@ -2804,20 +2811,23 @@ class WindowSchedule:
 
         return op
 
+    async def _override_recurring_state(self, msg, actor, row, fd, action):
+        replay = await self._override_replay(msg, actor)
+        if replay is not None:
+            return replay
+        reason = self._override_reason(msg)
+        result = await self._update_recurring(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
+            msg, actor, row, fd, action=action, reason=reason, assignments=None,
+            result_type=f"schedule.recurring.{action}.ok"))
+        await self._broadcast_recurring(f"recurring_{action}d", str(row["recurring_id"]))
+        return result
+
     async def recurring_pause(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
         # Own and FD-alias rules keep today's path; any other rule is an audited FD override.
         row, fd = await self._recurring_target(msg, kind, actor, retirement=True, override=True)
         if fd is not None:
-            replay = await self._override_replay(msg, actor)
-            if replay is not None:
-                return replay
-            reason = self._override_reason(msg)
-            result = await self._update_recurring(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
-                msg, actor, row, fd, action="pause", reason=reason, assignments=None,
-                result_type="schedule.recurring.pause.ok"))
-            await self._broadcast_recurring("recurring_paused", str(row["recurring_id"]))
-            return result
+            return await self._override_recurring_state(msg, actor, row, fd, "pause")
         if row["state"] == "paused":
             return {"type": "schedule.recurring.pause.ok", "recurring": _project_recurring(row)}
         updated = await self._update_recurring(
@@ -2829,7 +2839,9 @@ class WindowSchedule:
 
     async def recurring_resume(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
-        row = await self._recurring_target(msg, kind, actor)
+        row, fd = await self._recurring_target(msg, kind, actor, override=True)
+        if fd is not None:
+            return await self._override_recurring_state(msg, actor, row, fd, "resume")
         if row["state"] == "active":
             return {"type": "schedule.recurring.resume.ok", "recurring": _project_recurring(row)}
         # Re-arms from now: a paused interval is neither replayed nor counted as missed.

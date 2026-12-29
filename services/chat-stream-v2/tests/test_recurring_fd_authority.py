@@ -1,4 +1,4 @@
-"""Bound primary FD override: switch provider/account in place and pause any recurring rule."""
+"""Bound primary FD override: switch provider/account, pause and resume recurring rules."""
 from __future__ import annotations
 
 import asyncio
@@ -231,6 +231,54 @@ def test_fd_pauses_foreign_rule_with_reason_and_receipt(tmp_path):
     asyncio.run(go())
 
 
+def test_fd_resumes_closed_creator_from_now_with_receipts(tmp_path, monkeypatch):
+    import window_schedule
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 5, 11, 30, tzinfo=timezone.utc).astimezone(tz)
+
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await foreign(h)
+            pause = await h.rpc("pause", recurring_id=rid, reason="Maintenance")
+            assert pause["recurring"]["state"] == "paused"
+            await h.write_fixture("UPDATE v2_recurring_schedules SET next_fire_at_utc=? WHERE recurring_id=?",
+                                  ("2026-12-29T11:30:00.000000Z", rid))
+            monkeypatch.setattr(window_schedule, "datetime", Clock)
+            now = Clock.now(timezone.utc)
+            before = await h.row(rid)
+            assert await h.surface.materialise_due_recurring(now=now) == 0
+            args = dict(recurring_id=rid, reason="Maintenance finished", request_id=str(uuid.uuid4()),
+                        expected_generation=before["generation"])
+            result = await h.rpc("resume", **args)
+            assert result["type"] == "schedule.recurring.resume.ok", result
+            assert "initial_prompt_b64" not in result["recurring"]
+            after = await h.row(rid)
+            assert changed(before, after) == {"state", "generation", "next_fire_at_utc", "updated_at"}
+            assert after["state"] == "active" and after["generation"] == before["generation"] + 1
+            assert after["next_fire_at_utc"] == "2027-01-06T11:30:00.000000Z"
+            assert await h.rpc("resume", **args) == result
+            conflict = await h.rpc("resume", **{**args, "reason": "Different"})
+            assert conflict["error_code"] == "request_phase_conflict"
+            stale = await h.rpc("resume", **{**args, "request_id": str(uuid.uuid4())})
+            assert stale["error_code"] == "generation_conflict"
+            await h.rpc("resume", recurring_id=rid, reason="Already active")
+            assert await h.row(rid) == after
+            records = await overrides(h, rid)
+            assert [r["actor_id"] for r in records] == [B, B, B]
+            audits = [json.loads(r["measured_state_json"]) for r in records]
+            assert [(a["action"], a["reason"], a["outcome"]) for a in audits] == [
+                ("pause", "Maintenance", "applied"), ("resume", "Maintenance finished", "applied"),
+                ("resume", "Already active", "noop")]
+            assert await h.surface.materialise_due_recurring(now=now + timedelta(hours=23)) == 0
+            assert await occurrences(h) == [] and h.spawn.calls == []
+            assert await h.surface.materialise_due_recurring(now=now + timedelta(days=1)) == 1
+            assert len(await occurrences(h)) == 1 and (await h.row(rid))["missed_count"] == before["missed_count"]
+    asyncio.run(go())
+
+
 def test_alias_rule_pause_keeps_retirement_path_and_set_takes_override(tmp_path):
     async def go():
         async with fd_harness(tmp_path) as h:
@@ -239,9 +287,13 @@ def test_alias_rule_pause_keeps_retirement_path_and_set_takes_override(tmp_path)
             assert await overrides(h) == []
             before = await h.row(rid)
             assert (await h.rpc("update", recurring_id=rid, name="Changed", reason=REASON))["error_code"] == "not_authorized"
-            for verb in ("resume", "run"):
-                assert (await h.rpc(verb, recurring_id=rid))["error_code"] == "not_found"
+            assert (await h.rpc("resume", recurring_id=rid))["error_code"] == "not_authorized"
+            assert (await h.rpc("run", recurring_id=rid))["error_code"] == "not_found"
             assert await h.row(rid) == before
+            result = await h.rpc("resume", recurring_id=rid, reason="Restore predecessor review")
+            assert result["recurring"]["state"] == "active"
+            receipt, = await overrides(h, rid)
+            assert json.loads(receipt["measured_state_json"])["action"] == "resume"
     asyncio.run(go())
 
 
@@ -269,14 +321,19 @@ def test_fd_list_and_get_show_foreign_rule_without_prompt(tmp_path):
 
 @pytest.mark.parametrize("state", ["active", "paused"])
 @pytest.mark.parametrize("verb", ["resume", "delete", "run"])
-def test_fd_cannot_resume_delete_or_run_foreign_rule(tmp_path, state, verb):
+def test_fd_cannot_resume_without_reason_delete_or_run_foreign_rule(tmp_path, state, verb):
     async def go():
         async with fd_harness(tmp_path) as h:
             rid = await foreign(h, account="first", paused=state == "paused")
             before = await h.row(rid)
-            reply = await h.rpc(verb, recurring_id=rid, reason=REASON)
-            assert reply["error_code"] == "not_found", reply
-            assert await h.row(rid) == before
+            if verb == "resume":
+                for fields in ({}, {"reason": "  "}, {"reason": "x" * 501}):
+                    reply = await h.rpc(verb, recurring_id=rid, **fields)
+                    assert reply["error_code"] == "not_authorized", reply
+            else:
+                reply = await h.rpc(verb, recurring_id=rid, reason=REASON)
+                assert reply["error_code"] == "not_found", reply
+            assert await h.row(rid) == before and await overrides(h, rid) == []
             assert await occurrences(h) == [] and h.spawn.calls == []
     asyncio.run(go())
 
@@ -350,11 +407,11 @@ def test_fd_override_replay_conflict_and_atomicity(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("loss", ["rebind", "revoke"])
-@pytest.mark.parametrize("verb", ["update", "pause"])
+@pytest.mark.parametrize("verb", ["update", "pause", "resume"])
 def test_lost_proof_between_lookup_and_commit_refuses_override(tmp_path, monkeypatch, verb, loss):
     async def go():
         async with fd_harness(tmp_path) as h:
-            rid = await foreign(h, account="first")
+            rid = await foreign(h, account="first", paused=verb == "resume")
             before = await h.row(rid)
             reached, release = asyncio.Event(), asyncio.Event()
             original = h.store.front_desk_fence
@@ -410,7 +467,7 @@ def test_without_bound_primary_proof_no_foreign_access(tmp_path, case):
                 await h.write_fixture("INSERT OR REPLACE INTO v2_lifecycle_manager VALUES (1,NULL,NULL,1,1)")
             if case == "stale_generation":
                 await h.open(B)  # the durable binding still names the previous generation
-            for verb, values in (("update", {"account": "second"}), ("pause", {}), ("get", {})):
+            for verb, values in (("update", {"account": "second"}), ("pause", {}), ("resume", {}), ("get", {})):
                 reply = await h.rpc(verb, actor, recurring_id=rid, reason=REASON, **values)
                 assert reply.get("error_code") == "not_found", (verb, reply)
             assert rid not in {row["recurring_id"] for row in (await h.rpc("list", actor))["recurring"]}

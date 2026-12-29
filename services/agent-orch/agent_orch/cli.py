@@ -7209,8 +7209,8 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         simple = recurring_sub.add_parser(name)
         simple.add_argument("recurring_id")
-        if name == "pause":
-            simple.add_argument("--reason", help="required when the bound front desk pauses another creator's rule")
+        if name in ("pause", "resume"):
+            simple.add_argument("--reason", help=f"required when the bound front desk {name}s another creator's rule")
         simple.add_argument("--request-id")
         simple.add_argument("--from", dest="from_stream_id")
         simple.add_argument("--timeout", type=float, default=30.0)
