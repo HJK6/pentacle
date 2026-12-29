@@ -9,8 +9,8 @@ by ``PENTACLE_ASSISTANT_ROLE``; a protected holder keeps its explicit recovery.
 One durable episode exists per dead generation (``v2_assistant_restore_episode``)
 and every transition is written with its audit row in one transaction, so a
 daemon restart at any point continues the same episode instead of starting a
-second one.  Set ``PENTACLE_ASSISTANT_AUTO_RESTORE=0`` to pause automatic recovery.
-An operator can start or retry an episode with the ``assistant.restore`` verb.
+second one.  The automatic trigger is off unless ``PENTACLE_ASSISTANT_AUTO_RESTORE=1``;
+an operator can start or retry an episode with the ``assistant.restore`` verb.
 
 Nothing here designates fleet lifecycle authority or copies a grant. FD
 authority is derived from the current binding, so the resumed generation has
@@ -49,8 +49,8 @@ _FAILED_OUTCOME_STATES = frozenset({"failed", "cancelled"})
 
 
 def parse_auto_restore_flag(environ: dict[str, str]) -> bool:
-    """Recover eligible seats unless explicitly disabled. Reject malformed values."""
-    raw = str(environ.get(AUTO_RESTORE_ENV, "1")).strip()
+    """``1`` enables; unset, empty or ``0`` disables; anything else is an error."""
+    raw = str(environ.get(AUTO_RESTORE_ENV, "")).strip()
     if raw in {"", "0"}:
         return False
     if raw == "1":

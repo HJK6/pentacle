@@ -1470,7 +1470,7 @@ async def run(args: argparse.Namespace) -> int:
 
     # Bound-seat restore for the primary direct-primary composite.  The owner
     # always exists so an operator `assistant.restore` works; it creates
-    # episodes for eligible bindings unless automatic restore is disabled.
+    # episodes on its own only when PENTACLE_ASSISTANT_AUTO_RESTORE=1.
     if assistant_composite.config.enabled:
         import assistant_restore as _assistant_restore
         from assistant_authority_restore import AuthorityRestore
