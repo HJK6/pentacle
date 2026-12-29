@@ -24,7 +24,8 @@ _SECTION = re.compile(r"^##[ \t]+Acceptance Criteria[ \t]*$", re.I)
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
 # A box makes the line a check, also in a heading. After a list sign any one word in it does, so an unknown mark
 # stays open instead of disappearing. Links, footnotes and numbered notes are none.
-_BOX = re.compile(_LEAD.replace(">", ">#", 1) + r"\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])[ \t]*(.*)$")
+_MARK = r"\[(?!\^|\s*\d+\s*\])(\s*[^\]\s]*\s*)\](?![(\[:])"
+_BOX = re.compile(_LEAD.replace(">", ">#", 1) + _MARK + r"[ \t]*(.*)$")
 # An empty box anywhere else in the text cannot be placed, so its row is open.
 _LOOSE = re.compile(r"\[\s+\]")
 _CODE = re.compile(r"(`+).*?\1", re.S)
@@ -161,7 +162,7 @@ def parse_acceptance(text: str, *, parked: bool = False) -> dict:
     for number, line in enumerate(visible_lines(text), 1):
         heading = re.match(r"^(#{1,6})[ \t]+(.*?)[ \t]*$", line)
         box = _box(line)
-        if heading and not box and len(heading[1]) <= 2:
+        if heading and len(heading[1]) <= 2 and not re.search(_MARK, line):  # With a box it ends nothing.
             inside, group = bool(_SECTION.match(line)), ""
             sections += inside
         elif heading and len(heading[1]) == 3:
