@@ -4190,14 +4190,17 @@ class Server:
         )
 
     def _mobile_working_state(self, websocket: Any, state: dict[str, Any]) -> dict[str, Any]:
-        """A mobile summary client gets the failed and unconfirmed inputs, not the whole activity."""
+        """Mobile summary clients receive only queued, failed and unconfirmed input IDs."""
         projected = {key: value for key, value in state.items() if key != "assistant_activity"}
         if "assistant_activity" in state and self._client_assistant_input_results_v1.get(websocket, False):
             # A recorded failure or uncertainty keeps its state after a late answer, so
             # the answer time decides whether the input still needs attention.
+            visible = {"failed", "uncertain"}
+            if self.assistant_composite and state.get("stream_id") == self.assistant_composite.config.stream_id:
+                visible.add("queued")
             projected["assistant_input_results"] = {
                 message_id: item["response_state"] for message_id, item in state["assistant_activity"]["inputs"].items()
-                if item["response_state"] in {"failed", "uncertain"} and not item["final_visible_at"]}
+                if item["response_state"] in visible and not item["final_visible_at"]}
         return projected
 
     @staticmethod
