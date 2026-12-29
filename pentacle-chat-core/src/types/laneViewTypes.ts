@@ -50,6 +50,7 @@ export type LaneViewMember = {
   estimate_first?: { p25: number; median: number; p75: number } | null;
   worked?: { elapsed_h: number | null; censored: boolean; active_h: number | null; seats: number; qa_rounds: number; as_of: string } | null;
   transitions?: Array<{ status: string; at: string }>;
+  recent?: Array<{ kind: string; count?: number; waived?: number }>;
 };
 /** All that grouping reads: a lane's identity and its project, a project's identity and its lanes. */
 export type LaneViewLaneRef = { lane_id: string; project_id?: string | null };
