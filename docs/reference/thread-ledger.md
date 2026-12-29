@@ -1559,8 +1559,14 @@ The first mark decides who answers, also the one the service sets for a direct
 reply. A later correction on a message no lead holds changes only the stored
 mark.
 
-The copy carries the message's files, staged on the lead's host and listed as
-`Files:`, and a voice message's context. The thread's timeline shows the
+The copy carries the message's files, listed as `Files:`, and a voice
+message's context. The service checks that the lead may still read the
+thread before copying files and again before delivering the notice.
+The periodic worker stages one copy at a time per destination host.
+Other notices, even a later text to the same lead, can arrive first.
+The copy carries the original send time. Once the paths are saved, retries
+use that same text. A lead sees each document's short staged name. The
+operator keeps the original name. The thread's timeline shows the
 message while the lead holds it and after the answer, with its files or voice
 length.
 

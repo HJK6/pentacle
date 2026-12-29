@@ -561,14 +561,14 @@ def enrich_timeline(conn, ledger, rows, identity, role, auth, full, direct_reade
                     and row.get("full_text") and not row.get("source_missing")):
                 saved = thread_record.lookup(conn, row["request_id"])
                 if saved and saved["stream_id"] == row["subject_stream"]:
-                    row.update(thread_record.media(conn, saved))
+                    row.update(thread_record.media(conn, saved, operator_view=role == "operator"))
             elif (row["subject_kind"] == "operator_message" and row.get("full_text") and not row["source_missing"]
                   and (thread_home_route.marked(conn, row["subject_stream"], row["subject_id"])
                        or role in {"operator", "desk"}
                        and thread_home_route.ids_of(conn, row["subject_stream"], row["subject_id"]))):
                 sent = conn.execute(f"SELECT * FROM {tags.ROUTE_TABLE} WHERE stream_id=? AND input_identity=?",
                                     (row["subject_stream"], row["subject_id"])).fetchone()
-                row.update(thread_record.media(conn, sent))
+                row.update(thread_record.media(conn, sent, operator_view=role == "operator"))
         if byte_budget is not None:
             # Always return one whole entry so a large message cannot stall the cursor.
             byte_budget -= len(json.dumps(row, ensure_ascii=False).encode())

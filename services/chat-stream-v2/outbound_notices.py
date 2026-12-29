@@ -299,6 +299,8 @@ class OutboundNoticeQueue:
         # Last rowid read per standalone receipt family; wraps after a short page.
         self._receipt_cursor = {"tell": 0, "send": 0}
         self.thread_ledger = None
+        self._file_tasks: dict[str, asyncio.Task] = {}
+        self._copy_hosts: set[str] = set()
         self._guards: dict[str, Guard] = {}
         self._input_checks: dict[str, Callable[..., None]] = {}
         self._terminal_callbacks: dict[str, TerminalCallback] = {}
@@ -369,6 +371,8 @@ class OutboundNoticeQueue:
 
     async def deliver_now(self, notice_id: str, *, lock_held: bool = False) -> bool:
         """Claim and attempt one notice immediately, ignoring its backoff timer."""
+        if notice_id in self._file_tasks:
+            return False
         row = await self.store.claim_outbound_notice(
             notice_id,
             owner=self.owner,
@@ -436,9 +440,12 @@ class OutboundNoticeQueue:
             now=time.time(),
             kinds=kind_set,
             force=force,
+            busy_copy_hosts=tuple(self._copy_hosts),
         )
         completed = 0
         for notice_id in notice_ids:
+            if notice_id in self._file_tasks:
+                continue
             row = await self.store.claim_outbound_notice(
                 notice_id,
                 owner=self.owner,
@@ -447,9 +454,38 @@ class OutboundNoticeQueue:
             )
             if row is None:
                 continue
+            # Only explicit maintenance drains wait for staging. The periodic
+            # sweep must keep delivering notices and running deadline checks.
+            if not force and row["kind"] == "thread_delivery" and json.loads(row["metadata"]).get("attachments"):
+                host = row["recipient_stream_id"].partition(":")[0]
+                if host in self._copy_hosts:
+                    await self._release_copy(row["notice_id"])
+                else:
+                    self._copy_hosts.add(host)
+                    self._file_tasks[notice_id] = asyncio.create_task(self._stage_copy(row, host))
+                continue
             if (await self._deliver_claimed(row)) == "delivered":
                 completed += 1
         return completed
+
+    async def _release_copy(self, notice_id):
+        # Nothing has reached a pane. Give back this attempt so the normal
+        # delivery pass rechecks the recipient and reserves the first input.
+        await self.store.fail_outbound_notice(
+            notice_id, owner=self.owner, error="", next_attempt_at=time.time(),
+            next_action="deliver thread copy", count_attempt=False)
+
+    async def _stage_copy(self, row, host):
+        try:
+            await self._deliver_claimed(row, stage_only=True)
+        except asyncio.CancelledError:
+            await self._release_copy(row["notice_id"])
+            raise
+        except Exception:
+            log.exception("thread file staging failed notice=%s", row["notice_id"])
+        finally:
+            self._copy_hosts.discard(host)
+            self._file_tasks.pop(row["notice_id"], None)
 
     def _error_alerts_due(self, force: bool) -> bool:
         # Only explicit drains pass force (the periodic loop never does), and
@@ -499,7 +535,8 @@ class OutboundNoticeQueue:
             row["notice_id"], owner=row["lease_owner"],
             outcome=outcome_custody.Settlement(error, retry_at, self.config.max_attempts, PROOF_SETTLE_S))
 
-    async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
+    async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False,
+                               stage_only: bool = False) -> str:
         kind = str(row.get("kind") or "")
         metadata = row.get("metadata") or {}
         metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
@@ -593,7 +630,7 @@ class OutboundNoticeQueue:
             lock_factory = self._lock_factories.get(guard_kind)
             if lock_factory is not None:
                 async with lock_factory(row):
-                    return await self._deliver_claimed(row, lock_held=True)
+                    return await self._deliver_claimed(row, lock_held=True, stage_only=stage_only)
         if desk_copy:
             outcome = await self._attempted_desk_copy(row)
             if outcome is not None:
@@ -691,9 +728,16 @@ class OutboundNoticeQueue:
                 raise RuntimeError("outbound transport unavailable")
             if files := metadata.get("attachments"):
                 from thread_home_route import place_files
+                from thread_reply_duty import check_notice
+                recipient = {"to_stream_id": row["recipient_stream_id"],
+                             "notification_answer_generation": metadata["root_generation"]}
                 async with self._lease_renewed(row):
-                    paths = await self.comms.stage_attachments(str(row["recipient_stream_id"]), files)
-                row = await self.thread_ledger.write(partial(place_files, row=row, owner=self.owner, paths=paths))
+                    await self.store.submit(lambda conn: check_notice(self.owner, conn, row["tell_id"], recipient))
+                    paths = await self.comms.stage_attachments(row["recipient_stream_id"], files)
+                    row = await self.thread_ledger.write(partial(
+                        place_files, row=row, owner=self.owner, paths=paths, release=stage_only))
+                if stage_only:
+                    return "staged"
             message = {
                 # The old desk-only input fence still owns managed copies.
                 "_outbound_notice_kind": "spec_completion_subscription" if desk_copy else kind,
@@ -1299,6 +1343,20 @@ class OutboundNoticeQueue:
 
     async def run_forever(self) -> None:
         """Restart sweep plus bounded periodic retry loop."""
+        try:
+            await self._sweep()
+        finally:
+            tasks = list(self._file_tasks.values())
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # A task cancelled before its first step never ran its finally.
+            for notice_id in self._file_tasks:
+                await self._release_copy(notice_id)
+            self._file_tasks.clear()
+            self._copy_hosts.clear()
+
+    async def _sweep(self):
         failures = 0
         delay = NOTICE_FIRST_DELAY_S
         while True:
