@@ -581,6 +581,8 @@ class WorkLanesInventory:
         self._running = specs is None
         self._epoch = 0
         self._index_lock = asyncio.Lock()
+        self._retry_timer: asyncio.TimerHandle | None = None
+        self._retry_ready: Callable[[], bool] | None = None
         self._watcher_start: asyncio.Task[None] | None = None
         path = getattr(store, "path", None)
         root = getattr(specs, "memory_root", None)
@@ -719,38 +721,72 @@ class WorkLanesInventory:
                     self._reconciles_done = self._reconciles_started
                     self._reconcile_done.set()
 
+    def _cancel_index_retry(self) -> None:
+        if self._retry_timer is not None:
+            self._retry_timer.cancel()
+            self._retry_timer = None
+        self._retry_ready = None
+
+    def _retry_after_hold(self, current: Callable[[], bool]) -> None:
+        # Close waiters own _index_dirty. A timer only requests a normal drain.
+        def wake():
+            self._retry_timer = None
+            if self._running and current():
+                self._retry_ready = current
+                self.refresh()
+
+        self._cancel_index_retry()
+        self._retry_timer = asyncio.get_running_loop().call_later(min(15, self.sweep_interval_s / 2), wake)
+
     async def reconcile_index(self, *, force_sweep: bool = False, force_scan: bool = False) -> None:
         if self.specs is None:
             return
         async with self._index_lock:
             sweep = force_sweep or time.monotonic() - self._last_sweep >= self.sweep_interval_s
-            if not sweep and not self._index_dirty and not force_scan:
-                return
+            retry = not (sweep or self._index_dirty or force_scan)
+            if retry:
+                ready, self._retry_ready = self._retry_ready, None
+                if ready is None or not self._running or not ready():
+                    return
             store, specs, epoch = self.store, self.specs, self._epoch
             worker = getattr(store, "_thread", None)
+            root = getattr(store, "lane_publisher_root", None)
+
+            def current():
+                return (store is self.store and specs is self.specs and epoch == self._epoch
+                        and worker is getattr(store, "_thread", None)
+                        and root == getattr(store, "lane_publisher_root", None))
+
             self._index_dirty = False
             started = time.monotonic()
             try:
                 from lane_publication import scan_revision
-                root = getattr(store, "lane_publisher_root", None)
                 revision = await asyncio.to_thread(scan_revision, root) if root else None
+                if retry and not revision:
+                    return
                 scan = await asyncio.to_thread(specs.scan_work_observations)
-                if root and revision and revision == await asyncio.to_thread(scan_revision, root):
+                if revision and revision == await asyncio.to_thread(scan_revision, root):
                     scan["publisher_revision"] = revision
+                elif retry:
+                    return  # Never replace a stored observation with an unverified retry.
                 log.info("work index phase=worktree_sweep duration_s=%.6f", time.monotonic() - started)
-                # A worker cannot be cancelled once scanning. Its late result
-                # belongs only to the Store/lifecycle that requested it.
-                if (store is not self.store or specs is not self.specs or epoch != self._epoch
-                        or worker is not getattr(store, "_thread", None)):
+                if not current() or (retry and not self._running):
                     return
                 started = time.monotonic()
-                await store.reconcile_work_observations(scan, settle_s=self.settle_s, sweep=sweep)
+                result = await store.reconcile_work_observations(scan, settle_s=self.settle_s, sweep=sweep)
                 log.info("work index phase=work_observation_apply duration_s=%.6f", time.monotonic() - started)
             except BaseException:
-                self._index_dirty = True
+                if not retry:
+                    self._index_dirty = True
                 raise
             if sweep:
                 self._last_sweep = time.monotonic()
+            if not root or not self._running or not current() or result.get("stale_scan"):
+                return
+            if scan.get("publisher_revision"):
+                self._cancel_index_retry()
+            elif sweep and not force_scan:
+                self._retry_after_hold(current)
 
     def start(self, interval_s: float = 60.0) -> None:
         if self._periodic is not None:
@@ -790,8 +826,9 @@ class WorkLanesInventory:
 
     async def stop(self) -> None:
         self._running = False
-        await self.worked.stop()
+        self._cancel_index_retry()
         self._epoch += 1
+        await self.worked.stop()
         tasks = [task for task in (self._periodic, self._task) if task is not None]
         for task in tasks:
             task.cancel()
