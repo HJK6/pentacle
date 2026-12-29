@@ -87,22 +87,27 @@ def require_task(conn, thread_id, reason, *, intent=None, **facts):
     return identity
 
 
+def asked(conn, intent):
+    """What the operator asked for themselves with this finish, and when. Called while its task is open."""
+    if intent["actor"]["role"] == "operator":
+        kind = "approval" if "answer" in intent else "Delete"
+        return f"{kind} of {_causes(open_task(conn, intent['thread_id']))[FINISH]['at']}"
+
+
 def ended(conn, intent, code):
-    """What the operator asked for themselves never ends without the desk hearing of it. Called while its task is open."""
+    """What the operator asked for themselves never ends without the desk hearing of it."""
     thread = intent["thread_id"]
-    if intent["actor"]["role"] != "operator":
+    if not (deleted := asked(conn, intent)):
         return
     title = conn.execute("""SELECT title FROM v2_thread_events WHERE thread_id=? AND operation IN ('opened','renamed')
         ORDER BY sequence DESC LIMIT 1""", (thread,)).fetchone()[0]
-    asked = "approval" if "answer" in intent else "Delete"
-    _name(conn, thread_registry.canonical_thread_id(conn, thread), [dict(
-        deleted=f"{asked} of {_causes(open_task(conn, thread))[FINISH]['at']}", title=title, refused=code)])
+    _name(conn, thread_registry.canonical_thread_id(conn, thread), [dict(deleted=deleted, title=title, refused=code)])
 
 
-def _name(conn, thread, asked):
+def _name(conn, thread, items):
     task = open_task(conn, thread)
     before = _causes(task).get(ENDED, {}).get("asked", []) if task else []
-    require_task(conn, thread, ENDED, asked=[*before, *(item for item in asked if item not in before)])
+    require_task(conn, thread, ENDED, asked=[*before, *(item for item in items if item not in before)])
 
 
 def merged(conn, thread, survivor):
