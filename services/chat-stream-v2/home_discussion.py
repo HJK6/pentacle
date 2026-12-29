@@ -699,7 +699,8 @@ def lookup(conn, stream, actor, generation, dispatch):
             from assistant_thread_origins import _accessible
             about = thread_home_route.ids_of(conn, stream, row["input_id"])
             for identity in about:
-                if not _accessible(conn, stream, identity):
+                if (not _accessible(conn, stream, identity)
+                        or thread_home_route.issue_answered(conn, stream, row["input_id"], identity)):
                     continue
                 thread = conn.execute(thread_registry.CURRENT + " AND t.thread_id=?", (stream, identity)).fetchone()
                 assigned = thread_home_route.has_issue_post(conn, stream, row["input_id"], identity)
