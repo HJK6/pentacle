@@ -288,7 +288,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                 progress["members"] = [*progress["members"][:-1], question_member]
         progress["members"] = attribute_members(progress["members"], sessions_by_stream, questions_by_spec, seats_by_spec=by_spec)
     progress["members"] = [{**{k: v for k, v in member.items()
-                               if not k.startswith("_") and (all_members or k not in detail_keys | {"criteria", "transitions"})},
+                               if not k.startswith("_") and (all_members or k not in detail_keys | {"criteria", "checks", "transitions"})},
                              "worked": (worked_by_spec or {}).get(member["spec_id"]),
                              "lead_seat": member.get("lead_seat"),
                              "status_line": _line(member, "status", "status_text"),

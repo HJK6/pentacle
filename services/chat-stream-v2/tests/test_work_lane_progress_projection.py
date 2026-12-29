@@ -107,7 +107,8 @@ def test_four_a1_cells_use_real_parser_projection_offline_and_conflict(tmp_path)
         row = cell["rows"][0]
         for source, member in zip(cell["sources"], row["_members"]):
             facts = parse_work_facts(source["spec"], source["summary"], source["status"])
-            assert all(member[k] == value for k, value in facts.items())
+            # The shared cells predate the check totals, which only the detail page sends.
+            assert all(member[k] == value for k, value in facts.items() if k not in ("checks", "_acceptance_version"))
             folder = root / "work" / source["status"] / source["spec_id"]
             folder.mkdir(parents=True)
             (folder / "spec.md").write_text(source["spec"])

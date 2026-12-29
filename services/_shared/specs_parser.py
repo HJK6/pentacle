@@ -8,6 +8,7 @@ from datetime import date
 import yaml
 from pathlib import Path
 
+from .acceptance import VERSION as ACCEPTANCE_VERSION, parse_acceptance
 from .summary_prose import field_line
 
 DEFAULT_STATUSES = [
@@ -170,27 +171,18 @@ def _section(text: str, heading: str) -> str | None:
     return match[1] if match else None
 
 
-def _criteria(ac: str | None, parked: str | None) -> list[dict]:
-    custom = re.search(r"^### Custom[ \t]*\n(.*?)(?=^### |\Z)", ac or "", re.M | re.S)
-    result = []
-    for mark, body in re.findall(r"^\s*[-*+] \[([ xX])\][ \t]*(.*)$", custom[1] if custom else "", re.M):
-        # Quoted/code examples carry no disposition. Mask them without moving
-        # offsets so the original title (including its code spans) is preserved.
-        declared = re.sub(r"(`+).*?\1|(?<!\w)([\"']).*?\2(?!\w)",
-                          lambda match: " " * len(match[0]) if "waived:" in match[0].lower()
-                          or "tracked:" in match[0] else match[0], body)
-        waiver = re.search(r"\(waived:\s*[^)\s][^)]*\)\.?\s*$", declared, re.I)
-        tracked = re.search(r"\btracked:\s*spec_[A-Za-z0-9_-]+\s*\((?:external_event|operator_action|new_scope)\)\.?\s*$", declared)
-        disposition = ("done" if mark.lower() == "x" else "waived" if waiver else
-                       "tracked" if tracked else "parked" if parked else "open")
-        suffix = waiver or tracked
-        text = body[:suffix.start()].rstrip() if suffix else body
-        bold = re.match(r"\*\*(.+?)\*\*", text)
-        title = " ".join((bold[1] if bold else text).split())
-        result.append({"title": title if len(title) <= 120 else title[:119] + "…", "disposition": disposition})
-        if len(result) == 40:
-            break
-    return result
+CHECK_ROWS = 40
+
+
+def _checks(parsed: dict) -> dict:
+    """Totals of the whole section and at most CHECK_ROWS of its rows, from one reading."""
+    rows = parsed["rows"]
+    if len(rows) > CHECK_ROWS:
+        # What is left goes first; the kept rows stay in file order.
+        rows = sorted(sorted(rows, key=lambda row: row["disposition"] in ("done", "waived"))[:CHECK_ROWS],
+                      key=lambda row: row["line"])
+    return {"criteria": [{"title": row["title"], "disposition": row["disposition"]} for row in rows],
+            "checks": {**parsed["counts"], "listed": len(rows)}}
 
 
 def _transitions(tracking: str, created_at: str | None, status: str) -> list[dict]:
@@ -245,10 +237,6 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
     summary_fm = load_frontmatter(summary_text)  # Both documents must parse coherently.
     spec = _without_fences(spec_text)
     summary = _without_fences(summary_text)
-    ac = _section(spec, "Acceptance Criteria")
-    boxes = re.findall(r"^\s*[-*+] \[([ xX])\][ \t]*(.*)$", ac or "", re.M)
-    checked = sum(mark.lower() == "x" or bool(re.search(r"\(waived:\s*[^)]+\)", body, re.I))
-                  for mark, body in boxes)
     estimate_text = _section(spec, "Estimate") or ""
     # Select the physical declaration BEFORE validation. Invalid latest values
     # suppress history; elapsed_delivery_h remains an immutable delivery baseline.
@@ -277,6 +265,8 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
                 pass
             else:
                 parked = f"{match[1]} {match[2]} — {' '.join(match[3].split())}"
+    acceptance = parse_acceptance(spec_text, parked=parked is not None)
+    counts, listed = acceptance["counts"], acceptance["error"] != "missing"
     status_text, next_text = label("Status"), label("Next action")
     from .checkpoint_policy import parse_checkpoint, bounded_prose
     checkpoint = parse_checkpoint(summary, status)
@@ -290,7 +280,7 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
             organization["_epic_error"] = "work_goal_pair_invalid"
     return {"title": fm.get("title"), "status": status, **organization, **checkpoint,
             "goal_text": goal["text"], "goal_text_truncated": goal["truncated"],
-            "criteria": _criteria(ac, parked), "transitions": _transitions(tracking, fm.get("created_at"), status),
+            **_checks(acceptance), "_acceptance_version": ACCEPTANCE_VERSION, "transitions": _transitions(tracking, fm.get("created_at"), status),
             "status_line": field_line("status", checkpoint.get("status_text")),
             "next_line": field_line("next_action", checkpoint.get("next_action_text")),
             "blocked_line": field_line("blockers", checkpoint.get("blockers_text")),
@@ -300,8 +290,8 @@ def parse_work_facts(spec_text: str, summary_text: str, status: str) -> dict:
             "_blocked_by": _blocked_by(summary_fm.get("blocked_by")),
             **({"parked_declaration": parked} if parked else {}),
             "terminal": status if status in ("completed", "deprecated") else None,
-            "ac_checked": checked if ac is not None else None,
-            "ac_total": len(boxes) if ac is not None else None,
+            "ac_checked": counts["passed"] + counts["waived"] if listed else None,
+            "ac_total": counts["total"] if listed else None,
             "estimate": estimate, "estimate_first": estimate_first, "estimate_exempt": estimate_exempt,
             "status_text": status_text, "next_action_text": next_text}
 

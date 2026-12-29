@@ -1,9 +1,9 @@
 """Validate a spec's existing lane display fields at an owner checkpoint.
 
 The lane UI already renders acceptance counts, status, next action and the
-remaining estimate parsed by ``parse_work_facts``. This module only reports
-which of those existing fields would be missing or malformed, with the exact
-line to fix. It reads the current files, never a cached observation, and never
+remaining estimate parsed by ``parse_work_facts``. This module reports which of
+those existing fields would be missing or malformed, with the exact line to fix,
+and a completed item whose checks are not resolved. It reads the current files, never a cached observation, and never
 certifies that a checkbox is true.
 """
 from __future__ import annotations
@@ -16,7 +16,8 @@ import subprocess
 import time
 from typing import Any
 
-from .specs_parser import _section, _without_fences, parse_work_facts
+from .acceptance import explain, finished_findings
+from .specs_parser import _section, _without_fences, load_frontmatter, parse_work_facts
 from .specs_service import SOURCE_READ_ERRORS, _decode_identity_bytes, _input_token
 
 ESTIMATE_FORMS = ("`- remaining_work_h: <p25>–<p75> (median <m>) as_of YYYY-MM-DD [provisional]`, "
@@ -123,8 +124,13 @@ def work_checkpoint(spec_id: str, *, root: str | Path | None = None, report_stat
                 "error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__}
     facts, found = checkpoint_deficiencies(spec_text, summary_text, status)
     facts["source_changed_at"] = datetime.fromtimestamp(changed, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    warnings = []
+    if status == "completed":
+        errors, warnings = finished_findings(spec_text, load_frontmatter(spec_text).get("completed_at"))
+        if errors:
+            found.append({"field": "acceptance", "code": "acceptance_unresolved", "fix": explain(spec_id, errors)})
     result = {"state": "invalid" if found else "valid", "spec_id": spec_id, "facts": facts,
-            "deficiencies": found, "error": None, "policy_revision": facts["checkpoint_policy_revision"],
+            "deficiencies": found, "error": None, **({"warnings": [explain(spec_id, warnings)]} if warnings else {}), "policy_revision": facts["checkpoint_policy_revision"],
             "source_revisions": {"spec.md": hashlib.sha256(reader.consumed[Path(folder) / "spec.md"].content).hexdigest(),
                                  "summary.md": hashlib.sha256(summary[1]).hexdigest()}}
     if report_status:

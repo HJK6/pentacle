@@ -107,7 +107,7 @@ A work item closes with one explicit disposition:
 - **Tracked:** remaining changes are committed and pushed to a named branch with an owned, resumable work record describing what remains. This does not satisfy an original request to ship when shipping prerequisites are still owned and actionable.
 - **Handed off:** a named successor accepts ownership with the spec, artifact identity, authority, evidence and next action intact.
 
-Check or explicitly waive every acceptance criterion with its reason and authority. Keep owned working trees clean. Include a short retrospective of lessons, not raw logs. Keep unfinished requirements in the active item; use separate backlog specs only for actual out-of-scope work. Do not use a deadline or a growing backlog to redefine success.
+Check or explicitly waive every acceptance criterion with its reason and authority, `(waived: reason)` at the end of the row. Then complete the item with [`scripts/complete_work_item.py`](../../README.md#create-a-spec), which refuses while a check is open. Keep owned working trees clean. Include a short retrospective of lessons, not raw logs. Keep unfinished requirements in the active item; use separate backlog specs only for actual out-of-scope work. Do not use a deadline or a growing backlog to redefine success.
 
 ## Keeping derived guidance in step
 

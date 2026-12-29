@@ -13,9 +13,12 @@ import yaml
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .acceptance import VERSION as ACCEPTANCE_VERSION
 from .specs_parser import WORK_SPEC_ID_RE, load_frontmatter, parse_work_facts
 
 MATERIAL_FIELDS = ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt", "status_text", "next_action_text", "criteria", "transitions")
+# What a change event says about the item before and after.
+EVENT_FIELDS = ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt")
 
 
 class WorkFilesUnsettled(ValueError):
@@ -55,7 +58,9 @@ def read_work_candidate(folder: Path, status: str, *, now: float, quiet_s: float
     if (not unsettled and previous is not None and previous.get("quality") == "fresh"
             and previous.get("_analysis_desk_key") == desk
             and previous.get("path") == str(folder) and previous.get("source_hash") == digest):
-        if previous.get("facts", {}).get("checkpoint_policy_revision") == policy_revision():
+        facts = previous.get("facts", {})
+        if (facts.get("checkpoint_policy_revision") == policy_revision()
+                and facts.get("_acceptance_version") == ACCEPTANCE_VERSION):
             return copy.deepcopy(previous)
     try:
         fm = load_frontmatter(texts[0])
@@ -88,6 +93,12 @@ def unresolved_member(spec_id: str, quality: str = "missing", error: str | None 
             "terminal": None, "ac_checked": None, "ac_total": None, "estimate": None, "estimate_exempt": False,
             "status_text": None, "next_action_text": None, "source_changed_at": None,
             "observation": {"quality": quality, "observed_at": None, "error": error}, "obs_rev": 1}
+
+
+def _event_facts(facts: dict) -> dict:
+    # A reading without check totals cannot tell a pass from a waiver, so it names no waivers.
+    checks = facts.get("checks")
+    return {**{k: facts.get(k) for k in EVENT_FIELDS}, **({"ac_waived": checks["waived"]} if checks else {})}
 
 
 def advance_observation(spec_id: str, previous: dict | None, candidate: dict, *, now: float,
@@ -138,7 +149,10 @@ def advance_observation(spec_id: str, previous: dict | None, candidate: dict, *,
         # the new line is a baseline, as for checkpoint_changed_at.
         prior_line = (old.get("status_line") if old is not None and old.get("checkpoint_policy_revision")
                       == facts.get("checkpoint_policy_revision") else None)
-        progressed = old is not None and (
+        # A new parser version reads an unchanged file differently: a new baseline, no activity.
+        reread = (old is not None and record.get("source_hash") == candidate["source_hash"]
+                  and old.get("_acceptance_version") != facts.get("_acceptance_version"))
+        progressed = old is not None and not reread and (
             old.get("status") != facts.get("status")
             or isinstance(old.get("ac_checked"), int) and isinstance(facts.get("ac_checked"), int)
             and facts["ac_checked"] > old["ac_checked"]
@@ -146,12 +160,11 @@ def advance_observation(spec_id: str, previous: dict | None, candidate: dict, *,
         if progressed:
             record["progress_source_revisions"] = candidate.get("document_revisions") or {}
             record["progress_epoch"] = now
-        if material:
-            fields = ("status", "ac_checked", "ac_total", "estimate", "estimate_exempt")
+        if material and not reread:
             change = {"spec_id": spec_id, "obs_rev": rev,
-                      "prior": {**{k: old.get(k) for k in fields}, "status_line": prior_line,
+                      "prior": {**_event_facts(old), "status_line": prior_line,
                                 "blocked_line": old.get("blocked_line")},
-                      "next": {**{k: facts.get(k) for k in fields}, "status_line": facts.get("status_line"),
+                      "next": {**_event_facts(facts), "status_line": facts.get("status_line"),
                                "blocked_line": facts.get("blocked_line")},
                       "source_changed_at": source_changed}
         record.update(member=member, last_good=copy.deepcopy(facts), path=candidate["path"],

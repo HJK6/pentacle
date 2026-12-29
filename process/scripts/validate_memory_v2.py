@@ -41,6 +41,7 @@ from memory_frontmatter import (
     validate_frontmatter,
 )
 from strict_memory_loader import StrictLoaderError
+from acceptance import explain, finished_findings
 
 
 SCHEMA_PATH = ROOT / "schema" / "document.schema.json"
@@ -302,6 +303,33 @@ def _check_retro_lint(docs: dict, root: Path = ROOT) -> tuple[list, list]:
         else:
             warnings.append(msg)
     return errors, warnings
+
+
+def _check_acceptance_lint(docs: dict, root: Path = ROOT, listed: bool = False) -> tuple[list, list]:
+    """A completed spec has every acceptance check resolved (see acceptance.py).
+
+    An error from the day the rule starts, by completed_at. Older records give
+    one warning with their number; `listed` names them.
+    """
+    errors, old = [], []
+    for doc_id, doc in docs.items():
+        parts = doc["path"].split("/")
+        if len(parts) < 4 or parts[:2] != ["work", "completed"] or parts[-1] != "spec.md":
+            continue
+        try:
+            text = (root / doc["path"]).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        found, earlier = finished_findings(text, doc["metadata"].get("completed_at"))
+        if found:
+            errors.append(explain(doc_id, found))
+        if earlier:
+            old.append(explain(doc_id, earlier))
+    warnings = []
+    if old:
+        warnings.append(f"{len(old)} older completed item(s) have unresolved acceptance checks; "
+                        "they stay as they are. List them with --list-unresolved.")
+    return errors, warnings + (old if listed else [])
 
 
 def _check_live_work_folder_shape(
@@ -605,6 +633,10 @@ def main(argv=None) -> int:
         "--source-only", action="store_true",
         help="Validate source documents without requiring regenerated catalogs",
     )
+    parser.add_argument(
+        "--list-unresolved", action="store_true",
+        help="Name the older completed items whose acceptance checks are not resolved",
+    )
     args = parser.parse_args(argv)
 
     # Load and validate the schema itself first
@@ -691,6 +723,9 @@ def main(argv=None) -> int:
     retro_errors, retro_warnings = _check_retro_lint(docs)
     errors.extend(retro_errors)
     warnings.extend(retro_warnings)
+    check_errors, check_warnings = _check_acceptance_lint(docs, listed=args.list_unresolved)
+    errors.extend(check_errors)
+    warnings.extend(check_warnings)
     shape_errors, shape_warnings = _check_live_work_folder_shape(ROOT, live_statuses)
     errors.extend(shape_errors)
     warnings.extend(shape_warnings)

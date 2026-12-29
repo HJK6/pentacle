@@ -156,10 +156,13 @@ def test_real_index_show_and_material_journal(tmp_path, monkeypatch):
         shown = await server._on_work_lanes_show({"lane_id": stored["lane_id"], "_auth_context": operator})
         item = shown["members"][0]
         assert item["criteria"] == [{"title": "First check", "disposition": "open"}]
+        assert item["checks"] == {"passed": 0, "waived": 0, "open": 1, "tracked": 0, "parked": 0, "total": 1, "listed": 1}
+        assert not [key for key in item if key.startswith("_")]
         assert item["transitions"] == [{"status": "backlog", "at": "2026-01-01"}, {"status": "in_progress", "at": "2026-01-03"}]
         assert item["status_line"] == "Tests pass. Review pending"
         inventory = await server.work_lanes.current()
         assert "criteria" not in inventory["lanes"][0]["members"][0]
+        assert "checks" not in inventory["lanes"][0]["members"][0]
         assert "transitions" not in inventory["lanes"][0]["members"][0]
         for offset, (before, after) in enumerate((("First check", "Second check"), ("2026-01-03", "2026-01-04")), 1):
             path.write_text(path.read_text().replace(before, after))

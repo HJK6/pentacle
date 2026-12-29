@@ -57,7 +57,7 @@ def test_custom_criteria_order_dispositions_and_bounds():
 - parked: 2026-02-01 operator:decision — Waiting for a prerequisite.
 ## Acceptance Criteria
 ### Common
-- [x] **Common check** — not included.
+- [x] **Common check** — included.
 ### Custom
 - [ ] **Title** — details.
 - [x] Done `code`.
@@ -67,12 +67,13 @@ def test_custom_criteria_order_dispositions_and_bounds():
 """
     facts = parse_work_facts(spec(body, "blocked"), "", "blocked")
     assert facts["criteria"] == [
+        {"title": "Common check", "disposition": "done"},
         {"title": "Title", "disposition": "parked"},
         {"title": "Done `code`.", "disposition": "done"},
         {"title": "Waived check", "disposition": "waived"},
         {"title": "Tracked check", "disposition": "tracked"},
         {"title": "`code` stays.", "disposition": "parked"}]
-    assert parse_work_facts(spec(body), "", "in_progress")["criteria"][0]["disposition"] == "open"
+    assert parse_work_facts(spec(body), "", "in_progress")["criteria"][1]["disposition"] == "open"
     many = "## Acceptance Criteria\n### Custom\n" + "\n".join("- [ ] " + "z" * 121 for _ in range(41))
     criteria = parse_work_facts(spec(many), "", "in_progress")["criteria"]
     assert len(criteria) == 40 and all(item["title"] == "z" * 119 + "…" for item in criteria)

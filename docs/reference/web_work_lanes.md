@@ -169,9 +169,16 @@ The inventory's existing eight inline members carry optional display facts:
 `criteria` and `transitions`; complete readers accumulate one source revision
 as defined in the [wire contract](../../services/chat-stream-v2/docs/work-lanes.md#live-detail-pages).
 These detail arrays are absent from inventory and list frames.
-Criteria include only the spec's Custom acceptance criteria, in source order,
-with `open`, `done`, `waived`, `tracked` or `parked` dispositions. Titles keep
-code spans; at most forty titles of 120 characters are emitted. Consumers may
+Criteria cover the whole Acceptance Criteria section, in source order, with
+`open`, `done`, `waived`, `tracked` or `parked` dispositions. Titles keep
+code spans; at most forty titles of 120 characters are emitted, unresolved ones
+first. `checks` counts the whole section as `passed`, `waived`, `open`,
+`tracked`, `parked` and `total`, with `listed` for the criteria sent. Both come
+from one reading of one file, so `ac_checked` is passed plus waived. A member
+without `checks` comes from an older daemon, whose criteria are the Custom rows
+only and prove nothing about the rest. The row rules are in
+`services/_shared/acceptance.py`, with shared examples in
+`pentacle-chat-core/tests/fixtures/acceptance-cases.json`. Consumers may
 sort open criteria first. Transitions translate the source lifecycle's leaving
 date into the next lifecycle's entry date, begin at `created_at`, and retain
 the newest eight entries in chronological order.

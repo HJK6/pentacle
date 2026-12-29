@@ -150,8 +150,15 @@ def _trail_entries(event: dict[str, Any]) -> list[dict[str, Any]]:
         line = after.get("blocked_line")
         entries.append({**base, "kind": "blocked", "text": line[:160] if isinstance(line, str) else None})
     checked = prior.get("ac_checked"), after.get("ac_checked")
-    if all(isinstance(value, int) for value in checked) and checked[1] > checked[0]:
-        entries.append({**base, "kind": "checks", "count": checked[1] - checked[0]})
+    if all(isinstance(value, int) for value in checked):
+        waived = prior.get("ac_waived"), after.get("ac_waived")
+        if all(isinstance(value, int) for value in waived):
+            rise = max(0, waived[1] - waived[0])
+            passes = max(0, checked[1] - waived[1] - checked[0] + waived[0])
+            if passes or rise:
+                entries.append({**base, "kind": "checks", "count": passes, "waived": rise})
+        elif checked[1] > checked[0]:  # An older reading: passes and waivers in one number.
+            entries.append({**base, "kind": "checks", "count": checked[1] - checked[0]})
     # The payload carries a null prior line when the policy revision changed.
     line = after.get("status_line")
     if isinstance(prior.get("status_line"), str) and isinstance(line, str) and line != prior["status_line"]:

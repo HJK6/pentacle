@@ -730,6 +730,7 @@ or seats left on stopped items. Legacy lanes stored as paused with reason
 - **Checkpoint.** `_shared/work_checkpoint.py` reads the current spec/summary with the existing parser.
   - Unrelated spec body publication is allowed only when a fresh seal proves the same declared identity. Board membership, aliases and uniqueness remain checked; the reported spec and summary are bound to their captured bytes. Membership changes and writes during a bounded read still return unverifiable. Other identity and WIP consumers keep the full byte seal.
   - It reports missing `## Acceptance Criteria`, missing `**Status** —`, and, for open specs, missing `**Next action** —`. It also reports a last `remaining_work_h` declaration that is not numeric, not `n/a — umbrella|coordination` and not `unknown — <reason>`. Each finding carries its exact fix.
+  - A completed item with unresolved acceptance checks is a finding (`acceptance_unresolved`) from the day the rule starts, by `completed_at`. An older one appears under `warnings` only. See [completing an item](../../../process/README.md#create-a-spec). `PENTACLE_COMPLETION_CHECKS=off` in the daemon's environment turns this off.
   - `unknown — <reason>` stays a null estimate on the wire, so the `estimate_missing` FLAG keeps it visible.
   - A new commission's reply and `spec assign` carry the result as a warning, never a refusal.
   - Reports from an open lead with a persisted assignment carry `work_checkpoint` (state, facts, deficiencies) as diagnostic information and store it in `extras`, outside the replay identity. Invalid formatting does not prevent report ingestion; an unreadable memory root returns `unverifiable`. Replays and other seats are unchanged.
@@ -964,7 +965,9 @@ to 120 JSON bytes) and `recent`. `blocked_by` is parsed but never sent.
 **Progress trail.** `item_change` payload `prior`/`next` gain `status_line` and
 `blocked_line`; `prior.status_line` is null when the policy revision changed.
 `recent` lists at most six newest-first entries: `note` (`text`, a valid Status
-line replaced by a different valid line), `checks` (`count`, the checked rise),
+line replaced by a different valid line), `checks` (`count`, the rise in passes,
+and `waived`, the rise in waivers; without `waived` the entry is from an older
+reading and `count` covers both), a new parser on an unchanged file adds none,
 `done` (stage became completed) and `blocked` (`text`, the `blocked_line` then,
 or null). Every entry has `at`, `spec_id` and `kind`. It appears on
 `projection.recent` for the whole lane, on `selected_goal` for that goal's

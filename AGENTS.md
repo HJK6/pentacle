@@ -32,4 +32,4 @@ Coordinate conflicting shared resources. Harnesses release only resources they o
 
 Document the shipped behavior and setup. Keep raw receipts in the work item's `_artifacts/` directory, outside the public source distribution when they contain local data. Record artifact, harness, configuration and environment identity with acceptance evidence.
 
-Close only as shipped, tracked or handed off under the development guide. Do not move unfinished acceptance requirements into a new backlog item to claim completion. A real out-of-scope defect may have a separate owned spec. Commit only owned files, run local gates before push, and leave a concise retrospective and a resumable record.
+Close only as shipped, tracked or handed off under the development guide. Complete an item with `process/scripts/complete_work_item.py`; it refuses while an acceptance check is neither ticked nor waived with a reason. Do not move unfinished acceptance requirements into a new backlog item to claim completion. A real out-of-scope defect may have a separate owned spec. Commit only owned files, run local gates before push, and leave a concise retrospective and a resumable record.
