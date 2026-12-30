@@ -32,13 +32,16 @@ import work_lane_vacancy
 #
 # An open task can have several causes. A discussion decision settles only its own cause.
 
-LOSS, DONE, FINISH, ENDED = "loss", "done", "finish", "ended"
+LOSS, DONE, FINISH, ENDED, FILING = "loss", "done", "finish", "ended", "filing"
 COLUMNS = dict(task_id="TEXT", task_reasons="TEXT", task_due_at="TEXT", task_end="TEXT", finish_intent="TEXT",
                judgment="TEXT", early_input="TEXT", hold_frontier="TEXT")
 #: An open task is told again after this long, and after a failed delivery after that long.
 REMIND_S, RETRY_S = 300, 30
 #: A finish or a replacement on its way is no reason to remind. A finish that still waits after this long is.
 WAITING_S = 3600
+#: What a thread's unfiled answers were at the last look, and until when that stands. Reading a whole thread at
+#: every pass costs too much. A restart only looks again.
+_UNFILED = {}
 
 
 def initialize(conn):
@@ -169,7 +172,7 @@ def due(conn, ledger, desk):
         task = scan.present(task)
         if not task:
             continue
-        ready = _ready_key(task, lead) if lead and not problem and set(_causes(task)) != {DONE} else None
+        ready = _ready_key(task, lead) if lead and not problem and not set(_causes(task)) <= {DONE, FILING} else None
         items.append(dict(thread_id=row["thread_id"], title=row["title"], task_id=task["task_id"],
                           reasons=list(_causes(task)), since=min(c["at"] for c in _causes(task).values()),
                           retry_at=task["task_due_at"], lead=lead and dict(lead), ready_key=ready,
@@ -194,7 +197,7 @@ def confirm_ready(conn, thread_id, stream, key, reference, desk):
                             (lead["assignment_sequence"],)).fetchone()[0]
     causes = _causes(task)
     # A finish that waits was decided for the thread, whoever leads it. It ends by itself or by a new decision.
-    ending = [name for name in causes if name != DONE and (name != FINISH or not task["finish_intent"])]
+    ending = [name for name in causes if name not in (DONE, FILING) and (name != FINISH or not task["finish_intent"])]
     since = max(tags.instant(at) for at in (assigned, *(causes[name]["at"] for name in ending)))
     # The agent's own message to this desk proves both that it runs and that it can answer.
     if ((delivery.get("from_stream_id"), delivery.get("to_stream_id")) != (stream, desk[0])
@@ -245,16 +248,24 @@ def _body(scan, task, lead, problem, *, retry=False):
     if ENDED in causes:
         why += [f"The operator's {item['deleted']} for \"{item['title']}\" ended without closing it. "
                 + thread_registry.lifecycle.refused_words(item["refused"]) for item in causes[ENDED]["asked"]]
+    if FILING in causes:
+        waiting = ", ".join(causes[FILING]["answers"])
+        why.append(f"An answer the operator gave on a card is not filed in this thread yet: {waiting}. Until it is, "
+                   "do not judge or finish the thread. It is checked again once the answer is filed.")
     owed = _owed(conn, thread)
     lines = [f"\"{title}\" needs you.", *why, f"You owe {owed} answer{'' if owed == 1 else 's'} there." if owed else "No answer is owed there."]
     if owed and thread_leads.gone(conn, lead):  # Until there is an agent the desk may answer itself.
         lines += ["To read them and answer yourself:", f"{ledger} pending-replies {thread} --json"]
+    if set(causes) == {FILING}:
+        return "\n".join(lines)
     if lead and not problem:
         if LOSS in causes or (not intent and not assess):
             lines += [f"To go on with {lead['stream_id']}, let it read the thread and tell you so. Then:",
                       f"{ledger} lead set {thread} --stream {lead['stream_id']} --ready-for {_ready_key(task, lead)} --reference TELL_ID"]
     else:
         lines += _new_agent(scan, task)
+    if FILING in causes:
+        return "\n".join(lines)
     revision = thread_registry.revision(conn, thread, scan.ledger.questions_path)
     return "\n".join([*lines, "To finish it. What is still open becomes yours:",
                       f'{ledger} finish {thread} --expected-revision {revision} --reason "ONE LINE FOR THE OPERATOR"'])
@@ -556,6 +567,8 @@ class Scan:
             if told and now - opened < REMIND_S:
                 return None  # The stuck replacement, the vacant work lane or the service before its update has told the desk.
         else:
+            if last["delivered_at"] and set(_causes(task)) == {FILING}:
+                return None  # The desk hears once that an answer waits to be filed. Filing it ends the task.
             number = int(last["notice_id"].rsplit(":", 1)[1])
             if last["delivered_at"]:
                 wait = tags.instant(last["delivered_at"]).timestamp() + REMIND_S
@@ -601,6 +614,23 @@ class Scan:
             "SELECT count(*) FROM v2_thread_events WHERE thread_id=? AND operation='lead_set'",
             (task["thread_id"],)).fetchone()[0] == 1
 
+    def _filing(self, thread, task):
+        """An operator answer that waits to be filed after the quiet hour. Filing it brings back the regular check."""
+        conn, now = self.conn, time()
+        known = _UNFILED.get(thread)
+        if not known or not known[0] - REMIND_S <= now < known[0]:
+            try:
+                desk = thread_review_events.binding(conn, self.ledger)
+            except ValueError:
+                return
+            known = _UNFILED[thread] = now + REMIND_S, thread_discussion.unfiled(
+                conn, self.ledger, thread, desk[0], datetime.fromtimestamp(now, timezone.utc))
+        ids, cause = known[1], task and _causes(task).get(FILING)
+        if ids and not (cause and cause["answers"] == ids):
+            yield partial(require_task, conn, thread, FILING, answers=ids)
+        elif cause and ids == []:  # None is doubt, which changes nothing.
+            yield partial(_drop, conn, task, FILING, kind="filed")
+
     def changes(self):
         """Steps for the caller's transaction, in order. Each one is applied before the next is asked for."""
         conn = self.conn
@@ -614,6 +644,8 @@ class Scan:
             if standing is None:
                 continue
             lead, problem = standing
+            yield from self._filing(thread, task)
+            task = open_task(conn, thread)
             if not task and not problem:
                 yield from self._quiet(thread)
             elif task and DONE in _causes(task):

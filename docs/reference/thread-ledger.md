@@ -1391,9 +1391,11 @@ the operator never wrote there. Lead replies and work updates never move that
 deadline. Missing next steps no longer hold the question back. The task names
 them, and says when the operator has not written since the opening. A New
 Chat in which nobody has written can be finished without asking its agent.
-Outstanding replies, questions, feedback, promises, holds, a card answer that
-is not filed yet and uncertain input order or evidence still delay the quiet
-assessment. A new operator input supersedes an older discussion assessment,
+Outstanding replies, questions, feedback, promises, holds and uncertain input
+order or evidence still delay the quiet assessment. When a verified card
+answer of the operator is still not filed in the thread an hour after the
+latest input, the desk is told once, with no verdict or finish to offer. The
+quiet check looks again once the answer is filed. A new operator input supersedes an older discussion assessment,
 even when two messages have the same timestamp. A timer cannot close a thread.
 
 Use an open assessment to record what remains. This ends the discussion

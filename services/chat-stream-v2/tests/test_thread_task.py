@@ -961,6 +961,51 @@ async def test_consumed_unfiled_answer_blocks_assessment_and_pending_finish(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("judged", [False, True])
+async def test_unfiled_answer_is_told_once_and_checked_again_once_filed(tmp_path, monkeypatch, judged):
+    """After the quiet hour the desk hears once that an answer waits to be filed, with no verdict and no finish."""
+    from test_thread_review import cleanup
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        if judged:  # A pending check stays hidden behind the unfiled answer.
+            assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "late", "dedup_key": "late", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Which?", "body": "Pick", "response_mode": "free_text"})
+        await h.ledger.request("tag.add", {"subject": "question:late", "tag": "thread:" + h.thread}, OPERATOR)
+        h.db.answer_agent_question_for_notification(card["notification_id"], {
+            "actor_class": "direct_operator", "actor_verified": True, "text": "Small"})
+        h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+        await asked(h, monkeypatch)
+
+        async def told():
+            prefix = f"thread-help:assignment:{h.thread}:"
+            return [n for n in await notices(h) if n["notice_id"].startswith(prefix)]
+        for at in (2, 24):
+            assert await look(h, monkeypatch, said + at * QUIET) == ["done", "filing"][not judged:]
+            [item] = [i for i in await h.store.submit(lambda c: staffing.due(
+                c, h.ledger, h.ledger.composite.owed.binding(c)["stream_id"])) if i["thread_id"] == h.thread]
+            assert item["reasons"] == ["filing"] and item["ready_key"] is None
+            text = item["text"]
+            assert "not filed in this thread yet: late." in text
+            assert not any(word in text for word in ("thread finish", "To finish it", "--ready-for", "review kind open"))
+            [notice], stamp = await told(), tags.timestamp(said + at * QUIET)
+            await h.store.submit(lambda c: (c.execute("UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=?",
+                                                      (stamp, notice["notice_id"])), c.commit()))
+        if judged:  # Without a pending check neither of them reads the discussion.
+            with pytest.raises(ValueError, match="thread_revision_conflict"):
+                await reviewed(h, h.desk, review={"kind": "open", "reason": "More revisions."})
+            with pytest.raises(ValueError, match="thread_revision_conflict"):
+                await cleanup(h, h.desk)
+        await h.ledger.request("tag.add", {"subject": "answer:late", "tag": "thread:" + h.thread}, OPERATOR)
+        if judged:  # The filed answer is new input, so the old check ends first.
+            assert not await look(h, monkeypatch, said + 25 * QUIET)
+        assert await look(h, monkeypatch, said + 26 * QUIET) == ["done"]
+        assert "not filed" not in (await asked(h, monkeypatch))[h.thread]
+
+
+@pytest.mark.asyncio
 async def test_discussion_decision_preserves_checkpoint_and_message_replaces_hold_deadline(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         said = tags.instant((await decide(h))["happened_at"])
