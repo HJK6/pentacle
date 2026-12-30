@@ -1384,24 +1384,35 @@ threads and Home. The thread gets one task for the desk when a lead is
 missing or stopped, its seat is lost, or the current account has a confirmed
 refusal or exhausted usage. Idle time and missing or stale usage readings do
 not establish a loss. It also gets one when its lead saves that the
-discussion is over. A fallback asks once after an hour from the latest
-accepted operator message or verified card answer, or from the opening when
-the operator never wrote there. Lead replies and work updates never move that
-deadline. Missing next steps no longer hold the question back. The task names
-them, and says when the operator has not written since the opening. A New
-Chat in which nobody has written can be finished without asking its agent.
-Outstanding replies, questions, feedback, promises, holds and uncertain input
-order or evidence still delay the quiet assessment. When a verified card
-answer of the operator is still not filed in the thread an hour after the
-latest input, the desk is told once, with no verdict or finish to offer. The
-quiet check looks again once the answer is filed. A new operator input supersedes an older discussion assessment,
-even when two messages have the same timestamp. A timer cannot close a thread.
+discussion is over.
 
-Use an open assessment to record what remains. This ends the discussion
-check and preserves independent tasks. No more timed reviews are due until
-the next operator input. When a specific promise is outstanding, include
-its owed ID as a separate word in the reason. The lead may cite a subsequent
-publication resolving that promise to request a new assessment once.
+The desk finishes the thread when the conversation is over. To keep it
+open, identify who owes which reply or decision, or record the operator’s
+request to wait. Running work and transferable updates do not keep a
+discussion open. On [finish](#finish-a-thread), work stays with its owner.
+The desk takes over remaining duties and sends progress in the main chat.
+
+The fallback checks after an hour from the latest accepted operator
+message or verified card answer. If there is none, count from opening
+or reopening. Lead replies and work updates never move the deadline.
+After an upgrade, the desk reconsiders pre-upgrade decisions once.
+New decisions stand until the exchange changes. A new operator input
+supersedes an older assessment even at the same timestamp.
+A timer cannot close a thread.
+
+Outstanding replies, including delegated replies, open questions, operator
+feedback, holds, requested previews and uncertain input order or evidence
+delay the check. A transferable promise does not. The desk keeps the
+same promise ID and due time. Missing next steps appear in the task
+without delaying it. If a verified operator card answer remains unfiled
+for an hour, the desk gets a reminder without a verdict or
+finish to offer. The check resumes after filing.
+
+Use `thread place` with review kind `open` to record who owes which
+reply or decision. This preserves independent tasks. When a specific promise is outstanding,
+include its owed ID as a separate word in the reason. The lead may cite
+a subsequent publication resolving that promise to request a new
+assessment once.
 
 During the ordinary desk sweep, check new or changed generated titles.
 Replace a garbled name or placeholder only when the discussion gives a
