@@ -589,7 +589,8 @@ async def launch(ledger, choices, proof, token):
         async with asyncio.timeout(25):
             while result.get("state") in ("starting", "queued"):
                 await asyncio.sleep(0.25)
-                result = await ledger.server._on_await_spawn({"spawn_request_id": token, "_auth_context": proof})
+                # The request alone can still name an earlier try that failed.
+                result = await ledger.server._on_await_spawn({"spawn_request_id": token, "stream_id": sid, "_auth_context": proof})
     except TimeoutError as exc:
         raise ValueError("thread_spawn_pending") from exc
     session = result.get("session") or {}
