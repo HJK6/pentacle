@@ -221,7 +221,7 @@ def _owed(conn, thread):
     return sum(not any(thread_duties.taken(conn, stream, source, *item) for source in sources) for item in found)
 
 
-def _body(scan, task, lead, problem, *, retry=False):
+def _body(scan, task, lead, problem, *, retry=False, told=False):
     """Which thread, why, what it owes, and the commands ready to copy. Each one is accepted as things stand now."""
     conn = scan.conn
     thread, causes, ledger = task["thread_id"], _causes(task), "agent-orch thread-ledger thread"
@@ -248,7 +248,7 @@ def _body(scan, task, lead, problem, *, retry=False):
     if ENDED in causes:
         why += [f"The operator's {item['deleted']} for \"{item['title']}\" ended without closing it. "
                 + thread_registry.lifecycle.refused_words(item["refused"]) for item in causes[ENDED]["asked"]]
-    if FILING in causes:
+    if FILING in causes and not told:
         waiting = ", ".join(causes[FILING]["answers"])
         why.append(f"An answer the operator gave on a card is not filed in this thread yet: {waiting}. Until it is, "
                    "do not judge or finish the thread. It is checked again once the answer is filed.")
@@ -551,6 +551,13 @@ class Scan:
         if not task:
             return None
         last, number, now = self._last(task), 0, time()
+        filing = _causes(task).get(FILING)
+        # Only a notice written after this cause began names its answers. An older one of the same task does not count.
+        told = bool(filing) and conn.execute("""SELECT 1 FROM v2_outbound_notices WHERE notice_id GLOB ? AND notice_id>?
+            AND recipient_stream_id=? AND delivered_at IS NOT NULL LIMIT 1""",
+            (self._prefix(task) + "*", filing["after"], desk[0])).fetchone() is not None
+        if told and set(_causes(task)) == {FILING}:
+            return None  # This desk heard once that these answers wait to be filed. Filing them ends the task.
         intent = json.loads(task["finish_intent"] or "{}")
         if intent and not (intent["wait_code"] in ("thread_kept_open", "thread_show_first") and LOSS in _causes(task)):
             # Someone is finishing it. The desk hears of a finish that was not its own once, and then only while it takes long.
@@ -567,8 +574,6 @@ class Scan:
             if told and now - opened < REMIND_S:
                 return None  # The stuck replacement, the vacant work lane or the service before its update has told the desk.
         else:
-            if last["delivered_at"] and set(_causes(task)) == {FILING}:
-                return None  # The desk hears once that an answer waits to be filed. Filing it ends the task.
             number = int(last["notice_id"].rsplit(":", 1)[1])
             if last["delivered_at"]:
                 wait = tags.instant(last["delivered_at"]).timestamp() + REMIND_S
@@ -581,7 +586,7 @@ class Scan:
                 if now < wait:
                     return None
                 number += 1
-        return f"{self._prefix(task)}{number:06d}", desk, _body(self, task, lead, problem, retry=bool(last and last["delivered_at"]))
+        return f"{self._prefix(task)}{number:06d}", desk, _body(self, task, lead, problem, retry=bool(last and last["delivered_at"]), told=told)
 
     @staticmethod
     def _prefix(task):
@@ -617,19 +622,20 @@ class Scan:
     def _filing(self, thread, task):
         """An operator answer that waits to be filed after the quiet hour. Filing it brings back the regular check."""
         conn, now = self.conn, time()
-        known = _UNFILED.get(thread)
+        known = _UNFILED.get(key := (self.ledger.questions_path, thread))
         if not known or not known[0] - REMIND_S <= now < known[0]:
             try:
                 desk = thread_review_events.binding(conn, self.ledger)
             except ValueError:
                 return
-            known = _UNFILED[thread] = now + REMIND_S, thread_discussion.unfiled(
+            known = _UNFILED[key] = now + REMIND_S, thread_discussion.unfiled(
                 conn, self.ledger, thread, desk[0], datetime.fromtimestamp(now, timezone.utc))
         ids, cause = known[1], task and _causes(task).get(FILING)
         if ids and not (cause and cause["answers"] == ids):
-            yield partial(require_task, conn, thread, FILING, answers=ids)
-        elif cause and ids == []:  # None is doubt, which changes nothing.
-            yield partial(_drop, conn, task, FILING, kind="filed")
+            last = task and self._last(task)  # What the desk was told of this task before these answers were named.
+            yield partial(require_task, conn, thread, FILING, answers=ids, after=last["notice_id"] if last else "")
+        elif cause and ids == []:  # None is doubt, which changes nothing. A newer input of the operator restarts the hour.
+            yield partial(_drop, conn, task, FILING)
 
     def changes(self):
         """Steps for the caller's transaction, in order. Each one is applied before the next is asked for."""

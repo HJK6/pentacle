@@ -1005,6 +1005,106 @@ async def test_unfiled_answer_is_told_once_and_checked_again_once_filed(tmp_path
         assert "not filed" not in (await asked(h, monkeypatch))[h.thread]
 
 
+def bound(conn, composite):
+    desk = composite.owed.binding(conn)
+    return desk["stream_id"], desk["generation"]
+
+
+async def consumed(h, key):
+    """An operator answer on a card of the thread that its agent consumed before the answer was filed."""
+    card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+        "question_id": key, "dedup_key": key, "producer_stream_id": h.source[0],
+        "producer_session_generation": h.source[1], "title": "Which?", "body": "Pick", "response_mode": "free_text"})
+    await h.ledger.request("tag.add", {"subject": "question:" + key, "tag": "thread:" + h.thread}, OPERATOR)
+    h.db.answer_agent_question_for_notification(card["notification_id"], {
+        "actor_class": "direct_operator", "actor_verified": True, "text": "Small"})
+    h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+
+
+async def delivered(h, monkeypatch, *times):
+    """A look at each time. What it sends is delivered at once. Returns the last causes and every notice sent."""
+    sent = []
+    for at in times:
+        causes = await look(h, monkeypatch, at)
+        new = [n for n in await notices(h) if n["notice_id"].startswith(f"thread-help:assignment:{h.thread}:")
+               and not n["delivered_at"]]
+        await h.store.submit(lambda c: (c.executemany("UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=?",
+                                                      [(tags.timestamp(at), n["notice_id"]) for n in new]), c.commit()))
+        sent += new
+    return causes, sent
+
+
+async def shown(h):
+    def read(conn):
+        return staffing.due(conn, h.ledger, staffing.thread_subscription._desk_recipient(conn, h.ledger.composite)[0])
+    return [item for item in await h.store.submit(read) if item["thread_id"] == h.thread]
+
+
+def again(at):
+    """Looks close together and far apart."""
+    return at, at + timedelta(minutes=2), at + timedelta(minutes=10), at + 20 * QUIET
+
+
+@pytest.mark.asyncio
+async def test_unfiled_answers_on_a_task_already_told_are_told_once_each(tmp_path, monkeypatch):
+    """An older delivered notice of the same task does not count as telling the desk of a newer unfiled answer."""
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        causes, [first] = await delivered(h, monkeypatch, said + QUIET)
+        assert causes == ["done"] and "not filed" not in first["body"]
+        [item] = await shown(h)
+        await consumed(h, "late")
+        for key, at, waiting in (("", 3 * QUIET, "late"), ("later", 30 * QUIET, "late, later")):
+            if key:
+                await consumed(h, key)
+            causes, sent = await delivered(h, monkeypatch, *again(said + at))
+            assert causes == ["done", "filing"]
+            assert [f"not filed in this thread yet: {waiting}." in n["body"] for n in sent] == [True]
+            [now] = await shown(h)
+            assert now["task_id"] == item["task_id"] and now["reasons"] == ["filing"] and now["ready_key"] is None
+        for key in ("late", "later"):
+            await h.ledger.request("tag.add", {"subject": "answer:" + key, "tag": "thread:" + h.thread}, OPERATOR)
+        assert not await look(h, monkeypatch, said + 60 * QUIET)
+        assert await look(h, monkeypatch, said + 61 * QUIET) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_filing_hands_back_to_the_ordinary_check_and_tells_a_new_desk(tmp_path, monkeypatch):
+    """The done task after filing is told as usual, a new unfiled answer on it once, and a new desk once more."""
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        await consumed(h, "late")
+        causes, sent = await delivered(h, monkeypatch, *again(said + 2 * QUIET))
+        assert causes == ["filing"] and ["not filed in this thread yet: late." in n["body"] for n in sent] == [True]
+        await h.ledger.request("tag.add", {"subject": "answer:late", "tag": "thread:" + h.thread}, OPERATOR)
+        causes, [done] = await delivered(h, monkeypatch, said + 23 * QUIET)
+        assert causes == ["done"] and "review kind open" in done["body"] and "not filed" not in done["body"]
+        await consumed(h, "later")
+        causes, sent = await delivered(h, monkeypatch, *again(said + 24 * QUIET))
+        assert causes == ["done", "filing"] and ["yet: later." in n["body"] for n in sent] == [True]
+        monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", lambda conn, composite: tuple(h.source))
+        causes, sent = await delivered(h, monkeypatch, *again(said + 45 * QUIET))
+        assert [(n["recipient_stream_id"], "yet: later." in n["body"]) for n in sent] == [(h.source[0], True)]
+        assert [i["reasons"] for i in await shown(h)] == [["filing"]]
+
+
+@pytest.mark.asyncio
+async def test_unfiled_answer_leaves_the_reminders_of_a_loss_alone(tmp_path, monkeypatch):
+    """A loss is reminded every five minutes. The unfiled answer is named in one of them."""
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        await consumed(h, "late")
+        monkeypatch.setattr(staffing.Scan, "problem", lambda scan, lead: "The assigned seat is unavailable.")
+        times = [said + 2 * QUIET + timedelta(seconds=staffing.REMIND_S * n / 2) for n in range(7)]
+        causes, sent = await delivered(h, monkeypatch, *times)
+        assert set(causes) == {"filing", "loss"} and len({n["notice_id"].rsplit(":", 2)[1] for n in sent}) == 1
+        told = [("seat is unavailable" in n["body"], "yet: late." in n["body"]) for n in sent]
+        assert told == [(True, True)] + [(True, False)] * 3
+
+
 @pytest.mark.asyncio
 async def test_discussion_decision_preserves_checkpoint_and_message_replaces_hold_deadline(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
