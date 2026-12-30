@@ -830,10 +830,17 @@ def _publish_response(j: Journey, input_id: str, text: str) -> dict[str, bool]:
                         60, 0.25)
     if route is None:
         return {"route_resolved": False}
-    args = ("assistant", "publish", "--request-id", "publish:" + route["dispatch_id"],
-            "--composite-stream-id", fm.COMPOSITE, "--dispatch-id", route["dispatch_id"],
-            "--reply-to-message-id", input_id, "--publish-kind", "prose", "--response-state", "final",
-            "--message", text)
+    pending = j.fd.cli("fd", "assistant", "pending-replies", "--composite-stream-id", fm.COMPOSITE,
+                       "--dispatch-id", route["dispatch_id"])
+    assert pending["rc"] == 0 and pending["json"]["pending_inputs"] == [input_id]
+    # These delivery probes have no work subject. Fill the CLI's input and answer placeholders.
+    inputs = {input_id: {"tags": ["none"], "none_reason": "Restore delivery probe"}}
+    classify = shlex.split(pending["json"]["classify_command"])
+    saved = j.fd.cli("fd", *classify[1:-1], json.dumps(inputs))
+    assert saved["rc"] == 0 and saved["json"]["status"] == "committed"
+    group, = saved["json"]["pass"]["reply_sets"]
+    assert group["members"] == [input_id]
+    args = shlex.split(group["final_command"])[1:-1] + [text]
     result = j.fd.cli("fd", *args)
     duplicate = j.fd.cli("fd", *args)
     readback = j.fd.op({"type": "inspect_stream", "stream_id": fm.COMPOSITE, "event_tail": 100})
