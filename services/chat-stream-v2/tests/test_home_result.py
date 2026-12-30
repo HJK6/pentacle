@@ -94,7 +94,7 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
         assert question["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 2
         assert "Blue 🌊 is missing." in question["body"] and request not in question["body"]
         now = time.time()
-        await answer(h, "Next update in 60 minutes. The helper is still reading.", "later", now)
+        await answer(h, "Next update in 60 minutes.", "later", now)
         await ask(h, monkeypatch, now + 1)
         assert (await pending(h, row))["home_parts"][0]["state"] == "result_open"
         # A helper report, a wake or another conversation between two questions changes nothing.
@@ -138,10 +138,8 @@ def test_the_answer_settles_the_result(tmp_path, monkeypatch, text, copied):
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("text", [
-    "**Next update in 60 minutes.**", "I need more time. Next update in 60 minutes.",
-    "The helper is still reading:\n\n*next update in 60 minutes*"])
-def test_more_time_beside_other_words_is_no_result(tmp_path, monkeypatch, text):
+@pytest.mark.parametrize("text", ["**Next update in 60 minutes.**", " “next  update\nin 60 minutes” "])
+def test_more_time_is_no_result(tmp_path, monkeypatch, text):
     async def body(h, client):
         await deliver(h, client, monkeypatch)
         await first(h)
@@ -195,7 +193,14 @@ def test_a_single_answer_is_never_asked_again(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("cause", ["mixed", "repeated", "empty", "hours", "inside", "lead", "take-back", "off", "access", "late", "silent"])
+UNCLEAR = {"repeated": " Started ", "empty": " ", "hours": "Next update in 1 hour.", "clock": "Next update at 19:00Z.",
+           "colon": "**Next update**: 60 minutes", "before": "The report is ready: 42 pages. Next update in 60 minutes.",
+           "after": "Next update in 60 minutes. The helper is still reading.",
+           "complete": "That was the complete result. The report has 42 pages.",
+           "inside": "The page still says next update in 5 minutes, so I wait"}
+
+
+@pytest.mark.parametrize("cause", ["mixed", *UNCLEAR, "lead", "take-back", "off", "access", "late", "silent"])
 def test_an_unclear_result_returns_to_the_desk_once(tmp_path, monkeypatch, durable, cause):
     import home_discussion
 
@@ -220,9 +225,8 @@ def test_an_unclear_result_returns_to_the_desk_once(tmp_path, monkeypatch, durab
             principal = await h.store.read_feature(
                 lambda c: home_discussion.source(c, h.ledger.composite_stream, "build")[1])
             h.server.operator_credential_registry.revoke(principal.removeprefix("operator:"))
-        elif cause in ("repeated", "empty", "hours", "inside"):
-            text = {"repeated": " Started ", "empty": " ", "hours": "Next update in 1 hour.",
-                    "inside": "The page still says next update in 5 minutes, so I wait"}[cause]
+        elif cause in UNCLEAR:
+            text = UNCLEAR[cause]
         if cause != "silent":
             await answer(h, text, "second", now + (90000 if cause == "late" else 1))
         for step in range(3):

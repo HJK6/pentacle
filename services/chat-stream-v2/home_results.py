@@ -17,9 +17,9 @@ import thread_turn_boundary as boundary
 from thread_work_notice import RESULT
 
 UNAVAILABLE = "home_result_unavailable"
-LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?\b|.*[.!?:\n][\s*_\"“]*next update in ([0-9]{1,5}) minutes?[.!]?$",
-                   re.IGNORECASE | re.DOTALL)
-MARKUP = " \n\t*_`>\"'“”‘’"
+LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?")
+OTHER_FORM = re.compile(r"next update ?(?:in|at|:)|that was the complete result")
+MARKUP = re.compile(r"[*_`>\"“”]")
 COMPLETE = "That was the complete result."
 MINIMUM_MINUTES = 5
 
@@ -112,11 +112,14 @@ def _reply(conn, part, first, source):
     return final
 
 
-def _later(words):
-    """Minutes the lead asks for. The fixed sentence opens or ends its reply. Any other form of it is unclear."""
-    if found := LATER.match(words):
-        return max(MINIMUM_MINUTES, int(found[1] or found[2]))
-    if "next update in" in words.casefold():
+def _fixed(text):
+    """The minutes the lead asks for, True for complete, None for a result. Only a whole reply is a fixed sentence."""
+    words = " ".join(MARKUP.sub("", text).split()).rstrip(".!").casefold()
+    if words == COMPLETE.rstrip(".").casefold():
+        return True
+    if found := LATER.fullmatch(words):
+        return max(MINIMUM_MINUTES, int(found[1]))
+    if OTHER_FORM.search(words):
         raise ValueError("home_answer_unclear")
 
 
@@ -134,15 +137,14 @@ def _ask(conn, ledger, key, data, part, now):
         if source:
             try:
                 final = _reply(conn, part, first, source)
-                words = _text(final).strip(MARKUP) if final else ""
-                later = _later(words)
+                fixed = final and _fixed(_text(final))
             except ValueError:
                 return give_back(conn, ledger, key, part, "unverified")
             if final and _stamp(final) <= end:
-                if later:
-                    part["ask"] = {"due": _stamp(final) + later * 60, "number": ask["number"] + 1}
-                elif words.rstrip(".").casefold() == COMPLETE.rstrip(".").casefold():
+                if fixed is True:
                     part["result"] = {"complete": True}
+                elif fixed:
+                    part["ask"] = {"due": _stamp(final) + fixed * 60, "number": ask["number"] + 1}
                 else:
                     return handover._publish(conn, ledger, key, data, part, _text(final), post=final["event_id"])
                 return
