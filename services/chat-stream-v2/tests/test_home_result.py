@@ -1,6 +1,9 @@
 """A continuing Home request keeps its first answer. The service asks the same lead for the result once it is due."""
 from datetime import datetime, timezone
+import inspect
 import json
+from pathlib import Path
+import re
 import time
 from types import SimpleNamespace
 
@@ -120,6 +123,17 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
     journey_of(tmp_path, monkeypatch, body)
 
 
+def test_the_page_hides_the_same_three_sentences_that_the_service_gives():
+    """The service and the shared chat code each hold them. They must not drift apart."""
+    from launch import PRIVATE_WORK_INSTRUCTION
+    code = (Path(__file__).resolve().parents[3] / "pentacle-chat-core/src/services/privateTurns.ts").read_text(encoding="utf-8")
+    line, = re.findall(r"^const FIXED_LAST_LINE = /\^\(\?:(.+)\)\$/;$", code, re.M)
+    given = ("Next update in 60 minutes.", home_results.COMPLETE, "Nothing new.")
+    assert given[0] in inspect.getsource(home_results) and PRIVATE_WORK_INSTRUCTION.endswith(given[2])
+    assert [next(i for i, words in enumerate(line.split("|")) if re.fullmatch(words, text.lower().rstrip("."))) for text in given] == [1, 2, 0]
+    assert len(line.split("|")) == 3
+
+
 @pytest.mark.parametrize("state", ["open", "met"])
 def test_the_question_names_an_open_check(tmp_path, monkeypatch, state):
     async def body(h, client):
@@ -131,8 +145,14 @@ def test_the_question_names_an_open_check(tmp_path, monkeypatch, state):
             dict(kind="check", check_id="result", text="Separate result", state=state, source=source)])
         await ask(h, monkeypatch)
         question, = await questions(h)
-        wanted = f"If it finishes an open check of the thread {h.thread}, save that check as met before you reply."
-        assert (wanted in question["body"]) is (state == "open") and h.inputs_at(SEAT_B) == 2
+        assert ("save as met every open check" in question["body"]) is (state == "open") and h.inputs_at(SEAT_B) == 2
+        if state == "open":
+            # The lead can run the command as it stands.
+            assert f"thread update {h.thread} --key NEW_KEY --json <<'END'" in question["body"]
+            rows = json.loads(question["body"].split("<<'END'\n")[1].split("\nEND")[0])
+            assert (await rpc(h, "thread.update", h.lead, thread_id=h.thread, key="ticked", changes=rows))["changed"] == 1
+        check, = (await rpc(h, "thread.status", h.lead, thread_id=h.thread))["current"]["checks"]
+        assert (check["check_id"], check["state"]) == ("result", "met")
     journey_of(tmp_path, monkeypatch, body)
 
 

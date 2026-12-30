@@ -37,8 +37,9 @@ reply alone leaves these fields empty.
 
 **For the lead.** Run `agent-orch thread-ledger thread status THREAD_ID --json`.
 Find the request in `agent-orch thread-ledger timeline --thread THREAD_ID --full --json`.
-Put the objective and any open checks in `changes.json` using the
-[JSON format](reference/thread-ledger.md#thread-status-and-event-history).
+Put the objective and any open checks in `changes.json`. `agent-orch thread-ledger thread update --help`
+shows the complete form, and the [reference](reference/thread-ledger.md#thread-status-and-event-history)
+explains every field.
 For each source, copy only `subject_kind`, `subject_stream` and `subject_id`
 from the matching message. Save the first batch with
 `agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.json`.

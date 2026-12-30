@@ -142,14 +142,14 @@ CODEX_OPERATOR_QUESTION_INSTRUCTION = (
 THREAD_OUTCOME_INSTRUCTION = (
     "As thread lead, record the next step and owner or ask the outstanding question. When discussion ends, "
     "answer every message, file decisions and hand off work and dated promises. Use agent-orch thread-ledger thread update THREAD_ID --key KEY to save a "
-    "progress outcome with the latest operator input as source and done: true. This asks the desk to review closure while work continues."
+    "progress outcome with the latest operator input as source and done: true. Its --help shows the exact form. This asks the desk to review closure while work continues."
 )
 
 # Whatever a lead writes in its thread is read by the user, also in a turn that a private notice started.
 PRIVATE_WORK_INSTRUCTION = (
-    "This work is private. The user reads everything you write in this chat, so do not describe the work there, before or after "
-    "it. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have nothing else to "
-    "ask or tell the user, end this turn with just: Nothing new."
+    "This work is private, but the user reads every word you write in this chat. Write none while you work on it, also not "
+    "between two commands. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have "
+    "nothing to ask or tell the user, your only words are this last line: Nothing new."
 )
 
 # Visible, top-level seats are the operator's durable work surface. The idle

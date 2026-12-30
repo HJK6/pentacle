@@ -1788,7 +1788,7 @@ function buildSessionTranscriptRows(
   );
   const interpretedEvents = windowedBaseEvents.map((event) => getInterpreted(event, assistantLabel));
   // The full view with tool rows keeps everything.
-  const privateRows = includeTools ? undefined : privateTurnRows(interpretedEvents, Boolean(session.working));
+  const privateRows = includeTools ? undefined : privateTurnRows(interpretedEvents);
   const filteredEvents = interpretedEvents.filter((item) => {
     if (item.hidden || privateRows?.has(item)) return false;
     if (!includeTools && isToolActionRow(item)) return false;

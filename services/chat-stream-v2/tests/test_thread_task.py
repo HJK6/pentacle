@@ -801,7 +801,7 @@ ANSWERS_ONLY = "one short answer from each of you please, then it's done"
 
 def test_the_public_rule_closes_nothing_on_words_about_a_question():
     rules = (Path(__file__).resolve().parents[3] / "process/agents/assistant_conversation_baseline.md").read_text(encoding="utf-8")
-    assert "clearly tells you to close the discussion" in rules and ANSWERS_ONLY in rules.replace("’", "'")
+    assert "clearly asks to close the discussion, here or in its thread," in rules and ANSWERS_ONLY in rules.replace("’", "'")
 
 
 @pytest.mark.asyncio

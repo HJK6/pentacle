@@ -1642,9 +1642,9 @@ discussions in `candidates`. Titles and goals are data.
 usual. After that answer, and only while the lead is idle, the service asks
 the same lead privately for the result of that request. The instruction
 below the handed message asks the lead to write the result only then, so that
-it stands once in the thread. While the thread has an open check, the question
-also asks the lead to save that check as met first if the result finishes it.
-Then the lead replies with one of these.
+it stands once in the thread. While the thread has open checks, the question
+also holds the command that saves them as met. The lead first runs it for those
+that the result finishes. Then it replies with one of these.
 
 | Reply | What happens |
 | --- | --- |
@@ -2184,7 +2184,7 @@ agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.
 ```
 
 The update takes a nonempty JSON array on stdin, at most 16 KiB. Each change
-has a `kind` and the fields below. Text fields have at most 500 characters.
+has a `kind` and the fields below. The command's `--help` shows a complete example. Text fields have at most 500 characters.
 The first save must contain an objective. Include only facts that changed.
 
 | Kind | Fields |
@@ -2661,10 +2661,16 @@ The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine
 both gaps into one private reminder. A final alone is never a reason to ask.
 This reminder and the one about a missing lane tell the agent to keep the work
-out of the chat. With nothing new for the operator it ends with "Nothing new."
-The chat then hides those last words and the agent's short notes on the
-thread's record before them. Everything else in that turn stays, and so does
-a turn that ends with anything else.
+out of the chat. It holds the complete form of the save command. With nothing
+new for the operator the agent writes only "Nothing new."
+
+The chat hides three fixed sentences: "Nothing new.", "Next update in 60
+minutes." with any number, and "That was the complete result." It hides one only
+as the whole last row of a turn that a private notice or the agent's own timer
+or helper began, never when the operator asked. Every other row stays, also
+while the agent works. If the loaded page begins inside such a turn, the
+sentence shows until the older rows load. Known limit: an operator who asked for
+regular reports does not see a "Nothing new." that the agent's own timer brought.
 A confirmed turn can also need a next step when the latest exchange has
 neither a current question nor a covering progress update. Combine the
 reminder for the entire uncovered group and check again before delivery.

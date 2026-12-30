@@ -251,7 +251,7 @@ def test_first_native_exchange_reminds_the_lead_without_a_desk(tmp_path, monkeyp
             row = notices[0]
             assert row["recipient_stream_id"] == sid
             assert "This thread has no saved objective yet." in row["body"]
-            assert f"agent-orch thread-ledger thread update {opened['thread_id']} --key initial --json" in row["body"]
+            assert f"agent-orch thread-ledger thread update {opened['thread_id']} --key NEW_KEY --json <<'END'" in row["body"]
             assert f"agent-orch thread-ledger thread status {opened['thread_id']} --json" in row["body"]
             item, = json.loads(row["metadata"])["items"]
             assert item["source"]["subject_id"] == "first"

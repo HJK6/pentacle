@@ -44,8 +44,7 @@ const plain = asked.map(row => row[1]);
 
 test('a reminder that needs nothing from the user leaves no row', () => {
   for (const id of [REMINDER, 'plus-lane-thr-1:g', 'plus-title-thr-1:g']) {
-    const rows = [...asked, notice(id), says('Need the change format.'), says('Pending: one message needs a classification.'),
-      says('**Nothing new.**'), worked(38)];
+    const rows = [...asked, notice(id), says('**Nothing new.**'), worked(38)];
     assert.deepEqual(shown(state(rows, { last: '**Nothing new.**' })), plain);
   }
 });
@@ -74,19 +73,20 @@ test('a lead that its own timer woke is hidden only by its own words', () => {
     [...plain, 'Anything new?', 'Nothing new.', 'Worked for 1s']);
 });
 
-test('a question in the middle of a private turn stays, whatever the lead writes after it', () => {
-  const question = 'Which day should I book, Friday or Saturday?';
-  const rows = [...asked, notice(REMINDER), says('Need the change format.'), says(question), says('Nothing new.'), worked(38)];
-  assert.deepEqual(shown(state(rows)), [...plain, question, 'Worked for 38s']);
-  assert.deepEqual(shown(state(rows.slice(0, -2), { working: true })), [...plain, question]);
+test('every row before the last line stays, while the lead works and after the turn', () => {
+  for (const line of ['Pick a lane before I can continue.', 'Send the signed ledger by Friday.',
+    'The objective is blocked until payment arrives.', 'Please choose a lane for this thread.', 'Bitte wähle eine Lane: Küche oder Garten.',
+    'I could not save the thread status: the disk is full.', 'Which day should I book, Friday or Saturday?', 'Need the change format.']) {
+    const rows = [...asked, notice(REMINDER), says(line)];
+    assert.deepEqual(shown(state(rows, { working: true })), [...plain, line]);
+    assert.deepEqual(shown(state([...rows, says('Nothing new.')], { working: true })), [...plain, line]);
+    assert.deepEqual(shown(state([...rows, says('Nothing new.'), worked(38)])), [...plain, line, 'Worked for 38s']);
+  }
 });
 
-test('a request without a question mark stays, and so do links and files', () => {
+test('links and files stay', () => {
   const image = { attachments: [{ kind: 'image', filename: 'plan.png', mime: 'image/png' }] } as unknown as Partial<PentacleEvent>;
-  for (const needed of [says('Please approve the plan before Friday.'), says('The order waits until you pay it.'),
-    says('Please choose a lane for this thread.'), says('Bitte gib den Plan bis Freitag frei.'), says('Falta tu firma en el contrato.'),
-    says('The hall is closed on Friday.'),
-    says('Plan: https://example.test/plan'), says('Drawing', image)]) {
+  for (const needed of [says('Plan: https://example.test/plan'), says('Drawing', image)]) {
     const rows = [...asked, notice(REMINDER), needed, says('Nothing new.'), worked(38)];
     assert.deepEqual(shown(state(rows)), [...plain, needed[1], 'Worked for 38s']);
   }
@@ -95,7 +95,7 @@ test('a request without a question mark stays, and so do links and files', () =>
 test('a question card inside a private turn stays', () => {
   const card: Row = ['TOOL_RESULT', JSON.stringify({ type: 'prompt.ask.ok', ok: true,
     question: { question_id: 'q1', notification_id: 'n1', prompt: 'Book the hall?', title: 'Book the hall?' } }), { raw: { tool_name: 'Bash' } }];
-  const rows = [...asked, notice(REMINDER), says('Need the change format.'), card, says('Nothing new.'), worked(9)];
+  const rows = [...asked, notice(REMINDER), card, says('Nothing new.'), worked(9)];
   const after = shown(state(rows));
   assert.equal(after.length, plain.length + 2);
   assert.ok(after[3].includes('Book the hall?'));
@@ -107,14 +107,20 @@ test('a last answer with anything else shows the whole turn', () => {
   assert.deepEqual(shown(state(rows)), [...plain, 'Need the change format.', 'The hall is closed on Friday.', 'Worked for 38s']);
 });
 
-test('nothing flickers while the lead works, and a turn that breaks off is shown', () => {
-  const rows = [...asked, notice(REMINDER), says('Need the change format.')];
-  assert.deepEqual(shown(state(rows, { working: true })), plain);
-  assert.deepEqual(shown(state(rows)), [...plain, 'Need the change format.']);
+test('more words in the last row, or a row after it, keep it', () => {
+  for (const line of ['Nothing new. The hall is closed on Friday.', 'Nothing new yet.', 'Next update in 5 minutes, then I need the plan.']) {
+    assert.deepEqual(shown(state([...asked, notice(REMINDER), says(line), worked(3)])), [...plain, line, 'Worked for 3s']);
+  }
+  const more = [...asked, notice(REMINDER), says('Nothing new.'), says('The hall is closed on Friday.'), worked(3)];
+  assert.deepEqual(shown(state(more)), [...plain, 'Nothing new.', 'The hall is closed on Friday.', 'Worked for 3s']);
 });
 
 test('the same words are an answer when the user asked, or when the start of the turn is not loaded', () => {
-  assert.deepEqual(shown(state([user('Anything new?'), says('Nothing new.'), worked(1)])), ['Anything new?', 'Nothing new.', 'Worked for 1s']);
+  for (const [question, answer] of [['Is there anything new?', 'Nothing new.'], ['When do I hear from you?', 'Next update in 5 minutes.'],
+    ['Was that the complete result?', 'That was the complete result.']]) {
+    const rows = [...asked, notice(REMINDER), says('Nothing new.'), worked(9), user(question), says(answer), worked(1)];
+    assert.deepEqual(shown(state(rows)), [...plain, question, answer, 'Worked for 1s']);
+  }
   assert.deepEqual(shown(state([says('Need the change format.'), says('Nothing new.'), worked(38), ...asked])),
     ['Need the change format.', 'Nothing new.', 'Worked for 38s', ...plain]);
   const interrupted = [...asked, notice(REMINDER), says('Checking.'), user('Anything new?'), says('Nothing new.'), worked(4)];
@@ -122,13 +128,13 @@ test('the same words are an answer when the user asked, or when the start of the
 });
 
 test('older pages, a reload and a saved copy show the same rows', () => {
-  const rows = [...asked, notice(REMINDER), says('Need the change format.'), says('Nothing new.'), worked(38), user('Thanks'), says('Gladly.'), worked(1)];
+  const rows = [...asked, notice(REMINDER), says('Nothing new.'), worked(38), user('Thanks'), says('Gladly.'), worked(1)];
   const all = events(rows), expected = [...plain, 'Thanks', 'Gladly.', 'Worked for 1s'];
   const empty = state([]);
   // The page's first load begins inside the private turn. Its rows go as soon as the notice is loaded.
-  const tail = applyFetchedStreamEvents(empty, all.slice(5));
+  const tail = applyFetchedStreamEvents(empty, all.slice(4));
   assert.deepEqual(shown(tail), ['Nothing new.', 'Worked for 38s', 'Thanks', 'Gladly.', 'Worked for 1s']);
-  assert.deepEqual(shown(applyFetchedStreamEvents(tail, all.slice(0, 5))), expected);
+  assert.deepEqual(shown(applyFetchedStreamEvents(tail, all.slice(0, 4))), expected);
   assert.deepEqual(shown(state(rows)), expected);
   // The phone saves the rows of this view, without the turn times.
   assert.deepEqual(shown(state(rows), { visibleCount: 30, includeTurnTimes: false }), [plain[0], plain[1], 'Thanks', 'Gladly.']);

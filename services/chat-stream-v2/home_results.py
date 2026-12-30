@@ -4,6 +4,7 @@ import json
 import re
 import time
 
+from _shared.thread_update_form import command
 import home_handover as handover
 import thread_filing as filing
 import thread_home_route as routes
@@ -87,14 +88,18 @@ def _decision(conn, ledger, key, data, part, first, now):
     title = conn.execute(registry.CURRENT + " AND t.thread_id=?",
                          (ledger.composite_stream, part["thread_id"])).fetchone()["title"]
     subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
-    _, checks, *_ = status._fold(status._history(conn, part["thread_id"])[0])
-    finish = (f"If it finishes an open check of the thread {part['thread_id']}, save that check as met before you reply. "
-              if any(check["state"] == "open" for check in checks.values()) else "")
+    records, _ = status._history(conn, part["thread_id"])
+    allowed = status.shown(conn, ledger, part["thread_id"], binding["stream_id"], records)
+    checks = [{**{field: check[field] for field in ("kind", "check_id", "text")}, "state": "met",
+               "source": {field: check["source"][field] for field in status.SOURCE_FIELDS}}
+              for check in status._fold(records)[1].values() if check["state"] == "open" and check["sequence"] in allowed]
+    finish = ("\n\nBefore you reply, save as met every open check that this result finishes. Leave out the others.\n"
+              + command(part["thread_id"], checks[-5:]) if checks else "")
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
-        f"result only. {finish}Do not repeat an action that is already done. The user has seen only your first answer. If that "
+        f"result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "
         f"already gave the whole result, reply only \"{COMPLETE}\" If you need more time, reply only \"Next update in 60 minutes.\" with the "
-        f"number of whole minutes you need, at least {MINIMUM_MINUTES}.")
+        f"number of whole minutes you need, at least {MINIMUM_MINUTES}.{finish}")
 
 
 def due_question(conn, ledger, key, question):
