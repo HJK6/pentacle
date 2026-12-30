@@ -99,6 +99,9 @@ An agent’s updates don’t restart the hour. If its last answer is less
 than an hour old, your assistant waits until an hour after that answer.
 A timer alone can’t close the thread.
 
+To close a thread sooner, say so: “close this thread”. Words about a
+question, such as “one short answer, then it’s done”, leave it open.
+
 The check still waits for a reply delegated to another agent, a queued
 message, an open question, feedback that needs attention or an unclear
 message order. If a verified card answer remains unfiled for an hour,
