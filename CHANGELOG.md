@@ -32,6 +32,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Atlas shows progress as soon as work starts. New visible Claude and Codex chats remind agents to claim work before editing code. `pentacle doctor` flags unclear assignments.
 - For [work completed](docs/web_work_lanes.md#start-and-complete-work) on or after 2026-12-31, verify each check or waive it with a reason. Open checks on earlier work get a warning. `PENTACLE_COMPLETION_CHECKS=off` restores warnings.
 - Check [scheduled tasks and assistant defaults](docs/assistant.md#service-defaults). The daemon installer adds a local health check on macOS and Linux. Saved settings still apply.
+- On your phone, a quiet thread can show a saved recap and the next step, if available. Code you send no longer leaves extra space below it. The app also uses clearer labels for copying messages and sharing files.
+- If a thread changes agents while you’re reading earlier replies, Web keeps the same reply in view when it can match it in the thread history.
 - Every browser signed in to local Web can use Threads. [Unpairing](https://github.com/HJK6/pentacle-web#updating-a-previously-paired-browser) clears the old draft binding and leaves access in place.
 - Clients must sign in with `hello` to receive updates. The apps already do. Updates stop at sign-out. Idle connections close after a minute without sign-in.
 - Use `agent-orch prompt ask` for questions. `agent-orch notify` rejects answer buttons. `agent-orch triage scan-publish --dry-run` lists pending decisions without publishing them.
