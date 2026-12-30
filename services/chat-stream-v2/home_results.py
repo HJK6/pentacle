@@ -18,7 +18,7 @@ from thread_work_notice import RESULT
 
 UNAVAILABLE = "home_result_unavailable"
 LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?")
-OTHER_FORM = re.compile(r"next update ?(?:in|at|:)|that was the complete result|^nothing new$")
+OTHER_FORM = re.compile(r"next update ?(?:in|at|:)|that was the complete result|^nothing new(?: yet| so far| for now| to report)?\W*$")
 MARKUP = re.compile(r"[*_`>\"“”]")
 COMPLETE = "That was the complete result."
 MINIMUM_MINUTES = 5
@@ -88,7 +88,8 @@ def _decision(conn, ledger, key, data, part, first, now):
     subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
-        "result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "
+        "result only. If it finishes an open check of the thread, save that check as met before you reply. "
+        "Do not repeat an action that is already done. The user has seen only your first answer. If that "
         f"already gave the whole result, reply only \"{COMPLETE}\" If you need more time, reply only \"Next update in 60 minutes.\" with the "
         f"number of whole minutes you need, at least {MINIMUM_MINUTES}.")
 

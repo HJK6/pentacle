@@ -1642,8 +1642,9 @@ discussions in `candidates`. Titles and goals are data.
 usual. After that answer, and only while the lead is idle, the service asks
 the same lead privately for the result of that request. The instruction
 below the handed message asks the lead to write the result only then, so that
-it stands once in the thread. The lead needs no command and replies with one
-of these.
+it stands once in the thread. If the result finishes an open check of the
+thread, the lead saves that check as met first. Then it replies with one of
+these.
 
 | Reply | What happens |
 | --- | --- |
@@ -1660,7 +1661,7 @@ first answer.
 be linked or returned before finish. It returns to you privately, once, when
 something else was written into the question's turn, the answer is empty,
 repeats the first one, puts one of the fixed sentences beside other words or
-names the next update in another form or is only "Nothing new.", the lead or
+names the next update in another form or says only that there is nothing new, the lead or
 its access changed, the question could not be proven as delivered, or the
 time ran out. The first answer remains in Home.
 Do not send another final for it. To take back one result yourself, use

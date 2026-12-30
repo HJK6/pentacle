@@ -93,6 +93,7 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
         question, = await questions(h)
         assert question["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 2
         assert "Blue 🌊 is missing." in question["body"] and request not in question["body"]
+        assert "save that check as met before you reply" in question["body"]
         now = time.time()
         await answer(h, "Next update in 60 minutes.", "later", now)
         await ask(h, monkeypatch, now + 1)
@@ -198,7 +199,7 @@ UNCLEAR = {"repeated": " Started ", "empty": " ", "hours": "Next update in 1 hou
            "after": "Next update in 60 minutes. The helper is still reading.",
            "complete": "That was the complete result. The report has 42 pages.",
            "inside": "The page still says next update in 5 minutes, so I wait",
-           "nothing": "**Nothing new.**"}
+           "nothing": "**Nothing new.**", "nothing yet": "Nothing new yet\u2026"}
 
 
 @pytest.mark.parametrize("cause", ["mixed", *UNCLEAR, "lead", "take-back", "off", "access", "late", "silent"])
