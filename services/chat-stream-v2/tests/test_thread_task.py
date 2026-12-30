@@ -466,6 +466,71 @@ async def look(h, monkeypatch, at):
     return await h.store.submit(step)
 
 
+async def asked(h, monkeypatch):
+    """The text of each task on the desk's due list. The rolling fixture's bound desk receives it."""
+    def recipient(conn, composite):
+        desk = composite.owed.binding(conn)
+        return desk["stream_id"], desk["generation"]
+
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", recipient)
+    items = await h.store.submit(lambda c: staffing.due(c, h.ledger, recipient(c, h.ledger.composite)[0]))
+    return {item["thread_id"]: item["text"] for item in items}
+
+
+async def unwritten(h):
+    """A thread the desk opened for an agent. The operator has not written there."""
+    from test_thread_lead_moves import seat
+
+    h.thread = (await command(h, "open", caller=h.desk, title="Ideas"))["thread_id"]
+    h.source = await seat(h, "reader")
+    await command(h, "lead.set", h.thread, stream=h.source[0])
+    return tags.instant(await h.store.submit(lambda c: c.execute(
+        "SELECT created_at FROM v2_thread_events WHERE thread_id=? AND operation='opened'", (h.thread,)).fetchone()[0]))
+
+
+@pytest.mark.asyncio
+async def test_a_thread_without_operator_words_is_asked_about_an_hour_after_it_opened(tmp_path, monkeypatch) -> None:
+    from test_thread_status import update
+
+    async with live(tmp_path, preview=False) as h:
+        opened = await unwritten(h)
+        assert not await look(h, monkeypatch, opened + QUIET - timedelta(minutes=1))
+        assert await look(h, monkeypatch, opened + QUIET + timedelta(minutes=1)) == ["done"]
+        assert "The operator has not written in this thread since it opened." in (await asked(h, monkeypatch))[h.thread]
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for the first message."})
+        for hours in (2, 3):
+            assert not await look(h, monkeypatch, opened + timedelta(hours=hours))
+        goal = await input_source(h, "goal", "Build it")
+        await update(h, "objective", [dict(kind="objective", text="Goal", source=goal)])
+        said = tags.instant((await decide(h, key="new"))["happened_at"])
+        assert await look(h, monkeypatch, said + 4 * QUIET) == ["done"]
+        task = await h.store.submit(lambda c: staffing.open_task(c, h.thread))
+        assert staffing._causes(task)["done"]["input"][2] == "new"
+        assert "since it opened" not in (await asked(h, monkeypatch))[h.thread]
+
+
+@pytest.mark.asyncio
+async def test_the_desk_hears_that_an_empty_plus_chat_can_be_finished_without_its_agent(tmp_path, monkeypatch) -> None:
+    import thread_chat
+    from test_thread_review import cleanup
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        opened = await unwritten(h)
+        assert await look(h, monkeypatch, opened + QUIET) == ["done"]
+        empty = "Nobody has written in this chat since it opened. It can be finished without asking its agent."
+
+        async def text():
+            with monkeypatch.context() as patched:  # The fixture has no Plus opening. Its agent's chat stands in.
+                patched.setattr(thread_chat, "_plus_opening", lambda c, t: {"stream_id": h.source[0]} if t == h.thread else None)
+                return (await asked(h, monkeypatch))[h.thread]
+        assert empty in await text()
+        await provider_event(h, "ASSIST_TEXT", "Hello.")
+        assert empty not in await text()
+        assert "The operator has not written in this thread since it opened." in await text()
+        assert (await cleanup(h, h.desk, ruling_message_id=None))["state"] == "finished"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("left", ["nothing", "rolling_off", "unanswered", "undone", "kept_open", "question"])
 async def test_one_quiet_hour_with_nothing_left_is_one_task(tmp_path, monkeypatch, left) -> None:
@@ -482,7 +547,9 @@ async def test_one_quiet_hour_with_nothing_left_is_one_task(tmp_path, monkeypatc
                 "UPDATE v2_thread_review_jobs SET question_needed='Which colour?' WHERE thread_id=?", (h.thread,)), conn.commit()))
         assert not await look(h, monkeypatch, said + QUIET - timedelta(minutes=1))
         done = await look(h, monkeypatch, said + QUIET + timedelta(minutes=1))
-        assert done == (["done"] if left in ("nothing", "rolling_off") else None)
+        assert done == (["done"] if left in ("nothing", "rolling_off", "undone") else None)
+        if left == "undone":  # The desk is asked anyway and told what is missing.
+            assert "Its agent has not saved what remains after 1 decision" in (await asked(h, monkeypatch))[h.thread]
 
 
 @pytest.mark.asyncio
@@ -916,7 +983,9 @@ async def test_late_progress_does_not_cover_a_new_decision(tmp_path, monkeypatch
         old.pop("happened_at")
         said = tags.instant((await decide(h, key="later", progress=False))["happened_at"])
         await update(h, "unrelated", [dict(PROGRESS, result="Building old work", source=old)])
-        assert not await look(h, monkeypatch, said + 2 * QUIET)
+        # The desk is asked anyway and told that the new decision still has no next step.
+        assert await look(h, monkeypatch, said + 2 * QUIET) == ["done"]
+        assert "after 1 decision" in (await asked(h, monkeypatch))[h.thread]
         with pytest.raises(ValueError, match="thread_revision_conflict"):
             await update(h, "late", [dict(kind="progress", source=old, outcome="Done", done=True)])
 

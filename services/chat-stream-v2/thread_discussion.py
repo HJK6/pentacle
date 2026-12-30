@@ -74,6 +74,18 @@ def latest(conn, ledger, identity, actor):
     return newest(ordered(conn, ledger, identity, actor))
 
 
+def clock(conn, ledger, identity, actor):
+    """The latest operator input, or the last opening of a thread the operator never wrote in."""
+    said, key = latest(conn, ledger, identity, actor)
+    if key:
+        return said, key
+    row = conn.execute("""SELECT sequence,created_at FROM v2_thread_events WHERE thread_id=?
+        AND operation IN ('opened','reopened','merge_undo_open') ORDER BY sequence DESC LIMIT 1""", (identity,)).fetchone()
+    if not row:
+        return None, None
+    return tags.instant(row["created_at"]), ["thread_event", "", str(row["sequence"]), "events", row["sequence"]]
+
+
 def newest(groups):
     if not groups:
         return None, None

@@ -1386,9 +1386,13 @@ missing or stopped, its seat is lost, or the current account has a confirmed
 refusal or exhausted usage. Idle time and missing or stale usage readings do
 not establish a loss. It also gets one when its lead saves that the
 discussion is over. A fallback asks once after an hour from the latest
-accepted operator message or verified card answer. Lead replies and work
-updates never move that deadline. Outstanding replies, questions, feedback,
-promises, holds, missing next steps and uncertain evidence block the quiet
+accepted operator message or verified card answer, or from the opening when
+the operator never wrote there. Lead replies and work updates never move that
+deadline. Missing next steps no longer hold the question back. The task names
+them, and says when the operator has not written since the opening. A New
+Chat in which nobody has written can be finished without asking its agent.
+Outstanding replies, questions, feedback, promises, holds, a card answer that
+is not filed yet and uncertain input order or evidence still delay the quiet
 assessment. A new operator input supersedes an older discussion assessment,
 even when two messages have the same timestamp. A timer cannot close a thread.
 

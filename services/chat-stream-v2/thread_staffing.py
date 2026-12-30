@@ -233,6 +233,8 @@ def _body(scan, task, lead, problem, *, retry=False):
                    "Name the pending duty ID in the reason when its resolution should prompt a fresh check.")
     elif DONE in causes:
         why.append("Its discussion looks finished. Check the latest words.")
+    if DONE in causes:
+        why += _unwritten(conn, thread, causes[DONE].get("input")) + thread_remaining.unconfirmed(conn, scan.ledger, thread)
     intent = json.loads(task["finish_intent"] or "{}")
     if FINISH in causes:
         words = thread_registry.lifecycle
@@ -256,6 +258,24 @@ def _body(scan, task, lead, problem, *, retry=False):
     revision = thread_registry.revision(conn, thread, scan.ledger.questions_path)
     return "\n".join([*lines, "To finish it. What is still open becomes yours:",
                       f'{ledger} finish {thread} --expected-revision {revision} --reason "ONE LINE FOR THE OPERATOR"'])
+
+
+def _unwritten(conn, thread, key):
+    """Whether the check counts from the opening, and whether its chat is empty. Any doubt means it is not."""
+    if not key or key[0] != "thread_event":
+        return []
+    import thread_chat
+
+    try:
+        chat = thread_chat._plus_opening(conn, thread)
+        empty = chat is not None and not any(table and conn.execute(f"""SELECT 1 FROM {table} WHERE stream_id=?
+            AND json_extract(event_json,'$.kind') IN ('USER','TELL','ASSIST_TEXT') LIMIT 1""", (chat["stream_id"],)).fetchone()
+            for table in ("main.session_event_tail", tags.archived_event_table(conn)))
+    except thread_remaining.status.SOURCE_ERRORS:
+        empty = False
+    if empty:
+        return ["Nobody has written in this chat since it opened. It can be finished without asking its agent."]
+    return ["The operator has not written in this thread since it opened."]
 
 
 def _new_agent(scan, task):
@@ -482,7 +502,7 @@ class Scan:
         cause = _causes(task)[DONE]
         thread_discussion.require_admission(self.conn, task["thread_id"])
         desk = thread_review_events.binding(self.conn, self.ledger)
-        said, key = thread_discussion.latest(self.conn, self.ledger, task["thread_id"], desk[0])
+        said, key = thread_discussion.clock(self.conn, self.ledger, task["thread_id"], desk[0])
         if "input" in cause:
             return cause["input"] != key
         return said is not None and said > tags.instant(cause["at"])
