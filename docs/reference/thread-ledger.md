@@ -2365,8 +2365,13 @@ position, so the desk's own call is none. Only proven operator messages count.
 Without proof that all admitted messages are filed, or when a source cannot be
 read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
 each message still pending after its one reminder reached the lead and that
-same lead finished a turn that began after the reminder. The desk digest
-names this command in `due_threads` and copies nothing from it.
+same lead finished a turn that began after the reminder.
+
+A thread with a lead but no lane or no objective is named by title and ID, in
+plain words, with the command that sets its lane. Its text comes right after
+the tasks, for the first five such threads and a count of the rest. The desk
+digest names this command and the same threads in `due_threads`. It copies
+nothing else from this read.
 
 Write the finish reason in plain words without internal IDs. The operator
 sees the wording directly. With `thread.close.notice` on, a desk finish with a reason

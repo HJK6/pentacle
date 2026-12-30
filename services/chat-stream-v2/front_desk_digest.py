@@ -673,7 +673,7 @@ class FrontDeskDigest:
         from thread_home_route import open_cases
         from thread_status_reminders import desk_pointer, desk_references
 
-        pointer = desk_pointer(conn, self.thread_ledger) if lane is None else None
+        pointer = desk_pointer(conn, self.thread_ledger, binding[0]) if lane is None else None
         body = self._block(rows, nid, pointer=pointer)
         tail = []
         if (self.mode == 'on' and not due and len(rows) > 1

@@ -694,10 +694,11 @@ def retire_unsent(conn):
         (tags.timestamp(), "thread_status_reminder_disabled", KIND))
 
 
-def desk_pointer(conn, ledger):
-    """The digest names the read. Due threads and missed items are never copied into it."""
+def desk_pointer(conn, ledger, desk):
+    """The digest names the read and the threads without a place. Other due threads and missed items stay in the read."""
+    from thread_review import DUE_COMMAND, without_place
     if ledger and ledger.available and coverage.enabled(conn):
-        return "agent-orch thread-ledger thread due"
+        return "\n".join([DUE_COMMAND, *without_place(conn, ledger, desk)[1]])
 
 
 def desk_references(conn, ledger, binding):
