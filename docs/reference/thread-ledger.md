@@ -1653,8 +1653,10 @@ usual. After that answer, and only while the lead is idle, the service asks
 the same lead privately for the result of that request. The instruction
 below the handed message asks the lead to write the result only then, so that
 it stands once in the thread. While the thread has open checks, the question
-also holds the command that saves them as met. The lead first runs it for those
-that the result finishes. Then it replies with one of these.
+also holds a save command with up to five of them, all still open, and names the
+way to the rest. The lead changes `open` to `met` for those that the result
+finishes and runs it. Copied unchanged it ticks nothing. Then the lead replies
+with one of these.
 
 | Reply | What happens |
 | --- | --- |

@@ -90,11 +90,16 @@ def _decision(conn, ledger, key, data, part, first, now):
     subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
     records, _ = status._history(conn, part["thread_id"])
     allowed = status.shown(conn, ledger, part["thread_id"], binding["stream_id"], records)
-    checks = [{**{field: check[field] for field in ("kind", "check_id", "text")}, "state": "met",
+    checks = [{**{field: check[field] for field in ("kind", "check_id", "text", "state")},
                "source": {field: check["source"][field] for field in status.SOURCE_FIELDS}}
               for check in status._fold(records)[1].values() if check["state"] == "open" and check["sequence"] in allowed]
-    finish = ("\n\nBefore you reply, save as met every open check that this result finishes. Leave out the others.\n"
+    # Copied as it stands the command ticks nothing. A wrong tick is worse than an open check.
+    finish = ("\n\nBefore you reply, tick the checks that this result finishes: change open to met in their lines and run "
+              "this. Leave the other lines as they are.\n"
               + command(part["thread_id"], checks[-5:], "result-" + question.removeprefix(RESULT)[:16]) if checks else "")
+    if more := len(checks[:-5]):
+        finish += (f"{more} more {'is' if more == 1 else 'are'} open. See all with agent-orch thread-ledger thread status "
+                   f"{part['thread_id']} --json")
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
         f"result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "
