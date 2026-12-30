@@ -273,7 +273,8 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
                    "The timeline may end before a change of agent. "
                    "Keep open for a reply, decision or requested follow-up here, including a result the operator "
                    "will bring back. Respect requests to wait or preview. "
-                   "Finish the thread when the conversation is over, even if work continues. "
+                   "Finish the thread when the conversation is over. "
+                   "A promised update or work still running is no reason to keep the thread open. "
                    "Before finishing, make sure continuing work has an owner. Send progress and promised updates in the main chat.")
         if assess:
             why.append("To keep open, use thread place with review kind open. "

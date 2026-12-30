@@ -199,8 +199,10 @@ def register(subparsers, handler):
                        help="Desk outcome with kind, reason and required evidence. See docs/reference/thread-ledger.md")
     place.add_argument("--show-first-message-id", help="Explicit operator requirement to review before finish")
     pin = place.add_mutually_exclusive_group()
-    pin.add_argument("--keep-open", action="store_true", default=None, help="Keep the thread open until cleared")
-    pin.add_argument("--keep-open-until", help="Keep the thread open until this UTC time")
+    pin.add_argument("--keep-open", action="store_true", default=None,
+                     help="Hold for one hour or until an earlier future --next-check. "
+                          "Only the operator's own Keep open has no expiry.")
+    pin.add_argument("--keep-open-until", help="Hold until the UTC time requested by the operator")
     pin.add_argument("--clear-keep-open", dest="keep_open", action="store_false", default=None)
     due = verb(threads, "due", "List threads due for review and items left after a reminder", "thread.due")
     due.add_argument("--preview", action="store_true", default=None, help="Preview rolling cutover membership as desk")

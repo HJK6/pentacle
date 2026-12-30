@@ -552,9 +552,43 @@ async def test_one_quiet_hour_with_nothing_left_is_one_task(tmp_path, monkeypatc
             assert "Its agent has not saved what remains after 1 decision" in (await asked(h, monkeypatch))[h.thread]
 
 
+def placement_clock(monkeypatch):
+    """Place and read the hold at the same time as the simulated scan."""
+    import thread_review
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(staffing.time(), tz)
+
+    monkeypatch.setattr(thread_review, "datetime", Clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes, expiry", [(None, 60), (2, 2), (180, 60), (-1, 60)])
+async def test_desk_hold_returns_to_review_without_another_message(tmp_path, monkeypatch, minutes, expiry):
+    placement_clock(monkeypatch)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        now = said + QUIET
+        assert await look(h, monkeypatch, now) == ["done"]
+        check = {} if minutes is None else {"next_check": tags.timestamp(now + timedelta(minutes=minutes))}
+        placed = await reviewed(h, h.desk, keep_open=True, **check)
+        until = now + timedelta(minutes=expiry)
+        assert placed["review"]["keep_open_until"] == tags.timestamp(until)
+        assert not await look(h, monkeypatch, now)
+        assert not await look(h, monkeypatch, until - timedelta(seconds=1))
+        again = await reviewed(h, h.desk, keep_open=True)
+        assert again["review"]["keep_open_until"] == tags.timestamp(until)
+        assert await look(h, monkeypatch, until) == ["done"]
+        assert h.thread in await asked(h, monkeypatch)
+        assert (await command(h, "show", h.thread))["state"] == "open"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hold", ["open", "until", "agent_gone"])
 async def test_a_hold_ends_the_question_and_only_puts_it_off(tmp_path, monkeypatch, hold) -> None:
+    placement_clock(monkeypatch)
     async with live(tmp_path, preview=False) as h:
         said = tags.instant((await decide(h))["happened_at"])
         late = said + QUIET + timedelta(minutes=1)
@@ -738,6 +772,8 @@ async def test_keep_open_protects_one_input_across_agent_updates_and_a_real_send
         card = await suggest(h)
         assert (await send(h, tap(card, "keep_open")))["outcome"] == "held"
         held = (await state(h))["hold"]
+        assert held["until"] is None
+        assert (await reviewed(h, h.desk, keep_open=True))["review"]["keep_open_until"] is None
         final = await provider_event(h, "ASSIST_TEXT", "A build passed.")
         await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
         assert "hold" in await state(h)
@@ -901,7 +937,7 @@ async def test_active_builds_and_legacy_wait_get_one_discussion_check_each(tmp_p
                 await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
             threads.append((h.thread, said))
             if i == 10:
-                await reviewed(h, h.desk, keep_open=True)
+                await reviewed(h, h.desk, keep_open_until=tags.timestamp(said + 8 * QUIET))
             if i == 11:
                 def judge(conn):
                     with conn:
@@ -1429,6 +1465,7 @@ async def test_first_review_finishes_discussion_while_work_continues(tmp_path, m
         text = (await asked(h, monkeypatch))[h.thread]
         assert "Finish the thread when the conversation is over" in text
         assert "main chat" in text and "who owes" in text
+        assert "A promised update or work still running is no reason to keep the thread open." in text
         seen = await command(h, "show", h.thread)
         result = await command(h, "finish", h.thread, caller=h.desk, reason="Decision made", request_id="finish",
                                expected_revision=seen["revision"])
