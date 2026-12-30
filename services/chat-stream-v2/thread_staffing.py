@@ -232,17 +232,26 @@ def _last_answer(scan, thread, lead):
         binding = dict(stream_id=stream, generation=generation)
         if not thread_chat._visible_lead(conn, scan.ledger.composite_stream, thread, binding):
             return
-        if not conn.execute("""SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?
-                UNION ALL SELECT 1 FROM v2_thread_replacements WHERE thread_id=? AND successor_stream=?
-                AND successor_generation=? AND state='complete'""", (thread, stream, generation) * 2).fetchone():
-            return
+        seat = _seat_conn(conn, stream)
+        if not conn.execute("""SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?""",
+                            (thread, stream, generation)).fetchone():
+            # The spawn key names the replacement. Never scan completed handoffs.
+            spawn = conn.execute("SELECT idempotency_key FROM v2_spawn_outcomes WHERE host=? AND session_name=?",
+                                 (seat["host"], seat["session_name"])).fetchone()
+            if not spawn or not (spawn[0] or "").startswith(thread_replace.NOTICE):
+                return
+            operation = spawn[0].removeprefix(thread_replace.NOTICE)
+            if not conn.execute("""SELECT 1 FROM v2_thread_replacements WHERE operation_id=? AND thread_id=?
+                    AND successor_stream=? AND successor_generation=? AND state='complete'""",
+                    (operation, thread, stream, generation)).fetchone():
+                return
         # A handoff can put the latest answer beyond the filed timeline. Bound the lookup to the recent tail.
         row = conn.execute(f"""SELECT event_json FROM (
                 SELECT event_id,event_ts,event_json FROM session_event_tail WHERE stream_id=? AND session_created_at=?
                 ORDER BY event_id DESC LIMIT 64)
             WHERE julianday(event_ts) >= (SELECT julianday(created_at) FROM v2_thread_events WHERE sequence=?)
             AND {FINAL} AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0 ORDER BY event_id DESC LIMIT 1""",
-            (stream, _seat_conn(conn, stream)["created_at"], lead["assignment_sequence"])).fetchone()
+            (stream, seat["created_at"], lead["assignment_sequence"])).fetchone()
         if row and (text := json.loads(row[0]).get("text")):
             return thread_remaining.excerpt(text)
     except thread_remaining.status.SOURCE_ERRORS:
@@ -551,18 +560,23 @@ class Scan:
             yield partial(conn.execute, """INSERT INTO v2_thread_review_jobs(thread_id,dirty,task_due_at) VALUES (?,0,?)
                 ON CONFLICT(thread_id) DO UPDATE SET task_due_at=excluded.task_due_at""", (thread, tags.timestamp(again)))
 
-    def _talked(self, task, *, check_close=False):
-        """New input invalidates the task. Recheck reply duties at notice and at the desk's finish."""
+    def _talked(self, task):
+        """Return whether the input changed and the time of the latest word."""
         cause = _causes(task)[DONE]
         thread_discussion.require_admission(self.conn, task["thread_id"])
         desk = thread_review_events.binding(self.conn, self.ledger)
         said, key = thread_discussion.clock(self.conn, self.ledger, task["thread_id"], desk[0])
         changed = cause["input"] != key if "input" in cause else said is not None and said > tags.instant(cause["at"])
-        if check_close and not changed:
-            now = datetime.fromtimestamp(time(), timezone.utc)
-            marks = thread_remaining.reviewable(self.conn, task["thread_id"], said, now)
-            thread_registry.lifecycle.check_close(self.conn, task["thread_id"], self.ledger.questions_path, None, marks=marks)
-        return changed
+        return changed, said
+
+    def check_discussion(self, task):
+        """Recheck input and reply duties at notice and at the desk's finish under the question reservation."""
+        changed, said = self._talked(task)
+        if changed:
+            raise ValueError("thread_revision_conflict")
+        thread = task["thread_id"]
+        marks = thread_remaining.reviewable(self.conn, thread, said, datetime.fromtimestamp(time(), timezone.utc))
+        thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None, marks=marks)
 
     def present(self, task):
         """Hide an unproven discussion without hiding a separate staffing or finish duty."""
@@ -573,9 +587,9 @@ class Scan:
         try:
             with ExitStack() as readers:
                 thread_registry.lifecycle.reserve_discussion(readers, self.ledger)
-                if not self._talked(task, check_close=True) and not review._kept_open(review._record(self.conn, thread)):
-                    if causes[DONE].get("input"):
-                        return task
+                self.check_discussion(task)
+                if causes[DONE].get("input") and not review._kept_open(review._record(self.conn, thread)):
+                    return task
         except thread_remaining.status.SOURCE_ERRORS:
             pass
         del causes[DONE]
@@ -699,7 +713,7 @@ class Scan:
             elif task and DONE in _causes(task):
                 held = review._kept_open(review._record(conn, thread), datetime.fromtimestamp(time(), timezone.utc))
                 try:
-                    stale = self._talked(task)
+                    stale, _ = self._talked(task)
                 except thread_remaining.status.SOURCE_ERRORS:
                     stale = False
                 if held or stale:

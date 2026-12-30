@@ -810,8 +810,7 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
     if actor["role"] == "desk":
         task = thread_staffing.open_task(conn, identity)
         if task and thread_staffing.DONE in thread_staffing._causes(task):
-            if thread_staffing.Scan(conn, ledger)._talked(task, check_close=True):
-                raise ValueError("thread_revision_conflict")
+            thread_staffing.Scan(conn, ledger).check_discussion(task)
     if not stored:
         _accept(conn, args, actor)
     try:
