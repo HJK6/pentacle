@@ -122,7 +122,8 @@ def _lead(conn, ledger, stream, generation):
     return identity, seat
 
 
-def _tell_event(conn, tell_id, stream, generation):
+def _tell_event(conn, tell_id, stream, generation, *, notice_kind="thread_delivery"):
+    from outbound_notices import recipient_generation_key
     from tell_proof import retained_proof
 
     row = conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone()
@@ -140,8 +141,8 @@ def _tell_event(conn, tell_id, stream, generation):
         # fixed by the current, exact generation and the anchored native event.
         notice = conn.execute("SELECT * FROM v2_outbound_notices WHERE tell_id=?", (tell_id,)).fetchone()
         seat = _seat_conn(conn, stream)
-        if (not notice or notice["kind"] != "thread_delivery" or notice["recipient_stream_id"] != stream
-                or json.loads(notice["metadata"]).get("root_generation") != generation
+        if (not notice or notice["kind"] != notice_kind or notice["recipient_stream_id"] != stream
+                or json.loads(notice["metadata"]).get(recipient_generation_key(notice_kind)) != generation
                 or delivery.get("outbound_notice_id") != notice["notice_id"] or delivery.get("text") != notice["body"]
                 or not seat or seat["session_generation"] != generation):
             return None
@@ -358,8 +359,35 @@ def _native_final_current(conn, identity, stream, generation, final):
     return True
 
 
+def _following_up(conn, ledger, identity, stream, generation):
+    """A reminder would itself be a competing input to this lead's next turn."""
+    import home_results
+    import thread_home_route as routes
+
+    if not routes._installed(conn):
+        return False
+    # A new Chat can be registered before the next drain copies its binding.
+    rows = conn.execute("""SELECT p.value FROM v2_home_route_marks m,
+        json_each(m.handover_json,'$.parts') p LEFT JOIN v2_home_discussions d
+        ON json_extract(p.value,'$.new')=1 AND d.stream_id=m.stream_id AND d.input_id=m.message_id
+            AND d.send_key=json_extract(p.value,'$.request_id')
+        WHERE m.stream_id=? AND m.state IN ('forwarding','result_open')
+        AND coalesce(json_extract(p.value,'$.thread_id'),d.thread_id)=?
+        AND coalesce(json_extract(p.value,'$.binding.stream_id'),d.target)=?
+        AND coalesce(json_extract(p.value,'$.binding.generation'),d.target_generation)=?""",
+        (ledger.composite_stream, identity, stream, generation))
+    for row in rows:
+        part = json.loads(row[0])
+        if (part.get("service_result") and part.get("ongoing")
+                and (part["state"] in ("queued", "sending", "landed") or home_results.pending(part))):
+            return True
+    return False
+
+
 def _claim(conn, ledger, identity, stream, generation, items, boundary, *, history, final_at=None):
     from thread_review_events import enabled
+    if _following_up(conn, ledger, identity, stream, generation):
+        return
     rolling = enabled(conn)
     fresh = {}
     claimed = remaining.claims(conn, identity)
@@ -634,7 +662,8 @@ def notice_current(conn, ledger, notice, stream, generation):
     start = coverage.activation(conn)
     lead = _lead(conn, ledger, stream, generation) if start else None
     if (not lead or lead[0] != meta["thread_id"] or start["saved_at"] != meta["activation"]
-            or (stream, generation) != (meta["lead_stream"], meta["lead_generation"])):
+            or (stream, generation) != (meta["lead_stream"], meta["lead_generation"])
+            or _following_up(conn, ledger, lead[0], stream, generation)):
         return False
     events = _events(conn, stream, lead[1]["created_at"], INPUT, 1)
     if (events[0]["event_id"] if events else None) != meta["input_event"]:

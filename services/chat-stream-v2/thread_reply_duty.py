@@ -103,14 +103,22 @@ HELD = """d.duty='lead' AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b
            WHERE b.stream_id=d.stream_id AND b.message_id=d.message_id)"""
 
 
+# A returned sibling needs the desk to finish just that part. Its other
+# destination keeps the separate result hold and its original parent.
+HOME_HELD = """(m.state='forwarding' OR (m.state='result_open'
+    AND json_extract(m.handover_json,'$.parts[0].service_result')=1
+    AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_returns b
+        WHERE b.stream_id=m.stream_id AND b.message_id=m.message_id)))"""
+
+
 def held(conn, stream, message):
     if _installed(conn):
         row = conn.execute(f"""SELECT d.* FROM v2_thread_lead_deliveries d
             WHERE d.stream_id=? AND d.message_id=? AND {HELD}""", (stream, message)).fetchone()
         if row:
             return row
-        return conn.execute("""SELECT NULL AS lead_stream_id,NULL AS lead_generation,NULL AS thread_id
-            FROM v2_home_route_marks WHERE stream_id=? AND message_id=? AND state='forwarding'""",
+        return conn.execute(f"""SELECT NULL AS lead_stream_id,NULL AS lead_generation,NULL AS thread_id
+            FROM v2_home_route_marks m WHERE m.stream_id=? AND m.message_id=? AND {HOME_HELD}""",
             (stream, message)).fetchone()
 
 
@@ -121,7 +129,7 @@ def exclude_held(conn):
     return f""" AND NOT EXISTS (SELECT 1 FROM v2_thread_lead_deliveries d
         WHERE d.stream_id=r.stream_id AND d.message_id=r.input_identity AND {HELD})
         AND NOT EXISTS (SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=r.stream_id
-            AND m.message_id=r.input_identity AND m.state='forwarding') """
+            AND m.message_id=r.input_identity AND {HOME_HELD}) """
 
 
 def check_publish(conn, stream, dispatch, members):
@@ -134,7 +142,7 @@ def check_publish(conn, stream, dispatch, members):
         (stream, stream, dispatch, json.dumps(members or []))).fetchone()
     if row:
         raise ValueError("thread_lead_holds_reply: " + row[0])
-    if conn.execute("""SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=? AND m.state='forwarding'
+    if conn.execute(f"""SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=? AND {HOME_HELD}
             AND m.message_id IN (SELECT input_identity FROM v2_assistant_composite_routes
                 WHERE stream_id=? AND dispatch_id=? UNION ALL SELECT value FROM json_each(?))""",
             (stream, stream, dispatch, json.dumps(members or []))).fetchone():

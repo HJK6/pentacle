@@ -7404,8 +7404,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--inputs-json",
         help='Read a JSON map keyed by input ID from this argument or stdin. '
              'Keep the required Home tag and any subject tags. '
-             'If classification_template includes places for this input, fill it in. '
-             'Otherwise omit places and inline and keep only the tags. '
+             'Fill in exactly what classification_template asks for this input. '
+             'If places is requested, fill it in. Otherwise omit places and inline, including in observe mode. '
              'When the template asks for places, use [] for a quick answer. '
              'Add "inline":"completed" only for a finished one-step task. '
              'For ideas, investigations and ongoing work give one or two open thread IDs in places. '

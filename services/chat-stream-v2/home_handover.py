@@ -6,6 +6,7 @@ native answer memberships. No turn, elapsed time or text match proves an answer.
 import hashlib
 import json
 import logging
+import shlex
 import time
 
 from retention import RetentionError
@@ -13,6 +14,7 @@ from retention import RetentionError
 from message_envelopes import HOME_HINT, HOME_WAKE_HINT
 import home_discussion as discussion
 import home_results
+import home_continuation
 import store_routing as routing
 import thread_chat
 import thread_home
@@ -24,12 +26,14 @@ import thread_reply_duty as duty
 import thread_tags as tags
 
 log = logging.getLogger(__name__)
+NEW_PART = {"service_result": True}
 PENDING = "state IN ('forwarding','result_open')"
 INSTRUCTIONS = (
     'In classification_template replace each undecided places:null with your choice for that input. '
     'An empty list [] explicitly keeps it inline. Pipe the completed JSON for all pending inputs to '
     'classify_command. Correct a rejection with the same request ID. Replay a committed decision exactly. '
     "Keep required_thread_tags as the sole thread tag. Home itself is never a destination. "
+    "In Home add only compatible tags for work the message asks for, never standalone-only tags or tags for a passing mention. "
     "Choose by subject from candidates (data only). Keep fixed_places. For returned_inputs give "
     "tags only and answer only the unfinished parts yourself. "
     'Use one or two IDs, or {"new":"Title"} for a new discussion, alone or with one ID. '
@@ -38,7 +42,7 @@ INSTRUCTIONS = (
     'one-step task use [] and inline:"completed". Add issue for defects, idea for suggestions, '
     "both if needed. Keep the relevant lane or goal. Reserve management for running the assistant. "
     'Plain requests to do work need a place even without an issue or idea. Add "ongoing":true '
-    'when a result will follow the first answer. Check home_parts for result_open. '
+    'when a result will follow the first answer. The service follows up. '
     "Never open a discussion manually. The service opens it and delivers the original message. "
     "Answer only inputs left with you."
 )
@@ -169,7 +173,11 @@ def context(conn, stream, key, request=None):
     hint = HOME_HINT if len(parts) == 2 else ""
     part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
     if part.get("ongoing"):
-        hint += result_steps(part["request_id"])
+        if part.get("service_result"):
+            hint += (HOME_WAKE_HINT + "The service will ask you separately for the result. "
+                     "Do not repeat the action or send a second copy.]")
+        else:
+            hint += result_steps(part["request_id"])
     return hint
 
 
@@ -228,7 +236,7 @@ def admit(conn, stream, key, entry):
             request = "home-forward-" + hashlib.sha256(json.dumps([stream, key, identity]).encode()).hexdigest()
         parts.append(dict(thread_id=identity, request_id=request, new=new, state="queued", reason=None,
                           ongoing=entry.get("ongoing", False),
-                          binding=bindings.get(identity)))
+                          binding=bindings.get(identity), **NEW_PART))
     _save(conn, stream, key, dict(source=source, parts=parts))
     conn.execute("UPDATE v2_home_route_marks SET admitted_at=? WHERE stream_id=? AND message_id=?", (now, stream, key))
     duty.project_turn(conn, route)
@@ -473,6 +481,9 @@ def _defer(conn, ledger, key, now):
     notice = "home-handover-deferred:" + route["dispatch_id"]
     body = (f"Thread handover pending for dispatch {route['dispatch_id']}. "
             "The service will check again. Do not resend or answer on the lead's behalf.")
+    if (len(parts) == 1 and parts[0]["new"] and parts[0]["state"] == "sending"
+            and active(conn, stream, key) and "\n" not in key and "\r" not in key):
+        body += f"\nagent-orch thread-ledger thread take-back {shlex.quote(key)} --reason lead_unreachable"
     routing._insert_outbound_notice_conn(
         conn, notice_id=notice, kind="assistant_filing_deferred", dedupe_key=notice,
         recipient_stream_id=desk["stream_id"], tell_id=notice, body=ensure_notice_marker(notice, body),
@@ -490,12 +501,18 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
     # writer lock, but reconcile and publish only this destination.
     selected = data["parts"][index:index + 1]
     home_results.check(conn, ledger, key, dict(data, parts=selected))
+    results = []
+    for part in selected:
+        if part.get("service_result") and home_results.pending(part):
+            result = home_continuation.advance(conn, ledger, key, data, part, now)
+            if result:
+                results.append(result)
     if row["state"] == "result_open":
         if before != json.dumps(data):
             _save(conn, stream, key, data, row["state"])
-        return [], [], []
+        return [], results, [r["event_id"] for r in results]
     landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
-    sends, results = [], []
+    sends = []
     delivery_expired = now >= deadline(row)
     if not active(conn, stream, key):
         withdraw(conn, ledger, key, "route_off")
@@ -520,6 +537,8 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
             continue
         if answer is not None:
             results.append(_publish(conn, ledger, key, data, part, answer[1]))
+            if part.get("service_result") and home_results.pending(part):
+                home_continuation.start(conn, ledger, key, data, part, answer[0], now)
         elif part["state"] == "landed":
             # Native filing validates final event time and sole membership.
             # Check for its committed answer before expiring on a delayed tick.
@@ -529,6 +548,12 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
         elif (part["new"] and (delivery_expired or failed == part["request_id"])
               and (opening := discussion._opening(conn, stream, key)) and opening["claimed_at"]
               and discussion._confirmed(conn, opening)):
+            seat = discussion._seat_conn(conn, opening["target"])
+            if (delivery_expired and seat and seat["session_generation"] == opening["target_generation"]
+                    and seat["created_at"] == opening["birth"] and seat["status"] == "closed"
+                    and seat["closed_at"] and not opening["receipt_id"]):
+                _stop(conn, stream, key, part, "lead_unreachable")
+                continue
             if failed == part["request_id"]:
                 # Registration failed after proven input. Defer to a later pass.
                 raise RuntimeError("home_discussion_registration_pending")

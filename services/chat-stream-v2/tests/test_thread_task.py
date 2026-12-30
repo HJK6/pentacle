@@ -1136,3 +1136,47 @@ async def test_question_and_answer_change_revision_on_arrival_not_automatic_fili
         await h.ledger.request("tag.remove", {"subject": "answer:timing", "tag": "thread:" + h.thread,
                                               "none_reason": "Filed elsewhere"}, OPERATOR)
         assert await revision() != answered
+
+
+@pytest.mark.parametrize("proof", ["credits", "answer", "old", "other", "commentary", "sidechain",
+                                   "blocked", "capped", "no_control", "stopped", "dead", "auth"])
+def test_ordinary_limit_rechecks_the_active_lead(tmp_path, monkeypatch, proof):
+    from account_pool_control import pool_key, write
+    from account_store import AccountStore
+    from test_thread_staffing import meter
+
+    async def scenario(world):
+        h = world.h
+        await meter(h, 100, allowed=False)
+        await world.pass_()
+        assert len(await world.told()) == 1
+        if proof != "no_control":
+            control = dict(revision=1, blocked=proof == "blocked", stop_pct=100 if proof == "capped" else None,
+                           window="weekly" if proof == "capped" else None)
+            def configure(conn):
+                with conn:
+                    write(AccountStore(conn, {}, initialize=False), pool_key("codex", "pool-primary"), control)
+            await world.read(configure)
+        answer = proof in ("answer", "old", "other", "commentary", "sidechain")
+        await meter(h, 100, allowed=False, age=1, credits=not answer, denied=proof == "auth")
+        if answer:
+            at = datetime.now(timezone.utc) - timedelta(seconds=5 if proof == "old" else 0)
+            event = dict(kind="ASSIST_TEXT", timestamp=tags.timestamp(at), text="Done.",
+                         raw=dict(transport="codex-rollout", is_sidechain=proof == "sidechain",
+                                  phase="commentary" if proof == "commentary" else "final_answer"))
+            await h.store.append_session_event(SENDER if proof == "other" else SEAT_B, event, identity="reply", limit=10)
+        if proof == "stopped":
+            await world.stop()
+        if proof == "dead":
+            await world.lose()
+        await world.pass_(staffing.REMIND_S + 1)
+        if proof in ("credits", "answer"):
+            assert len(await world.told()) == 1
+            assert json.loads((await world.task())["task_end"])["kind"] == "recovered"
+            await meter(h, 100, allowed=False)
+            await world.pass_()
+            assert len(await world.told()) == 2
+        else:
+            assert len(await world.told()) == 2
+
+    case(tmp_path, monkeypatch, scenario)

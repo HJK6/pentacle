@@ -125,6 +125,7 @@ def test_only_the_returned_input_can_be_corrected_without_a_new_place(tmp_path, 
 
 
 def test_exact_post_between_native_answer_and_home_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(home_handover, "NEW_PART", {})  # Earlier explicit-result receipt.
     async def body(h, client):
         _, request = await deliver(h, client, monkeypatch)
         await native_event(h, SEAT_B, "I started", "assistant", "first")

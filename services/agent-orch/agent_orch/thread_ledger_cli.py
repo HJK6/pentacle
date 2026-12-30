@@ -250,7 +250,7 @@ def register(subparsers, handler):
     post.add_argument("thread_id")
     post.add_argument("--key", required=True, help="Retry key for this thread, 1 to 120 characters without whitespace")
     post.add_argument("--message", required=True, help="Text to post")
-    post.add_argument("--result-for", help="Link this completion to the exact delivered Home request")
+    post.add_argument("--result-for", help="For an earlier request only, use the exact command from thread show mine")
     post.add_argument("--status", action="store_true", default=None, help="Post a status line")
     from .file_delivery import promise_options
     promise_options(post)

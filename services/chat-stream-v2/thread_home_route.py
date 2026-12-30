@@ -118,7 +118,9 @@ def exclude_open(conn):
     """Predicate for routing queries with a route aliased to r. A final ends the row's other predicates."""
     if not _installed(conn):
         return ""
-    return f""" AND NOT EXISTS (SELECT 1 {OPEN} AND m.stream_id=r.stream_id AND m.message_id=r.input_identity) """
+    return f""" AND NOT EXISTS (SELECT 1 {OPEN} AND m.stream_id=r.stream_id AND m.message_id=r.input_identity)
+        AND NOT EXISTS (SELECT 1 FROM v2_home_route_marks m WHERE m.stream_id=r.stream_id
+            AND m.message_id=r.input_identity AND {duty.HOME_HELD}) """
 
 
 def ids_of(conn, stream, message):

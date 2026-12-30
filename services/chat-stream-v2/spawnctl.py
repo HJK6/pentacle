@@ -3335,6 +3335,10 @@ class SpawnCtl:
                             "new_generation": spawn_generation, "actor": assistant_restore.SERVICE_ACTOR,
                         }
                         open_flds["parent_stream_id"] = None
+                on_intent = None
+                if (self.start_threads is not None and brief and parent_id
+                        and new_work_commission(msg, resume=resume_session_id is not None)):
+                    on_intent = self.start_threads.helper_claim(msg, parent_id)
                 recorded = await self.store.record_spawn_intent(
                     host, name,
                     {
@@ -3351,7 +3355,7 @@ class SpawnCtl:
                             and bool((msg.get("_auth_context") or {}).get("operator_authenticated"))
                         ),
                         **({"parent_closed_resume_top_level": parent_normalization} if parent_normalization else {}),
-                    }, request_id=request_id, nonce=nonce,
+                    }, request_id=request_id, nonce=nonce, on_intent=on_intent,
                     expected_spec_sources=(
                         *getattr(spec_binding, "source_checks", ()),
                         *((((f"{host}:{name}", spec_binding_source(resume_prior_row)),)) if resume_prior_row is not None else ()),

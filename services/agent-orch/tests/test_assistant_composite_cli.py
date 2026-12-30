@@ -301,5 +301,6 @@ def test_classify_help_follows_each_home_input_template(capsys):
     assert exit_info.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Keep the required Home tag and any subject tags" in help_text
-    assert "If classification_template includes places for this input" in help_text
-    assert "Otherwise omit places and inline" in help_text
+    assert "Fill in exactly what classification_template asks for this input." in help_text
+    assert "Otherwise omit places and inline, including in observe mode." in help_text
+    assert "keep only the tags" not in help_text

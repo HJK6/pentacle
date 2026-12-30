@@ -243,7 +243,7 @@ def test_single_provider_and_upgrade(tmp_path, monkeypatch, primary, both_instal
         row, own = await say(h, client, "new", text="Suggest a separate panel")
         def setup(conn):
             with conn:
-                conn.execute("DELETE FROM kv WHERE k=?", (thread_tags.PLANNER,))
+                conn.execute("DELETE FROM kv WHERE k IN (?,?)", (thread_tags.PLANNER, thread_tags.HOME_ROUTE))
                 conn.execute("UPDATE sessions SET provider=? WHERE host=? AND session_name=?",
                              (primary, *SEAT_A.split(":", 1)))
                 if override:

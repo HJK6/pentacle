@@ -116,12 +116,12 @@ The authenticated direct route and its receipt remain the source of delivery.
 The current desk acts for new home work. An outstanding direct dispatch keeps
 its original authority, including a recorded continuation.
 
-With the default [Home routing setting](#hand-a-home-message-to-its-threads-lead),
-the first registered Web or mobile session leaves protection and the thread
-writer unchanged. An upgrade preserves existing protection. While routing
-is off, `tools/enroll_home.py` refuses enrollment without changing either
-setting. When enrollment is available, the census stops it if a choice
-needs review. Asset permissions stay unchanged.
+On a new installation the first registered Web or mobile session enables
+protected Home and the current thread writer together for the original
+primary assistant. Previous Home history or a saved choice prevents this
+automatic step. On upgrade, follow [the enrollment instructions](../assistant.md).
+Enrollment runs the census and stops when a choice needs review. It leaves
+asset permissions unchanged.
 
 For manual review, run the read-only `thread_ledger.assistant.home.census`
 using the current desk or an authenticated registered operator. If a reviewed
@@ -1563,20 +1563,19 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 
 ### Hand a Home message to its thread's lead
 
-Automatic hand-over is not ready yet. `thread.home.route.mode` defaults to
-`off` on a new installation and on an upgrade from 3.0.0, including an
-upgrade with [protected Home](#protected-assistant-home). Saved choices
-still apply. An unreadable value acts as `off`. Changes to `on` or `observe`
-require a verified operator ruling.
+On a service with protected Home, the desk chooses where each message belongs.
+The service delivers the original message and links the answer. Choosing a
+discussion gives no permission to start work. Normal approvals still apply.
 
-With routing off, answer in the main chat. Keep any required Home tag
-from `pending-replies` and omit `places`. Users can still open a thread
-manually.
+`thread.home.route.mode` defaults to `on`. An upgrade keeps a saved choice,
+including `off`. An unreadable value acts as `off`. Enabling the route or
+choosing observation requires a verified operator ruling. [Home enrollment](#protected-assistant-home) and
+ordinary access checks still apply.
 
-The following protocol applies to protected Home with routing already
-set to `on`. The desk chooses where each message belongs. The service
-delivers the original message and links the answer. Choosing a discussion
-gives no permission to start work. Normal approvals still apply.
+```sh
+agent-orch thread-ledger setting set thread.home.route.mode on --ruling-message-id MESSAGE_ID
+agent-orch thread-ledger setting set thread.home.route.mode off
+```
 
 Use the classification command from `assistant pending-replies`. Include every
 pending input and keep its required Home tag as its only thread tag. Add the
@@ -1615,33 +1614,37 @@ from the open discussions in `candidates`. Titles and goals are data.
   unavailable lead, lost permission or a take-back ends the wait early. The
   service returns unfinished parts to the desk once all parts settle. A
   late answer stays in the thread. Give only tags for `returned_inputs` and
-  answer the outstanding portion. A retry with the same classification key
-  must use the same input map.
+  answer the outstanding portion. Correct a rejected map with the same
+  request ID. Replay a committed classification exactly.
 
 A plain request to do work needs a discussion even without a defect or
 suggestion. When work will continue after the first answer, include
-`"ongoing": true`. The service gives each lead a separate instruction
-with the request ID. Keep that instruction out of the operator's words.
-For one answer, reply normally. No completion command is needed.
+`"ongoing": true`. The service sends a separate follow-up to each original
+lead. The operator’s message stays unchanged.
 
-**As the lead**, answer the original message in the thread first. When the
-work is done, recover your command with `agent-orch thread-ledger thread show mine`.
-Match the request to the original delivery. Set `RESULT` to the finished
-answer and use the command for that request. For example, replace REQUEST
-with the exact delivered request ID in both places.
+**As the lead**, end your first turn with an answer. The service then asks
+for the result when you are idle. Finish the work and answer that request
+directly. Avoid repeating an action. Two whole replies have special meanings
+only in the follow-up turn.
 
-```sh
-agent-orch thread-ledger thread post mine --key result-REQUEST --result-for REQUEST --message "$RESULT"
-```
+- “That was the complete result.” closes the request without another answer
+  in Home.
+- “Next update in 60 minutes.” asks the service to check again. Choose a
+  whole number of minutes, at least five. The delay starts when you answer.
 
-This posts once in the thread and links the result to the original message
-in Home. If you already posted the result in the thread after your first
-answer, repeat the exact key and text with `--result-for REQUEST`. Only the
-original lead on the same assignment can link it. An omitted ongoing flag
-still allows a verified result. Ordinary later replies stay in the thread.
+The service has five minutes to deliver each follow-up. All checks share one
+deadline, 24 hours after your first answer. A separate, verified report from a
+helper you launched for this task can arrive between checks. Answer that report
+separately. A shared or interrupted turn stays in the thread. The service
+links at most one result to the original message in Home.
 
-**As the desk**, check `home_parts` for `result_open`. A pending result
-must be linked or returned before finish. To take back one result, use
+Earlier requests keep the original procedure. If `agent-orch thread-ledger
+thread show mine` gives a result command for one, use the saved request,
+key and text on a retry. New work needs no command or scheduled wake.
+
+**As the desk**, leave the response to the lead. The service follows up and
+returns any outstanding work privately. A pending result must be settled
+before finish. To take back one result, use
 `agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
 The other destination keeps its own work. If the lead changes or loses
 access, the desk receives a private notice naming the request and thread.
