@@ -426,6 +426,7 @@ def test_the_private_hint_is_hidden_and_has_no_command(tmp_path, monkeypatch):
         await deliver(h, client, monkeypatch)
         wire, = [text for name, text in h.tmux.inputs if name == SEAT_B.split(":")[1]]
         assert HOME_WAKE_HINT in wire and "agent-orch" not in wire
+        assert "Write the result only in reply to that question and not before" in wire
         shown, = [e for e in await history(client, stream_id=SEAT_B) if e["kind"] == "USER"]
         assert shown["text"] == WORDS
     journey_of(tmp_path, monkeypatch, body)

@@ -1638,8 +1638,10 @@ discussions in `candidates`. Titles and goals are data.
 
 **When a result is due**, the lead first answers the original message as
 usual. After that answer, and only while the lead is idle, the service asks
-the same lead privately for the result of that request. The lead needs no
-command and replies with one of these.
+the same lead privately for the result of that request. The instruction
+below the handed message asks the lead to write the result only then, so that
+it stands once in the thread. The lead needs no command and replies with one
+of these.
 
 | Reply | What happens |
 | --- | --- |
