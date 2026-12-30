@@ -1363,11 +1363,13 @@ refusal or exhausted usage. Idle time and missing or stale usage readings do
 not establish a loss. It also gets one when its lead saves that the
 discussion is over.
 
-The desk finishes the thread when the conversation is over. To keep it
-open, identify who owes which reply or decision, or record the operator’s
-request to wait. Running work and transferable updates do not keep a
-discussion open. On [finish](#finish-a-thread), work stays with its owner.
-The desk takes over remaining duties and sends progress in the main chat.
+The desk reads the current conversation, any handoff and the latest saved
+next step. Keep the thread open if someone owes a reply, decision or
+requested follow-up there, or if the operator asked to wait. Running work
+and transferable updates do not keep a discussion open. When the
+conversation is over, [finish the thread](#finish-a-thread). Work stays
+with its owner. The desk takes over outstanding replies and promised
+updates and sends progress in the main chat.
 
 The fallback checks after an hour from the latest accepted operator
 message or verified card answer. If there is none, count from opening
@@ -1377,8 +1379,11 @@ New decisions stand until the exchange changes. A new operator input
 supersedes an older assessment even at the same timestamp.
 A timer cannot close a thread.
 
-Outstanding replies, including delegated replies, open questions, operator
-feedback, holds, requested previews and uncertain input order or evidence
+Only after that hour can a message still marked as waiting in the agent’s
+chat reach the desk for this check. The service flags it for review.
+The desk decides whether the conversation still needs a reply.
+Delegated replies, queued public inputs, open questions, operator feedback,
+holds, requested previews and uncertain input order or evidence still
 delay the check. A transferable promise does not. The desk keeps the
 same promise ID and due time. Missing next steps appear in the task
 without delaying it. If a verified operator card answer remains unfiled
@@ -1386,8 +1391,8 @@ for an hour, the desk gets a reminder without a verdict or
 finish to offer. The check resumes after filing.
 
 Use `thread place` with review kind `open` to record who owes which
-reply or decision. This preserves independent tasks. When a specific promise is outstanding,
-include its owed ID as a separate word in the reason. The lead may cite
+reply, decision or requested follow-up. This preserves independent tasks.
+When a specific promise is outstanding, include its owed ID as a separate word in the reason. The lead may cite
 a subsequent publication resolving that promise to request a new
 assessment once.
 
