@@ -5,7 +5,7 @@ import json
 import logging
 import time
 
-from launch import THREAD_OUTCOME_INSTRUCTION
+from launch import PRIVATE_WORK_INSTRUCTION, THREAD_OUTCOME_INSTRUCTION
 from store_assistant_binding import _seat_conn
 import thread_discussion
 import thread_leads
@@ -456,6 +456,7 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
         metadata["objective"] = True
         message += ("\nThis thread has no saved objective yet. Save it and any open checks with\n"
                     f"agent-orch thread-ledger thread update {identity} --key initial --json < changes.json")
+    message += "\n\n" + PRIVATE_WORK_INSTRUCTION
     body = ensure_notice_marker(notice_id, message)
     if existing:
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))

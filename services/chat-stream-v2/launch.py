@@ -145,6 +145,13 @@ THREAD_OUTCOME_INSTRUCTION = (
     "progress outcome with the latest operator input as source and done: true. This asks the desk to review closure while work continues."
 )
 
+# Whatever a lead writes in its thread is read by the user, also in a turn that a private notice started.
+PRIVATE_WORK_INSTRUCTION = (
+    "This work is private. The user reads everything you write in this chat, so do not describe the work there, before or after "
+    "it. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have nothing else to "
+    "ask or tell the user, end with just: Nothing new."
+)
+
 # Visible, top-level seats are the operator's durable work surface. The idle
 # nudge remains a recovery mechanism, but it deliberately does not interrupt a
 # working provider. Injecting this launch contract prevents a busy new chat

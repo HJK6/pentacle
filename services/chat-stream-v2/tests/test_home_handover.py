@@ -12,6 +12,8 @@ from thread_filing import ThreadLedgerFiling
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 WORDS = "  Blue 🌊 is missing.\nCan we also add green?  "
+PRIVATE = (". Answer only what the user asks. Unless they ask about it, never mention your own record keeping in this chat: "
+           "records, saving, labels, lanes, the desk or closing.]")
 
 
 async def pump(h, *, expire=False):
@@ -42,7 +44,7 @@ def test_whole_message_and_native_answer(tmp_path, monkeypatch, two):
             wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
             assert ("only your part" in wire) == two
             title = (await rpc(h, "thread.show", h.desk, thread_id=thread))["title"]
-            assert f'\n[Service: you lead the thread "{title}".]' in wire
+            assert f'\n[Service: you lead the thread "{title}"{PRIVATE}' in wire
             source, = [event for event in await h.store.fetch_session_event_tail(target, limit=10)
                        if event["kind"] == "USER"]
             assert source["text"] == WORDS
@@ -281,7 +283,7 @@ def test_single_provider_and_upgrade(tmp_path, monkeypatch, primary, both_instal
         assert item["thread_id"] and item["receipt_id"]
         assert h.inputs_at(item["target"]) == pane.created == 1
         wire, = [text for name, text in h.tmux.inputs if name == item["target"].split(":")[1]]
-        assert wire.endswith('\n[Service: you lead the thread "Panels".]')
+        assert wire.endswith('\n[Service: you lead the thread "Panels"' + PRIVATE)
         source, = [event for event in await h.store.fetch_session_event_tail(item["target"], limit=10) if event["kind"] == "USER"]
         assert source["text"] == "Suggest a separate panel"
         await native_event(h, item["target"], "Panel details", "assistant", "panel-answer")

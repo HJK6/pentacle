@@ -1619,8 +1619,9 @@ discussions in `candidates`. Titles and goals are data.
   `home_agent_unavailable` before a thread opens.
 - Each recipient gets the **whole** message. Use two only when each can see
   everything in it. A private instruction names the recipient's discussion
-  and, with two of them, tells each to answer only its own part. It travels
-  separately from the operator's words. Avoid unrelated copies.
+  and asks for an answer without the agent's own record keeping. With two of
+  them, it tells each to answer only its own part. It travels separately from
+  the operator's words. Avoid unrelated copies.
 - The service starts a new planner when requested. It checks the original
   sender, lead assignment and receipt. No second command or manual paste
   is needed. A delivery attempt alone never earns a sent label.
@@ -2657,6 +2658,8 @@ closes itself reads this command.
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine
 both gaps into one private reminder. A final alone is never a reason to ask.
+This reminder and the one about a missing lane tell the agent to keep the work
+out of the chat. With nothing new for the operator it ends with "Nothing new."
 A confirmed turn can also need a next step when the latest exchange has
 neither a current question nor a covering progress update. Combine the
 reminder for the entire uncovered group and check again before delivery.

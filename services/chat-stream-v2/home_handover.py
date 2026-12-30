@@ -199,7 +199,9 @@ def context(conn, stream, key, request=None):
     part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
     title = (json.loads(discussion._opening(conn, stream, key)["selection_json"])["home_decision"]["title"] if part["new"] else
              conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, part["thread_id"])).fetchone()["title"])
-    hint = HOME_NAME_HINT + json.dumps(title, ensure_ascii=False) + ".]" + (HOME_HINT if len(parts) == 2 else "")
+    hint = HOME_NAME_HINT + json.dumps(title, ensure_ascii=False) + (
+        ". Answer only what the user asks. Unless they ask about it, never mention your own record keeping in this chat: "
+        "records, saving, labels, lanes, the desk or closing.]") + (HOME_HINT if len(parts) == 2 else "")
     if part.get("ongoing"):
         hint += HOME_WAKE_HINT + ("The service asks you separately for the result once you are idle. Write the result only in "
                                   "reply to that question and not before, even if it is ready sooner or another notice comes first.]")
