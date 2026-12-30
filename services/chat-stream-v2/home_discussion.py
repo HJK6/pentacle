@@ -9,6 +9,7 @@ import thread_chat
 import thread_direct
 import thread_home
 import thread_leads
+import thread_organization as organization
 import thread_record
 import thread_registry
 import thread_tags as tags
@@ -364,7 +365,7 @@ def _selection_for_launch(conn, server, stream, key, dispatch, actor, generation
     primary = _seat_conn(conn, actor) if automatic else None
     preferred = primary.get("provider") if primary and primary["session_generation"] == generation else None
     choice = {"home_decision": entry["home_decision"], "source": pin,
-              "planner": tags.setting(conn, tags.PLANNER, planner_provider=preferred)}
+              "planner": entry["home_decision"].get("agent") or tags.setting(conn, tags.PLANNER, planner_provider=preferred)}
     if automatic:
         choice["context"] = home_handover.context(conn, stream, key)
     if revision is None and saved["claimed_at"] and json.loads(saved["selection_json"]) != choice:
@@ -395,11 +396,12 @@ def _send_key(stream, key):
     return "home-input-" + hashlib.sha256(json.dumps([stream, key]).encode()).hexdigest()
 
 
-def prepare_auto(conn, stream, key, title):
+def prepare_auto(conn, stream, key, title, lane=None, agent=None):
     """Pin the whole operator message in the same transaction as its places."""
     title = thread_registry._title(_line(title))
     pin, _, _ = source(conn, stream, key)
-    entry = {"home_decision": {"title": title}, "source": pin}
+    decision = {"title": title, "lane": lane, "agent": agent}
+    entry = {"home_decision": {k: v for k, v in decision.items() if v}, "source": pin}
     send_key = _send_key(stream, key)
     conn.execute(f"""INSERT INTO v2_home_discussions(stream_id,input_id,dispatch_id,send_key,mode,selection_json)
         SELECT stream_id,input_identity,dispatch_id,?,'auto',? FROM {tags.ROUTE_TABLE}
@@ -519,11 +521,16 @@ def _expose(conn, ledger, row, actor, generation):
     conn.execute("UPDATE sessions SET visibility='default' WHERE host=? AND session_name=?", (host, name))
     token = row["send_key"].replace("home-input-", "home-chat-")
     session = dict(stream_id=target, session_generation=row["target_generation"])
-    title = json.loads(row["selection_json"])["home_decision"]["title"]
+    decision = json.loads(row["selection_json"])["home_decision"]
     # The current desk registers the Chat; the planner keeps its original parent.
-    bound = thread_chat.bind_ready(conn, ledger, actor, generation, token, session, title=title)
+    bound = thread_chat.bind_ready(conn, ledger, actor, generation, token, session, title=decision["title"])
     identity = bound["thread_id"]
     record_public_open(conn, row["stream_id"], identity, actor, generation)
+    # A lane that has closed since the decision is no place. The thread is then named as one without a lane.
+    lane = decision.get("lane")
+    if lane in [item["lane_id"] for item in organization.lane_choices(conn, row["stream_id"])]:
+        organization.file_home_lane(conn, ledger, dict(thread_id=identity, filing_mode="home_lane_v1", expected_filing=0,
+                                                       home_lane=lane), actor, generation, role="desk")
     entry = tags.direct_message_entry(conn, receipt)
     if not entry or tags.live_tags(conn, entry.subject):
         raise ValueError("home_discussion_opening_conflict")

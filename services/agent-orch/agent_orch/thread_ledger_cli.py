@@ -13,7 +13,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "thread.merge.preview", "thread.merge", "thread.merge.undo.preview", "thread.merge.undo",
     "message.summary.save", "message.summary.show",
 ))
-FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
+FIELDS = ("subject", "stream", "lead", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
           "since", "until", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
           "manifest", "mode", "journal_id", "cursor",
           "reply_set", "reply_subset", "next_final", "blocked", "thread", "thread_id", "title", "request_id", "state", "full", "message_id", "key", "message", "status",
@@ -131,6 +131,8 @@ def register(subparsers, handler):
     threads = actions.add_parser("thread", help="Manage named timelines").add_subparsers(required=True)
     opening = verb(threads, "open", "Open a new thread", "thread.open")
     opening.add_argument("--title", required=True, help="One plain line")
+    opening.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread")
+    opening.add_argument("--home-lane", help="Existing lane ID")
     opening.add_argument("--request-id", help="Reuse this ID to retry an open without duplicating the thread")
     for action in ("rename", "park", "reopen", "finish", "show"):
         command = verb(threads, action, f"{action.capitalize()} a thread", "thread." + action)

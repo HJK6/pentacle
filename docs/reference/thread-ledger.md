@@ -1609,6 +1609,12 @@ discussions in `candidates`. Titles and goals are data.
   itself and earlier message IDs cannot serve as destinations.
 - Tags or other fields beside `places` and `ongoing` are refused with a
   corrected template. A subject never decides where a message goes.
+- When `lanes` are listed, a new discussion names one that fits its subject:
+  `{"new":"Prepare the trip","lane":"LANE_ID"}`.
+- A new discussion starts the configured agent. For a named agent or model add
+  it to the same step: `{"new":"Prepare the trip","agent":"provider/model/effort"}`.
+  `agent-orch models` lists what can start. Anything else is refused with
+  `home_agent_unavailable` before a thread opens.
 - Each recipient gets the **whole** message. Use two only when each can see
   everything in it. The private instruction to answer only their own part
   travels separately from the operator's words. Avoid unrelated copies.
@@ -1647,11 +1653,40 @@ first answer.
 **As the desk**, check `home_parts` for `result_open`. A pending result must
 be linked or returned before finish. It returns to you privately, once, when
 something else was written into the question's turn, the answer is empty,
-repeats the first one or puts one of the fixed sentences beside other words, the lead or its access changed, the question could not
-be proven as delivered, or the time ran out. The first answer remains in Home.
+repeats the first one, puts one of the fixed sentences beside other words or
+names the next update in another form, the lead or its access changed, the
+question could not be proven as delivered, or the time ran out. The first answer remains in Home.
 Do not send another final for it. To take back one result yourself, use
 `agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
 The other destination keeps its own work.
+
+**One way for a new thread.** While Home is protected and hand-over is on, a
+thread that the desk opens itself needs its lead in the same command. Without
+one it is refused with `thread_open_lead_required`. The thread, its lead and
+its lane start in one transaction. If a step fails, no thread exists.
+
+```sh
+agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGENT --home-lane LANE_ID
+```
+
+Every new thread starts in an open lane, also one that a Home message opens.
+The service takes the lane that the desk names, else the lane the message is
+filed under, else the only open lane. If that leaves none, it refuses with
+`thread_open_lane_required` before anything is opened or delivered. The message
+stays with the desk, which corrects its decision. An installation without any
+open lane has nothing to choose. Its threads start without one, and once the
+first message is answered `thread due` and the desk digest name them until they
+get one. The same holds when the lane closes before the thread has opened.
+
+Only the lead speaks in its thread. A desk note, video or design link into a
+thread with a lead is refused with `thread_lead_speaks`, also when a Home
+publication would appear there through `--about-thread-id`, a corrected link or
+a later thread tag. So is a `relay`, `started` or `change` note in Home whose reference is a
+message that went to a lead or a tell or report from a thread's lead, and a
+`result` note while that lead still owes the answer or result. Once the message
+returns to the desk or the lead is gone, the note is accepted. A `problem` note
+stays in Home and answers nothing. An update of a lane that belongs to the thread
+is the lane's record and still appears there.
 
 A tracked commitment or work admission linked to Home requires confirmed
 delivery to a real open discussion. A new desk commission must cite the

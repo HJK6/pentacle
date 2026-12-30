@@ -198,6 +198,10 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
             raise ValueError("thread_post_invalid:" + ("attachment_ids" if design[0] is None else "dashboard_link"))
         binding = ledger.composite.owed.binding(conn)
         desk = (binding.get("stream_id"), binding.get("generation")) == (lead["stream_id"], lead["generation"])
+        if desk and not conn.execute("SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key=?",
+                                     (f"thread-post:{identity}:{key}",)).fetchone():
+            import thread_home_route
+            thread_home_route.leave_to_lead(conn, identity)
         if (not thread_leads.may_act(conn, lead["stream_id"], lead["generation"])
                 or (not desk and (thread_leads.current_lead(conn, identity) != lead
                                   or not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity)))):

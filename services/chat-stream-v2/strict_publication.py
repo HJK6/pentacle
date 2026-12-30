@@ -5,6 +5,7 @@ import time
 import unicodedata
 
 NOTE_TYPES = {"result", "problem", "reminder", "relay", "started", "change", "other"}
+PROGRESS = {"relay", "started", "change"}
 NOTE_FIELDS = ("note_type", "ref", "note_reason")
 REPEAT_WINDOW_S = 24 * 3600
 # Range reads pinned to idx_v2_assistant_publications_window: bounded by the
@@ -32,6 +33,33 @@ def window_start(seconds, now=None):
 
 def recent_proactive_notes(conn, stream_id, now=None):
     return conn.execute(REPEAT_GUARD_SQL, (stream_id, window_start(REPEAT_WINDOW_S, now))).fetchall()
+
+
+def _lead_speaks(conn, stream_id, kind, record_id, note_type):
+    """Whether a thread's lead says this itself. Its progress always, a result while the lead still owes one."""
+    import home_handover
+    import home_results
+    import thread_home_route
+    import thread_leads
+
+    if note_type not in PROGRESS | {"result"} or kind not in {"tell", "report", "message"} or not thread_home_route.one_way(conn):
+        return False
+    if kind != "message":
+        row = conn.execute("SELECT from_stream_id FROM v2_reports WHERE report_id=?" if kind == "report" else
+                           "SELECT json_extract(reply,'$.delivery.from_stream_id') FROM v2_tell_deliveries WHERE tell_id=?",
+                           (record_id,)).fetchone()
+        sender = row and row[0]
+        thread = sender and thread_leads.lead_thread_of(conn, sender)
+        if not thread or not thread_home_route.speaking_lead(conn, thread):
+            return False
+        return note_type in PROGRESS or home_results.owes(conn, stream_id, thread)
+    row = conn.execute("SELECT input_identity FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?",
+                       (stream_id, record_id)).fetchone()
+    data = home_handover.read(conn, stream_id, row[0] if row else record_id)
+    return any(part["state"] != "returned" and not part.get("result_return")
+               and (note_type in PROGRESS or part["state"] != "answered" or home_results.pending(part))
+               and (not part["thread_id"] or thread_home_route.speaking_lead(conn, part["thread_id"]))
+               for part in (data["parts"] if data else ()))
 
 
 def validate(conn, stream_id, payload):
@@ -73,6 +101,9 @@ def validate(conn, stream_id, payload):
         found = any(conn.execute(query, args).fetchone() for query, args in queries[kind])
     if not found:
         raise ValueError("assistant_publish_ref_not_found")
+    if _lead_speaks(conn, stream_id, kind, record_id, note_type):
+        import thread_home_route
+        raise ValueError(thread_home_route.LEAD_SPEAKS)
     if note_type in {"started", "change"}:
         for row in recent_proactive_notes(conn, stream_id):
             prior = json.loads(row["canonical_payload_json"])

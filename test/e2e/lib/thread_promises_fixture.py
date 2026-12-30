@@ -172,12 +172,15 @@ class PromiseJourney:
         self.history = {"thread": [], "home": []}
         self.handoff = None
 
-    async def assign(self, name):
+    async def seat(self, name):
         host = self.stream.split(":")[0]
         seat = await self.composite.store.open_session(host, name, visibility="visible", provider="codex",
                                                        role="worker", pane_status="pane_alive")
         self.lead = dict(token_verified=True, stream_id=host + ":" + name,
                          session_generation=seat["session_generation"])
+
+    async def assign(self, name):
+        await self.seat(name)
         return await self.ledger.request("thread.lead.set", dict(thread_id=self.thread, stream=self.lead["stream_id"]), self.desk)
 
     async def prepare(self):
@@ -203,15 +206,15 @@ class PromiseJourney:
         await self.composite.owed.request("reconcile", dict(args, apply_digest=preview["digest"]), self.desk)
         self.title = await self.composite.store.read_feature(lambda c: c.execute(
             "SELECT title FROM v2_thread_events WHERE thread_id=? AND operation='opened'", (self.home,)).fetchone()[0])
-        self.thread = (await self.ledger.request("thread.open", {"title": self.title}, self.desk))["thread_id"]
         def lane(conn):
             with conn:
                 conn.execute("""INSERT INTO v2_assistant_composite_lanes
                     (lane_id,stream_id,phase,title,work_state,created_at,updated_at)
                     VALUES (?,?,'execution','Synthetic work','active','2026-01-01','2026-01-01')""", (LANE, self.stream))
         await self.composite.store.submit(lane)
-        await self.ledger.request("thread.file", dict(thread_id=self.thread, home_lane=LANE, expected_filing=0), self.desk)
-        await self.assign("promise-first")
+        await self.seat("promise-first")
+        self.thread = (await self.ledger.request("thread.open", dict(
+            title=self.title, lead=self.lead["stream_id"], home_lane=LANE), self.desk))["thread_id"]
 
     async def publish(self, kind, phase):
         key = "proof-" + kind + "-" + phase
