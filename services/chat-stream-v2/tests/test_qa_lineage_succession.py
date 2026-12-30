@@ -726,7 +726,7 @@ def test_untagged_owner_cannot_adjudicate_without_ruling(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["current", "rebind", "mixed", "unproven", "wrong_generation"])
+@pytest.mark.parametrize("case", ["current", "rebind", "mixed", "unproven", "wrong_generation", "late", "legacy", "legacy_late"])
 def test_bound_assistant_diagnoses_own_reports(monkeypatch, case):
     from test_assistant_hot_rebind import record_handoff_proof, _seat
     from v2_runtime import primary_assistant_name
@@ -738,6 +738,20 @@ def test_bound_assistant_diagnoses_own_reports(monkeypatch, case):
                 await _seat(store, stream, token_hash=_hash(token), token_hash_version="sha256:v1")
             env = {"stream_id": DESK, "generation": await _generation(store, DESK)}
             store.lifecycle_front_desk = {"name": primary_assistant_name(), "env_binding": env}
+            if case == "late":
+                store.lifecycle_front_desk = None
+                for name in ("qa1", "qa2"):
+                    await comms.send(_send_msg(name, from_stream_id=DESK, stream_token=DESK_TOKEN))
+                    await ledger.ingest(report_msg(name))
+                store.lifecycle_front_desk = {"name": primary_assistant_name(), "env_binding": env}
+                for name in ("qa1", "qa2"):
+                    ruled = await issue(server, "adjudicate", report_id=f"reject-{name}", adjudicated_valid=True,
+                                        reason="valid", ruling_id=f"late-{name}", from_stream_id=DESK,
+                                        stream_token=DESK_TOKEN)
+                    assert ruled["type"].endswith(".ok"), ruled
+                denied = await _cli(server, monkeypatch, _diagnose_argv("late"), stream=DESK, token=DESK_TOKEN)
+                assert denied.get("error_code") == "qa_unauthorized", denied
+                return
             await _desk_rejects(store, comms, ledger, server, ("qa1",))
             if case == "mixed":
                 await comms.send(_send_msg("qa2"))
@@ -746,6 +760,22 @@ def test_bound_assistant_diagnoses_own_reports(monkeypatch, case):
                                     adjudicated_valid=True, reason="valid"))["type"].endswith(".ok")
             else:
                 await _desk_rejects(store, comms, ledger, server, ("qa2",))
+            if case in {"legacy", "legacy_late"}:
+                from datetime import datetime, timezone
+
+                times = [datetime(2026, 12, 30, 1, m, s, tzinfo=timezone.utc).timestamp()
+                         for m, s in ((7, 27), (15, 36))]
+                assert 1798591441.2880268 < times[0] < times[1]
+
+                def legacy(conn):
+                    conn.executemany("UPDATE v2_qa_commissions SET desk_name=NULL,created_at=? WHERE report_id=?",
+                                     zip(times, ("reject-qa1", "reject-qa2")))
+                    conn.execute("INSERT INTO v2_lifecycle_authority_audit "
+                                 "(action,actor_kind,result,target_stream_id,target_generation,created_at) "
+                                 "VALUES ('fd_binding_change','seat','applied',?,?,?)",
+                                 (DESK, env["generation"], 1798591441.2880268 if case == "legacy" else times[0]+1))
+                    conn.commit()
+                await store.submit(legacy)
             if case == "wrong_generation":
                 await store.submit(lambda c: (c.execute(
                     "UPDATE v2_qa_commissions SET coordinator_generation='stale' WHERE report_id='reject-qa1'"),
@@ -768,7 +798,7 @@ def test_bound_assistant_diagnoses_own_reports(monkeypatch, case):
                 assert denied.get("error_code") == "qa_unauthorized", denied
             before = await issue(server, "show")
             result = await _cli(server, monkeypatch, argv, stream=active[0], token=active[1])
-            if case in {"mixed", "unproven", "wrong_generation"}:
+            if case in {"mixed", "unproven", "wrong_generation", "legacy_late"}:
                 assert result.get("error_code") == "qa_unauthorized", result
                 assert await issue(server, "show") == before
                 return

@@ -136,7 +136,8 @@ saved `spec` phase; diagnosis requires every counted reject to be `spec` phase a
 owned under the same lineage rules. Changing the reviewer's phase cannot upgrade
 an existing commission. Existing database rows retain a NULL phase and remain
 available to lead/Nexus callers; planners cannot mutate those legacy commissions.
-Mixed-phase rejects share the same counter and require lead/Nexus diagnosis.
+Mixed-phase rejects share the same counter. A lead, Nexus or the verified
+commissioning desk described below may diagnose them.
 Shared spec tags alone grant no planner assignment or commission ownership. The
 reviewer cannot adjudicate its own report. These permissions grant no product
 implementation authority.
@@ -157,7 +158,9 @@ former owner: without the spec, its retry of an earlier diagnosis is refused
 rather than replayed, and `spec-issue show` still lists that diagnosis. Open
 lead and Nexus seats qualify. Planners qualify only when assigned this spec
 with every counted reject in the `spec` phase. The current bound assistant can
-diagnose only when it commissioned every counted review. The service traces
+diagnose only when it commissioned every counted review. The service records
+the desk name at admission. Older reviews require an applied binding record
+from before the commission. In both cases the service traces
 committed primary desk binding changes back to the stream and generation at
 each commission. A former desk or an unrelated assistant gains no authority.
 The owner is the single candidate common to every counted commission. Only that seat, at

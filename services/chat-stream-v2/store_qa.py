@@ -108,6 +108,8 @@ def initialize(conn):
         PRIMARY KEY(reviewer,generation,msg_id))""")
     if "phase" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_qa_commissions)")}:
         conn.execute("ALTER TABLE v2_qa_commissions ADD COLUMN phase TEXT")
+    if "desk_name" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_qa_commissions)")}:
+        conn.execute("ALTER TABLE v2_qa_commissions ADD COLUMN desk_name TEXT")
     conn.execute("""CREATE INDEX IF NOT EXISTS v2_qa_active
         ON v2_qa_commissions(spec_id,surface,cycle,adjudicated_valid)""")
     conn.execute(
@@ -414,13 +416,10 @@ def _commission_holders(conn, commission, spec, phases):
     return holders
 
 
-def _desk_diagnosis_owner(conn, rejects):
-    """Walk committed primary binding changes back to each commission."""
+def _bound_assistant(conn):
     from store_lifecycle_authority import configured, effective
     from v2_runtime import primary_assistant_name
 
-    if len(rejects) < 2:
-        return None
     binding = configured(conn)
     if not binding or binding["name"] != primary_assistant_name():
         return None
@@ -431,7 +430,28 @@ def _desk_diagnosis_owner(conn, rejects):
     desk = authority["holder_stream_id"], authority["holder_generation"]
     if not all(desk) or _session(conn, desk[0]).get("role") != "assistant":
         return None
+    return binding["name"], desk
+
+
+def _desk_diagnosis_owner(conn, rejects):
+    """Verify the desk at admission and follow only committed primary binding changes."""
+    binding = _bound_assistant(conn) if len(rejects) >= 2 else None
+    if not binding:
+        return None
+    name, desk = binding
     for report in rejects:
+        origin = report["coordinator"], report["coordinator_generation"]
+        if report["desk_name"] is None:
+            # Older commissions predate the admission snapshot. Require positive evidence.
+            prior = conn.execute(
+                "SELECT target_stream_id,target_generation FROM v2_lifecycle_authority_audit "
+                "WHERE action='fd_binding_change' AND result='applied' AND created_at<? "
+                "ORDER BY id DESC LIMIT 1", (report["created_at"],)
+            ).fetchone()
+            if not prior or tuple(prior) != origin:
+                return None
+        elif report["desk_name"] != name:
+            return None
         owner = desk
         for change in conn.execute(
             "SELECT prior_stream_id,prior_generation,target_stream_id,target_generation "
@@ -441,7 +461,7 @@ def _desk_diagnosis_owner(conn, rejects):
             if tuple(change[2:]) != owner or not all(change[:2]):
                 return None
             owner = tuple(change[:2])
-        if owner != (report["coordinator"], report["coordinator_generation"]):
+        if owner != origin:
             return None
     return desk
 
@@ -902,12 +922,14 @@ class QaStoreMixin:
                     _text(generation, "reviewer generation", 256)
                     if spec or surface:
                         conn.execute("INSERT OR IGNORE INTO v2_qa_surfaces VALUES (?,?,1)", (spec, surface))
+                    binding = _bound_assistant(conn)
+                    desk_name = binding[0] if binding and binding[1] == (coordinator, coordinator_generation) else ""
                     conn.execute(
                         "INSERT INTO v2_qa_commissions "
-                        "(reviewer,generation,msg_id,coordinator,coordinator_generation,spec_id,surface,cycle,payload_hash,created_at,phase) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "(reviewer,generation,msg_id,coordinator,coordinator_generation,spec_id,surface,cycle,payload_hash,created_at,phase,desk_name) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (reviewer, generation, msg_id, coordinator, coordinator_generation, spec, surface,
-                         cycle, request_payload_hash, time.time(), reviewer_phase),
+                         cycle, request_payload_hash, time.time(), reviewer_phase, desk_name),
                     )
                     if governed:
                         routing_qa.admit_review(conn, review_msg, target, provenance, msg_id,
