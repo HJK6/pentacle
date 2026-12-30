@@ -414,12 +414,47 @@ def _commission_holders(conn, commission, spec, phases):
     return holders
 
 
+def _desk_diagnosis_owner(conn, rejects):
+    """Walk committed primary binding changes back to each commission."""
+    from store_lifecycle_authority import configured, effective
+    from v2_runtime import primary_assistant_name
+
+    if len(rejects) < 2:
+        return None
+    binding = configured(conn)
+    if not binding or binding["name"] != primary_assistant_name():
+        return None
+    try:
+        authority = effective(conn, binding)
+    except ValueError:
+        return None
+    desk = authority["holder_stream_id"], authority["holder_generation"]
+    if not all(desk) or _session(conn, desk[0]).get("role") != "assistant":
+        return None
+    for report in rejects:
+        owner = desk
+        for change in conn.execute(
+            "SELECT prior_stream_id,prior_generation,target_stream_id,target_generation "
+            "FROM v2_lifecycle_authority_audit WHERE action='fd_binding_change' "
+            "AND result='applied' AND created_at>=? ORDER BY id DESC", (report["created_at"],)
+        ):
+            if tuple(change[2:]) != owner or not all(change[:2]):
+                return None
+            owner = tuple(change[:2])
+        if owner != (report["coordinator"], report["coordinator_generation"]):
+            return None
+    return desk
+
+
 def _diagnosis_owner(conn, spec, rejects):
     """The one recommended diagnosis owner common to every counted commission,
     or why there is none. Shown in the refusal and `show`; also the only caller
     the diagnose spec-carry exception admits."""
     if len(rejects) < 2:
         return None
+    desk = _desk_diagnosis_owner(conn, rejects)
+    if desk:
+        return {"status": "resolved", "stream_id": desk[0], "generation": desk[1]}
     phases = {str(r.get("phase") or "").lower() for r in rejects}
     per_report = {r["report_id"]: _commission_holders(conn, r, spec, phases) for r in rejects}
     common = set.intersection(*per_report.values())
@@ -620,8 +655,8 @@ class QaStoreMixin:
         lookup.check = check
         return lookup
 
-    def _qa_actor(self, conn, actor, generation, spec, resolver=None, carry_exempt=None):
-        """`carry_exempt(row)` may stand in for the carried spec only; every other check holds."""
+    def _qa_actor(self, conn, actor, generation, spec, resolver=None, carry_exempt=None, *, desk_owner=False):
+        """Only verified desk ownership can substitute for both role and spec carry."""
         row = _session(conn, actor)
         if (
             not row
@@ -631,7 +666,7 @@ class QaStoreMixin:
             raise QaError(
                 "qa_unauthorized", "caller lifecycle is not open and verified"
             )
-        if str(row.get("role") or "").lower() not in {"lead", "nexus", "planner"}:
+        if not desk_owner and str(row.get("role") or "").lower() not in {"lead", "nexus", "planner"}:
             raise QaError(
                 "qa_unauthorized", "a lead, Nexus or assigned SPEC-QA planner is required"
             )
@@ -642,7 +677,7 @@ class QaStoreMixin:
         specs = normalize_spec_ids(
             row.get("qualified_spec_ids") or row.get("spec_ids"), row.get("spec_id")
         )
-        if spec not in {resolver(s) for s in specs} and not (carry_exempt and carry_exempt(row)):
+        if not desk_owner and spec not in {resolver(s) for s in specs} and not (carry_exempt and carry_exempt(row)):
             raise QaError("qa_spec_mismatch", "caller does not carry this spec")
         if str(row.get("role") or "").lower() == "planner":
             assigned = effective_assignment(row)
@@ -955,12 +990,15 @@ class QaStoreMixin:
                     resolve.check(conn)
                     ruling_id = (_text(msg.get("ruling_id"), "ruling_id", 128)
                                  if ruling_authority and verb == "adjudicate" else None)
-                    # Diagnose only: the recommended owner of this exact surface and
-                    # cycle need not carry the spec; lineage checks below still apply.
+                    # Only diagnosis accepts a desk commission verified for every counted report.
                     exempt = ((lambda row: _owns_diagnosis(conn, row, spec, surface, cycle))
                               if verb == "diagnose" else None)
+                    desk_owner = False
+                    if verb == "diagnose":
+                        rejects = _rejects(conn, spec, surface, cycle)
+                        desk_owner = (actor, actor_generation) == _desk_diagnosis_owner(conn, rejects)
                     caller = None if ruling_id else self._qa_actor(conn, actor, actor_generation, spec, resolve,
-                                                                   carry_exempt=exempt)
+                                                                   carry_exempt=exempt, desk_owner=desk_owner)
                     if verb == "adjudicate":
                         report_id = _text(msg.get("report_id"), "report_id", 256)
                         valid = msg.get("adjudicated_valid")
@@ -1076,7 +1114,7 @@ class QaStoreMixin:
                         ident = _text(msg.get("diagnosis_id"), "diagnosis_id", 128)
                         diagnosis = _text(msg.get("diagnosis"), "diagnosis")
                         pivot = _text(msg.get("pivot"), "pivot")
-                        for counted in _rejects(conn, spec, surface, cycle):
+                        for counted in rejects:
                             self._qa_planner_phase(caller, counted["phase"])
                         prior = conn.execute(
                             "SELECT * FROM v2_qa_diagnoses WHERE diagnosis_id=?",
@@ -1110,13 +1148,12 @@ class QaStoreMixin:
                             result = dict(prior)
                         else:
                             _check_cycle(conn, spec, surface, cycle, False)
-                            rejects = _rejects(conn, spec, surface, cycle)
                             if len(rejects) < 2:
                                 raise QaError(
                                     "qa_diagnosis_not_required",
                                     "two valid rejects are required",
                                 )
-                            if not all(
+                            if not desk_owner and not all(
                                 _authorized_lineage(conn, caller, r) for r in rejects
                             ):
                                 raise QaError(

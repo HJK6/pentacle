@@ -154,10 +154,13 @@ counted commission the owner candidates are:
 
 Ordinary handoffs between ancestors do not count. A seat that has handed off is a
 former owner: without the spec, its retry of an earlier diagnosis is refused
-rather than replayed, and `spec-issue show` still lists that diagnosis. Only open
-lead or Nexus seats qualify, and planners qualify only when assigned this spec
-with every counted reject in the `spec` phase. The owner
-is the single candidate common to every counted commission. Only that seat, at
+rather than replayed, and `spec-issue show` still lists that diagnosis. Open
+lead and Nexus seats qualify. Planners qualify only when assigned this spec
+with every counted reject in the `spec` phase. The current bound assistant can
+diagnose only when it commissioned every counted review. The service traces
+committed primary desk binding changes back to the stream and generation at
+each commission. A former desk or an unrelated assistant gains no authority.
+The owner is the single candidate common to every counted commission. Only that seat, at
 that generation, may diagnose this surface and cycle without carrying the spec.
 The planner, phase and lineage checks above still apply, and the exception covers
 nothing else. A caller who carries the spec keeps every existing lineage path,
