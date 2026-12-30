@@ -17,28 +17,29 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
-- Repeated messages now get separate delivery confirmations. In chats that started before the update, repeated short messages may still show as unconfirmed even though they arrived.
+### Chats and threads
 
-- Use `agent-orch prompt ask` for questions. `agent-orch notify` now rejects answer buttons because clients cannot display them. Informational notices say that they alert nobody. `agent-orch triage scan-publish` lists pending decisions with `--dry-run` and refuses to publish them.
+- Automatic handover from the main chat is still in testing and is off by default. Use [New thread](docs/thread-ledger.md#start-one-yourself) to start a discussion.
+- Look in the thread for updates posted by its lead. Standalone posts appear in the thread’s chat or, if it has none, its history. This also applies when automatic handover is off.
+- Your assistant can answer if an agent stops. [Closing a thread](docs/thread-ledger.md#finish-a-discussion) passes unfinished work to the assistant. Without one, settle it first. A new message cancels a pending close. Silence alone never closes a thread.
+- Your assistant can review a quiet chat an hour after your last message or verified card answer. If you’ve never written there, the hour starts when the chat opens or reopens. A missing next step is flagged for review. If a verified card answer still needs filing, the assistant gets a reminder and the check waits.
+- Repeat any request to close a thread made before the update. Reconnect your phone once for closure notices. [Status reminders](docs/thread-ledger.md#save-the-objective-and-checks) and closure notices default to on. Saved choices still apply.
+- Repeated messages get separate confirmations. In older chats, a repeated short message can look unconfirmed even after it arrives.
+- [Plan cards](docs/typed_question_cards.md#plans) are on by default. A changed plan gets a new question. [Cursor](docs/cursor_provider.md) is optional and off by default. It shows turn notices and the plan when available.
 
-- The [daemon login installer](services/chat-stream-v2/deploy/daemon/README.md) now supplies one read-only desk health timer on macOS and Linux. A local desk gets passive checks automatically. Saved choices and separately installed timers stay in place.
+### Work and updates
 
-- Atlas follows agents working on started items even when the lane lead is resting or an assignment has ended. An assigned planner counts as the item owner in Atlas and the fleet check. `pentacle doctor` lists busy agents with unclear assignments. After three minutes the front desk gets one notice per agent run.
+- Atlas shows progress as soon as work starts. New visible Claude and Codex chats remind agents to claim work before editing code. `pentacle doctor` flags unclear assignments.
+- For [work completed](docs/web_work_lanes.md#start-and-complete-work) on or after 2026-12-31, verify each check or waive it with a reason. Open checks on earlier work get a warning. `PENTACLE_COMPLETION_CHECKS=off` restores warnings.
+- Check [scheduled tasks and assistant defaults](docs/assistant.md#service-defaults). The daemon installer adds a local health check on macOS and Linux. Saved settings still apply.
+- Every browser signed in to local Web can use Threads. [Unpairing](https://github.com/HJK6/pentacle-web#updating-a-previously-paired-browser) clears the old draft binding and leaves access in place.
+- Clients must sign in with `hello` to receive updates. The apps already do. Updates stop at sign-out. Idle connections close after a minute without sign-in.
+- Use `agent-orch prompt ask` for questions. `agent-orch notify` rejects answer buttons. `agent-orch triage scan-publish --dry-run` lists pending decisions without publishing them.
 
-- The service sends updates only after sign-in, and stops them when the sign-in ends. A client that reads updates has to send `hello` first. The apps and `agent-orch` already do. A connection that neither signs in nor has a request answered is closed after a minute, but not while its request is being worked on. A satellite that is switched off sends nothing, so it now reconnects every minute.
-- Cursor chats show the plan and turn notices. New sessions show when messages arrived and when work ends. An unanswered message keeps the chat open, including after a service restart.
-- [Plan cards](docs/typed_question_cards.md#plans) are on by default. Read the plan on the card and answer that version. If the plan changes, you get a new question.
-- A thread whose agent closed, crashed, was stopped or ran out of usage no longer waits unnoticed. Your assistant is told at once and reminded until the thread has a working agent or is finished. Your messages are kept, and while no agent leads the thread your assistant can answer them.
-- Your assistant can finish a settled discussion while the work continues. It also checks once after an hour without a message or card answer from you. Agent updates leave the clock alone. Your next message resumes a discussion you chose to keep open. A timer never closes a thread.
-- [Finishing a thread](docs/reference/thread-ledger.md#finish-a-thread), also with **Delete**, no longer fails because of an open question, report, promise or unanswered message. Your assistant takes those over. A finish waits only for something in progress, such as comments you have not sent, and is then tried again by itself. If something new is said first, your assistant decides again. When you asked to keep a thread open or to see the result first, your assistant's finish waits for that. Your own **Delete** does not. Your last word counts: a new message, keeping the thread open or a change of agent ends every earlier request to close it.
-- Tell an agent to close the thread and itself, and one request does both. Its last answer is saved first.
-- An answer counts only for the messages the agent received and answered while it led the thread, also after a change of agent. In doubt a message stays open.
-- **Existing threads.** The new finish rules apply after the update. An earlier request to close a thread no longer counts. Ask again. Without an assistant, a thread with something open still cannot be finished. Two settings are now on unless you saved a choice: an agent is reminded once of a message it left without a saved decision or a mark, in place of the reminder to update its status card, and a thread your assistant closes shows one line in its lane and on your phone. If the close check is already on, the rolling review starts too. A saved `off` stays off. To switch the two off, run `agent-orch thread-ledger setting set thread.close.notice off` and the same for `thread.status.enforcement.enabled`. If the service refuses, first switch off what it names, `thread.review.rolling` or `thread.close.check`.
-- The desk answers [Home messages](docs/reference/thread-ledger.md#hand-a-home-message-to-its-threads-lead) by default. If you saved a routing mode, the service keeps using it.
-- Check the [assistant defaults](docs/assistant.md#service-defaults) after an update. By default, the desk must name a thread or give a reason when it starts an agent. Fleet checks and ordinary error alerts start with a bound desk unless you turned them off.
-- Atlas shows a goal as moving as soon as one of its items has started, also before the goal has a lead.
-- New Claude and Codex chats put their work item in progress and assign it to themselves before they build. An item that the agent of an open thread is working on is no longer reported as unattended.
-- [Completing a work item](process/README.md#create-a-spec) needs every acceptance check ticked, or waived with a reason. This holds for items completed from 2026-12-31 on, older ones only warn. `PENTACLE_COMPLETION_CHECKS=off` turns it off.
+On Web, wait for a send to finish before typing again. The next message
+can repeat the first words if you type too soon. A refused message returns
+to the draft box. Copy it before leaving the thread. If the agent changes
+while you’re away, a reload can clear that draft.
 
 ## 2026-12-28
 

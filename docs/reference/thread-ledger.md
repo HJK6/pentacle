@@ -1145,9 +1145,8 @@ Home inputs without a decision in `home_decisions_required`. Add one
 `home_decision` to each listed member in the usual `assistant classify`
 map. Keep the required Home `thread:` tag as the only thread tag.
 A protected Home input takes no `status_by_thread` hint in any mode,
-because the Home thread is not an ordinary thread. When Home routing is
-`observe` or `on`, include the [routing mark](#hand-a-home-message-to-its-threads-lead)
-alongside the decision. This Start selects one exact quote for a new
+because the Home thread is not an ordinary thread. For inputs listed in `marks_required`, include the
+[routing mark](#earlier-mark-and-duty-protocol) alongside the decision. This Start selects one exact quote for a new
 topic with no existing thread.
 
 ```json
@@ -1579,6 +1578,15 @@ With routing off, answer in the main chat. Keep any required Home tag
 from `pending-replies` and omit `places`. Users can still open a thread
 manually.
 
+A saved `observe` setting keeps the [earlier mark protocol](#earlier-mark-and-duty-protocol).
+Use the fields requested by `assistant pending-replies` for each input.
+When its ID appears in `marks_required`, include `about_thread_ids`
+(`[]` if none) and `answer` alongside the required tag. Keep any requested
+`home_decision` too. Omit `places` and `inline` unless the input’s
+`classification_template` entry asks for `places`. In `observe`, the
+assistant’s mark records the choice. Only a direct reply to a line you
+selected can hand the reply to its lead.
+
 The following protocol applies to protected Home with routing already
 set to `on`. The desk chooses where each message belongs. The service
 delivers the original message and links the answer. Choosing a discussion
@@ -1681,7 +1689,7 @@ tag.
 {"MESSAGE": {"tags": ["thread:HOME"], "about_thread_ids": ["THREAD"], "answer": "leads"}}
 ```
 
-Without both fields a classification in `observe` or `on` fails with
+For an input listed in `marks_required`, omitting either field fails with
 `assistant_mark_required`. After a desk change the former seat marks the
 messages it still owns. A voice message is marked like any other unless it
 answers questions. During a ledger outage leave marks out. The desk
@@ -3348,9 +3356,12 @@ requests out of the legacy lookup comparison.
 
 ## Desk heartbeat
 
-The external heartbeat timer runs every five minutes. The operator or
-primary desk can inspect the last live ping and up to 20 recent receipts
-and change the persistent settings.
+The [daemon installer](../../services/chat-stream-v2/deploy/desk-heartbeat.md#automatic-observation)
+schedules a check every five minutes. The observer checks the local desk’s
+transcript and pane only after verifying its binding. It never pastes text
+or sends email, even if you saved `on`. The operator or primary desk can
+inspect the last live ping and up to 20 recent receipts and change the
+persistent settings.
 
 ```sh
 agent-orch heartbeat status
@@ -3358,19 +3369,24 @@ agent-orch thread-ledger setting set heartbeat.mode on
 agent-orch thread-ledger setting set heartbeat.idle_minutes 60
 ```
 
-The mode is `off`, `on` or `passive` and defaults to `off`. The idle
-threshold accepts 1–1440 minutes with a default of 60. The daemon stops
-creating silence notices when mode is off. The timer applies settings in its
+A saved `off`, `on` or `passive` takes precedence. Without a saved choice,
+a bound local desk gets `passive` when a version 2 or newer observer has
+reported only `off` and `passive` in the last 15 minutes. Otherwise the
+default is `off`. The observer never saves a choice.
+
+The [separate timer](../../services/chat-stream-v2/deploy/desk-heartbeat.md#separately-configured-timer)
+requires its own setup for pasting and email. Its idle threshold accepts
+1–1440 minutes with a default of 60. It applies settings in its
 next successful native loopback reply. A receipt describes the evaluation
 before that reply, so the first ping from a fresh timer can have reason `off`
 while the daemon mode is `on`.
 
-In `on` the timer pastes an idle beat only after the same tick's daemon reply
+In `on` the separate timer pastes an idle beat only after the same tick's daemon reply
 says `on`. A cached or seeded `on` and a failed ping never paste. Such a tick
 records `mode_unconfirmed`, and when the reply confirms `on` a second receipt
 in the same tick records the paste.
 
-In `passive` the timer never pastes. Every tick checks the local desk binding,
+In `passive` the separate timer never pastes. Every tick checks the local desk binding,
 its generation and expiry and the native pane, and records `healthy`,
 `target_invalid` or `binding_expired`. A desk bound on another host records
 `coverage_unknown` and is never treated as dead. An idle healthy hour sends
@@ -3388,7 +3404,8 @@ silent one. A dispatch is reported only while the desk has been silent since
 it landed. The marker carries only the dispatch ID and delivery time. Existing
 `dispatch_no_reply` and unanswered handling are unchanged.
 
-In `on` or `passive` the timer sends one outside email in each case:
+Only the separately configured timer sends email. In `on` or `passive` it
+sends one message in each case:
 
 - two consecutive due binding refusals;
 - two consecutive missed daemon pings (`daemon_unreachable`);
@@ -3411,8 +3428,9 @@ timer's failure ID. Mail results update that entry.
 
 After 15 minutes since the later of daemon boot and the last unique live
 ping, the daemon can queue one urgent silence notice per last ping while
-mode is on or passive. The silence path queues a desk notice independently of the
-paste failure and its email.
+the saved mode is `on` or `passive`. This desk notice is independent of
+the separate timer’s paste and email. The automatic passive default alone
+doesn’t enable the notice.
 
 The same 30-second wake evaluates the configurable fleet checks. Their
 `check.<key>.mode` and `check.<key>.interval_s` settings use this ledger's

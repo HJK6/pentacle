@@ -32,21 +32,37 @@ checklist starts the old Web host.
 ## From 3.0.0 to 3.1.0
 
 Use the [checklist below](#upgrade-a-local-checkout) to update the daemon
-and Web together. Keep the same browser profile. After step 9, check these
-changes before resuming work.
+and Web together. Keep the same browser profile.
+
+**Before the upgrade**, check the assistant’s scheduled tasks. Give each
+task its own active work item. See [which starts need one](docs/assistant.md#service-defaults).
+
+Automatic handover stays off if you never chose a setting, even for a
+protected main chat. Keep using your main chat or
+[start a thread yourself](docs/thread-ledger.md#start-one-yourself).
+The update keeps a saved routing choice, including `on`, `off` and
+[`observe`](docs/reference/thread-ledger.md#earlier-mark-and-duty-protocol).
+
+**After step 9**, check these changes before resuming work.
 
 - **Threads.** Check any discussion that was waiting to close. If you still
   want to finish it, ask again or confirm **Delete** on the current thread.
   A request from before this update can’t close it. See [what stays open](docs/thread-ledger.md#finish-a-discussion).
 - **Assistant.** Review the [service defaults](docs/assistant.md#service-defaults).
-  Check the planner and try a new idea. Keep any explicit opt-outs you still need.
+  Look in the thread for posts from its lead, even with automatic handover off.
 - **Thread settings.** `thread.status.enforcement.enabled` and `thread.close.notice`
   default to `on`. Each keeps any saved choice, including `off`.
   The first reminds agents about messages they haven’t
   accounted for. The second lets the assistant report a closure in the
   thread’s lane and notify registered phones when it gives a reason.
   Reconnect each phone once after the upgrade to receive these notices.
-  If you enabled `thread.close.check`, see [when rolling review starts](docs/reference/thread-ledger.md#rolling-review-cutover).
+  While the service counts your messages, `thread.close.check` also defaults
+  to `on`. It keeps your saved choice. If you haven’t set a preference,
+  [rolling review](docs/reference/thread-ledger.md#rolling-review-cutover)
+  starts automatically once the desk is bound and the other requirements
+  are met. Chats you’ve never written in can now come up for review too.
+  Before closing a thread by hand, check for unfiled card answers. If no
+  check is pending, the assistant can still close it with an answer unfiled.
 - **Atlas.** Open a work item and compare its stage, remaining hours and
   checks with the [work item guide](docs/web_work_lanes.md#read-a-work-item-in-atlas).
   An older daemon can show a goal as unstarted even while an item is in
