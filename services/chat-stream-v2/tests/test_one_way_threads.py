@@ -374,6 +374,40 @@ def test_a_new_discussion_opens_in_its_lane_or_stays_with_the_desk(tmp_path, mon
     journey_of(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("stored", ["now", "before"])
+@pytest.mark.parametrize("to", ["led", "new"])
+def test_the_copy_for_the_lead_has_its_own_id(tmp_path, monkeypatch, to, stored):
+    """A page takes two rows with one ID for the same message. The copy then took the message out of Home."""
+    async def body(h, client):
+        key, send = "build" if to == "led" else "new", h.comms.send
+
+        async def earlier(msg, **kwargs):
+            """Before this change the copy carried the ID of the message in Home."""
+            old = str(msg.get("request_id")).startswith("home-")
+            return await send({**msg, "optimistic_id": key} if old else msg, **kwargs)
+        if stored == "before":
+            monkeypatch.setattr(h.comms, "send", earlier)
+        if to == "led":
+            row, _ = await deliver(h, client, monkeypatch)
+        else:
+            row, own = await opening(h, tmp_path, monkeypatch, client, LANE)
+            await classify(h, row, own, {"places": [{"new": "Panels", "lane": LANE}]})
+            await pump(h)
+        monkeypatch.setattr(h.comms, "send", send)
+        await pump(h)
+        part, = (await pending(h, row))["home_parts"]
+        assert part["state"] == "landed", part
+        copies = await query(h, "SELECT * FROM v2_send_receipts WHERE request_id=? ORDER BY rowid", part["request_id"])
+        identity = part["request_id"] if stored == "now" else key
+        assert copies[-1]["state"] == "landed" and {c["optimistic_id"] for c in copies} == {identity}
+        # What a page receives for the lead's chat. Only the message in Home keeps the ID of the message.
+        seen = [json.loads(r["event_json"]) for r in await query(
+            h, "SELECT event_json FROM session_event_tail WHERE stream_id=?", copies[0]["to_stream_id"])]
+        assert [e["optimistic_id"] for e in seen if e["kind"] == "USER" and e.get("optimistic_id")] == [identity]
+        assert h.inputs_at(copies[0]["to_stream_id"]) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_a_lane_that_closes_meanwhile_is_no_place(tmp_path, monkeypatch):
     async def body(h, client):
         row, own = await opening(h, tmp_path, monkeypatch, client, LANE, OTHER)

@@ -304,7 +304,8 @@ def _confirmed(conn, row):
         meta = json.loads(receipt["meta_json"])
         proof = meta.get("_input_proof", {})
         if (not tags.direct_receipt(receipt) or not receipt["submission_confirmed"]
-                or receipt["optimistic_id"] != row["input_id"] or meta.get("_home_opening") != row["send_key"]
+                or receipt["optimistic_id"] not in (row["send_key"], row["input_id"])
+                or meta.get("_home_opening") != row["send_key"]
                 or proof.get("proof_generation") != row["target_generation"]
                 or proof.get("proof_session_created_at") != row["birth"]
                 or (proof.get("proof_state") != "proven" and receipt["reason"] != "provider_queued")):
@@ -708,7 +709,7 @@ async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None,
         step = "opening"
         # The principal is the author of this exact, server-resolved selection.
         # This internal call has no operator credential or operator privileges.
-        sent = await server.comms.send(dict(to_stream_id=session["stream_id"], request_id=send_key, optimistic_id=key,
+        sent = await server.comms.send(dict(to_stream_id=session["stream_id"], request_id=send_key, optimistic_id=send_key,
             text=body, attachments=attachments, meta={"voice": voice} if voice else {},
             _auth_context=dict(service_authenticated=True, operator_principal=principal,
                                home_opening=(guard, send_key), home_context=choice.get("context", ""))))

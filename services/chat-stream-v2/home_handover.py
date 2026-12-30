@@ -330,7 +330,8 @@ async def _send(ledger, stream, key, part):
     if files:
         await server._validate_assistant_input_attachments(files)
     hint = await ledger.store.read_feature(lambda c: context(c, stream, key, request_id))
-    await server.comms.send(dict(to_stream_id=target, request_id=request_id, optimistic_id=key,
+    # The copy has its own ID. A page takes rows with one ID for one message and would move it out of Home.
+    await server.comms.send(dict(to_stream_id=target, request_id=request_id, optimistic_id=request_id,
         expected_session_generation=part["binding"]["generation"], _registered_chat=part["binding"],
         text=body, attachments=files, meta={"voice": voice} if voice else {},
         _auth_context=dict(service_authenticated=True, operator_principal=principal,
@@ -476,7 +477,7 @@ def _landed(conn, ledger, key, data, part):
     proof = receipt and next((r for r in rows if r["receipt_id"] == receipt["receipt_id"]
                               and tags.proven_receipt(r)), None)
     if (not proof or native.admission(conn, binding["stream_id"], rows) != binding
-            or receipt["actor_stream_id"] != principal or receipt["optimistic_id"] != key
+            or receipt["actor_stream_id"] != principal or receipt["optimistic_id"] not in (part["request_id"], key)
             or receipt["display_text"] != body
             or json.loads(event["event_json"]).get("text") != body
             or json.loads(receipt["meta_json"]).get("_home_opening" if part["new"] else "_home_forward")
