@@ -115,7 +115,7 @@ def selected_account_matches(session, args):
 
 
 def unfinished(path, plan):
-    """The saved request of an earlier try with the same choices, or None. Another choice needs a word from the person."""
+    """The saved request of an earlier try, and whether the person chose something else since. None without one."""
     if not path.is_file():
         return None
     try:
@@ -124,10 +124,8 @@ def unfinished(path, plan):
     except (ValueError, KeyError, TypeError):
         raise SetupError(f'The note of an earlier try, {path}, is damaged. Nothing was changed. '
                          'Remove that file if no assistant is running, then run this again.') from None
-    names = {'url': '--url', 'physical_host': '--physical-host', 'name': '--name',
-             'requested_tuple': '--provider, --model or --effort', 'account': '--account',
-             'instructions_sha256': 'the instructions file'}
-    changed = [name for key, name in names.items() if saved.get(key) != plan.get(key)]
+    choices = ('url', 'physical_host', 'name', 'requested_tuple', 'account', 'instructions_sha256')
+    changed = any(saved.get(key) != plan.get(key) for key in choices)
     return {**request, 'changed': changed}
 
 
@@ -218,9 +216,14 @@ def bootstrap(args):
         started = start(args, plan, workspace, credential, text, paths[4], earlier)
     except TryFailed:
         # The service gives a hanging start up after three minutes at the latest and lets go of the agent then.
-        end_try(lambda: authenticated_operator_connection(args.url, credential, max(30, 200 - args.timeout)), paths[4])
+        end_try(lambda: connection(args, credential), paths[4])
         raise
     return publish(args, plan, credential, instructions, paths, *started)
+
+
+def connection(args, credential):
+    from tools.live_window import authenticated_operator_connection
+    return authenticated_operator_connection(args.url, credential, max(30, 200 - args.timeout))
 
 
 def start(args, plan, workspace, credential, text, note, earlier):
@@ -235,15 +238,19 @@ def start(args, plan, workspace, credential, text, note, earlier):
             raise SetupError('This service already has an assistant. Nothing was changed.')
         running = [s.get('stream_id') or f"{s.get('host')}:{s.get('session_name')}"
                    for s in (operator.snapshot or {}).get('sessions', [])
-                   if s.get('role') == 'assistant' and s.get('status') == 'open' and s.get('host') == args.physical_host]
+                   # The list holds open agents only. Its rows carry no status.
+                   if s.get('role') == 'assistant' and s.get('status') != 'closed' and s.get('host') == args.physical_host]
         own = earlier and earlier['proposed_backend_stream_id']
         if any(stream != own for stream in running):
             raise SetupError('Another assistant is already running on this computer: '
                              + ', '.join(s for s in running if s != own) + '. Nothing was changed.')
         if earlier and earlier['changed']:
+            # That try has no receipt, so it never became the assistant. A person who corrects the command wants a new one.
             if own in running:
-                raise SetupError('An earlier try with other choices is still running. Repeat the command with the same '
-                                 + ' and '.join(earlier['changed']) + ' as before. Nothing was changed.')
+                end_try(lambda: connection(args, credential), note)
+                if note.exists():
+                    raise SetupError('An earlier try with other choices is still running and could not be ended. '
+                                     'Wait three minutes, then run the same command again.')
             earlier = None
         if earlier is None:
             earlier = {'request_id': str(uuid.uuid4()), 'idempotency_key': str(uuid.uuid4()),
@@ -270,6 +277,11 @@ def start(args, plan, workspace, credential, text, note, earlier):
             from boot_ready import NEEDS_PERSON, start_help
             if code in NEEDS_PERSON:
                 raise TryFailed(start_help(code, args.physical_host, str(workspace)))
+            names = 'The command agent-orch models lists the names. Then run the command again with one of them.'
+            if code in ('spawn_model_unsupported', 'spawn_model_retired'):
+                raise TryFailed(f'Pentacle does not know the model {args.model} for {args.provider}. {names}')
+            if code in ('spawn_effort_unsupported', 'spawn_pair_unsupported'):
+                raise TryFailed(f'The effort {args.effort} does not exist for {args.model}. {names}')
             raise TryFailed(f'The assistant could not start ({code}). {likely(args)}')
         if spawned.get('stream_id') != stream_id:
             raise RuntimeError('spawn returned an unexpected stream identity')
@@ -278,6 +290,13 @@ def start(args, plan, workspace, credential, text, note, earlier):
         generation = session.get('session_generation')
         effective = {'provider': session.get('provider'), 'model': session.get('effective_model'),
                      'effort': session.get('effective_effort')}
+        # The service writes a short model name out, so its own request is the measure.
+        asked = {'provider': args.provider, 'model': session.get('requested_model') or args.model,
+                 'effort': session.get('requested_effort') or args.effort}
+        if effective != asked:
+            raise TryFailed(f"{args.provider} runs {effective['model']} with {effective['effort']} effort instead of "
+                            f"{asked['model']} with {asked['effort']} effort, so this try was ended. "
+                            f"To use what it runs, add --model {effective['model']} --effort {effective['effort']}.")
         account = session.get('account_binding') or {}
         if not selected_account_matches(session, args):
             raise RuntimeError('backend account binding mismatch; inspect the retained bootstrap intent')
@@ -286,7 +305,6 @@ def start(args, plan, workspace, credential, text, note, earlier):
         protected = lifecycle.get('target') or {}
         if (not generation or session.get('role') != 'assistant'
                 or session.get('parent_stream_id') or session.get('status') != 'open'
-                or effective != plan['requested_tuple']
                 or protected.get('eligible') is not True
                 or protected.get('session_generation') != generation):
             raise RuntimeError('backend readback does not match the requested protected top-level tuple')

@@ -87,10 +87,12 @@ class Service:
         import tools.live_window
         self.steps, self.spawns, self.sessions, self.ready = list(steps), [], list(sessions), True
         self.cut = self.busy = False
+        self.full, self.runs = {'opus': 'claude-opus-5-6'}, None
 
         @contextmanager
         def connection(*_):
-            self.snapshot = {'sessions': [dict(s) for s in self.sessions]}
+            # The list of the daemon holds open agents only and names no status.
+            self.snapshot = {'sessions': [{**s, 'status': None} for s in self.sessions if s['status'] == 'open']}
             try:
                 yield self
             finally:
@@ -128,7 +130,9 @@ class Service:
             self.sessions.append({'stream_id': stream, 'host': 'local', 'session_name': payload['session_name'],
                 'role': 'assistant', 'status': 'open', 'parent_stream_id': None, 'session_generation': 'generation',
                 'bootstrap_state': 'ready' if self.ready else 'starting', 'provider': payload['provider'],
-                'effective_model': payload['model'], 'effective_effort': payload['effort']})
+                'requested_model': self.full.get(payload['model'], payload['model']), 'requested_effort': payload['effort'],
+                'effective_model': self.runs or self.full.get(payload['model'], payload['model']),
+                'effective_effort': payload['effort']})
         if step == 'cut':
             self.cut = True
             raise ConnectionError('connection lost')
@@ -201,18 +205,53 @@ def test_another_running_assistant_is_never_touched(tmp_path, monkeypatch):
     assert service.spawns == [] and list(arguments.private_workspace.iterdir()) == []
 
 
-def test_other_choices_wait_for_a_running_try_and_replace_a_dead_one(tmp_path, monkeypatch):
+@pytest.mark.parametrize('left', ['open', 'closed'])
+def test_other_choices_end_the_own_unfinished_try_and_nothing_else(tmp_path, monkeypatch, left):
     service = Service(monkeypatch, 'cut')
     arguments = args(tmp_path)
     with pytest.raises(ConnectionError):
         bootstrap.bootstrap(arguments)
     service.cut = False
-    arguments.name = 'Zephyr'
-    with pytest.raises(bootstrap.SetupError, match='same --name as before'):
-        bootstrap.bootstrap(arguments)
-    service.sessions[0]['status'] = 'closed'
-    assert bootstrap.bootstrap(arguments)['name'] == 'Zephyr'
+    service.sessions[0]['status'] = left
+    service.sessions.append({'stream_id': 'other:seat', 'host': 'other', 'session_name': 'seat', 'role': 'assistant', 'status': 'open'})
+    arguments.model = 'gpt-6-luna'
+    assert bootstrap.bootstrap(arguments)['effective_tuple']['model'] == 'gpt-6-luna'
+    assert [(s['stream_id'], s['status']) for s in service.sessions] == [(service.sessions[0]['stream_id'], 'closed'),
+        ('other:seat', 'open'), (service.sessions[2]['stream_id'], 'open')]
     assert service.spawns[-1]['request_id'] != service.spawns[0]['request_id']
+
+
+def test_a_short_model_name_is_the_model_that_the_service_made_of_it(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model = 'claude', 'opus'
+    receipt = bootstrap.bootstrap(arguments)
+    assert receipt['effective_tuple']['model'] == 'claude-opus-5-6' and receipt['requested_tuple']['model'] == 'opus'
+    assert [s['status'] for s in service.sessions] == ['open']
+
+
+def test_another_model_than_asked_ends_the_try_and_names_both(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    service.runs = 'gpt-6-luna'
+    arguments = args(tmp_path)
+    with pytest.raises(bootstrap.SetupError, match='runs gpt-6-luna with medium effort instead of gpt-6-sol with medium effort'):
+        bootstrap.bootstrap(arguments)
+    assert [s['status'] for s in service.sessions] == ['closed'] and list(arguments.private_workspace.iterdir()) == []
+    arguments.model = 'gpt-6-luna'
+    assert bootstrap.bootstrap(arguments)['bootstrap_state'] == 'ready'
+
+
+@pytest.mark.parametrize('code,words', [('spawn_model_unsupported', 'does not know the model gpt-6-sol'),
+                                        ('spawn_model_retired', 'does not know the model gpt-6-sol'),
+                                        ('spawn_effort_unsupported', 'effort medium does not exist for gpt-6-sol'),
+                                        ('spawn_pair_unsupported', 'effort medium does not exist for gpt-6-sol')])
+def test_a_mistyped_model_or_effort_names_itself(tmp_path, monkeypatch, code, words):
+    Service(monkeypatch, code)
+    arguments = args(tmp_path)
+    with pytest.raises(bootstrap.SetupError, match=words) as refused:
+        bootstrap.bootstrap(arguments)
+    assert 'agent-orch models' in str(refused.value) and 'signed in' not in str(refused.value)
+    assert list(arguments.private_workspace.iterdir()) == []
 
 
 def test_configured_name_is_shell_data_not_a_command(tmp_path):
@@ -245,7 +284,8 @@ def test_backend_mismatch_refuses_activation_and_preserves_recovery_intent(tmp_p
         yield Operator()
     monkeypatch.setattr(tools.live_window, 'authenticated_operator_connection', connection)
     arguments = args(tmp_path)
-    with pytest.raises(RuntimeError, match='protected top-level tuple'):
+    words = 'high effort instead of gpt-6-sol with medium' if defect == 'effective_tuple' else 'protected top-level tuple'
+    with pytest.raises(RuntimeError, match=words):
         bootstrap.bootstrap(arguments)
     assert (arguments.private_workspace / 'assistant-bootstrap-intent.json').exists()
     assert not (arguments.private_workspace / 'assistant.env').exists()
