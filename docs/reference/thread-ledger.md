@@ -274,9 +274,8 @@ the shown `expected_revision` and `expected_lead`, which is the shown
 `{stream_id, generation}` or `null` for a thread without an agent.
 
 The daemon uses the [same finish](#finish-a-thread) as the desk, then closes
-the agent that the page showed. The history stays readable,
-and only the bound desk can use `thread.reopen` to bring the thread back
-without its earlier agent.
+the agent that the page showed. Only the bound desk can use
+`thread.reopen` to bring the thread back without its earlier agent.
 The reply names what happened to the agent in `agent`:
 
 | Value | Meaning |
@@ -715,7 +714,8 @@ alone does not put a parked conversation back in the browser. Omit the
 view for a full inventory, audit or title search. An explicit `state`
 still requests exactly that state. A filtered list cannot establish or
 revoke access to a selected thread. Use an authorized `thread.show`
-and `timeline` by original ID, including for history links. A missing or merged
+and `timeline` by original ID. In Web and mobile, a history link can’t
+open a finished thread. A missing or merged
 selection never redirects automatically. On Web, when A is combined into B,
 keep A selected and its draft separate. Remove its history and composer.
 Only show the name of B and the action to open it after fresh reads of A
@@ -726,9 +726,9 @@ invalidates the action. Undo restores the ordinary view of A.
 ### Closed messages in V2
 
 When the current thread’s authoritative state is `finished`, Web and mobile
-dismiss its view and return to the previous screen. This includes a chat
-selected through **New thread**. Append unsent text once to the main chat
-draft, below any existing text. Never send it automatically.
+close its view automatically, including a chat selected through **New thread**.
+The thread stays unreadable in both apps until the assistant reopens it.
+Unsent text stays with the thread and returns to the message box on reopening.
 
 Only the bound assistant can reopen a finished thread. The service rejects
 a late operator append or an operator’s direct reopen with
@@ -1363,11 +1363,13 @@ refusal or exhausted usage. Idle time and missing or stale usage readings do
 not establish a loss. It also gets one when its lead saves that the
 discussion is over.
 
-The desk finishes the thread when the conversation is over. To keep it
-open, identify who owes which reply or decision, or record the operator’s
-request to wait. Running work and transferable updates do not keep a
-discussion open. On [finish](#finish-a-thread), work stays with its owner.
-The desk takes over remaining duties and sends progress in the main chat.
+The desk reads the current conversation, any handoff and the latest saved
+next step. Keep the thread open if someone owes a reply, decision or
+requested follow-up there, or if the operator asked to wait. Running work
+and transferable updates do not keep a discussion open. When the
+conversation is over, [finish the thread](#finish-a-thread). Work stays
+with its owner. The desk takes over outstanding replies and promised
+updates and sends progress in the main chat.
 
 The fallback checks after an hour from the latest accepted operator
 message or verified card answer. If there is none, count from opening
@@ -1377,8 +1379,11 @@ New decisions stand until the exchange changes. A new operator input
 supersedes an older assessment even at the same timestamp.
 A timer cannot close a thread.
 
-Outstanding replies, including delegated replies, open questions, operator
-feedback, holds, requested previews and uncertain input order or evidence
+Only after that hour can a message still marked as waiting in the agent’s
+chat reach the desk for this check. The service flags it for review.
+The desk decides whether the conversation still needs a reply.
+Delegated replies, queued public inputs, open questions, operator feedback,
+holds, requested previews and uncertain input order or evidence still
 delay the check. A transferable promise does not. The desk keeps the
 same promise ID and due time. Missing next steps appear in the task
 without delaying it. If a verified operator card answer remains unfiled
@@ -1386,8 +1391,8 @@ for an hour, the desk gets a reminder without a verdict or
 finish to offer. The check resumes after filing.
 
 Use `thread place` with review kind `open` to record who owes which
-reply or decision. This preserves independent tasks. When a specific promise is outstanding,
-include its owed ID as a separate word in the reason. The lead may cite
+reply, decision or requested follow-up. This preserves independent tasks.
+When a specific promise is outstanding, include its owed ID as a separate word in the reason. The lead may cite
 a subsequent publication resolving that promise to request a new
 assessment once.
 
