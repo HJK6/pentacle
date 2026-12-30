@@ -36,6 +36,7 @@ import {
   type PentacleInterpretedEvent,
 } from './pentacleEventInterpreter';
 import { isCursorNotice, isSystemEndOfTurnEvent, serverUserEchoMatchesAttachmentWrapper } from './pentacleStreamReducer';
+import { privateTurnRows } from './privateTurns';
 import {
   eventsForStream,
   pentacleEventContentVersion,
@@ -1786,8 +1787,10 @@ function buildSessionTranscriptRows(
     baseEvents,
   );
   const interpretedEvents = windowedBaseEvents.map((event) => getInterpreted(event, assistantLabel));
+  // The full view with tool rows keeps everything.
+  const privateRows = includeTools ? undefined : privateTurnRows(interpretedEvents, Boolean(session.working));
   const filteredEvents = interpretedEvents.filter((item) => {
-    if (item.hidden) return false;
+    if (item.hidden || privateRows?.has(item)) return false;
     if (!includeTools && isToolActionRow(item)) return false;
     if (item.displayRule === 'system:handoff') return true;
     if (!includeSystem && item.tone === 'system' && !isAlwaysVisibleSystemRow(item)

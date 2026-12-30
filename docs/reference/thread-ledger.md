@@ -2662,6 +2662,9 @@ The lead and desk can read the source references for gaps in
 both gaps into one private reminder. A final alone is never a reason to ask.
 This reminder and the one about a missing lane tell the agent to keep the work
 out of the chat. With nothing new for the operator it ends with "Nothing new."
+The chat then hides those last words and the agent's short notes on the
+thread's record before them. Everything else in that turn stays, and so does
+a turn that ends with anything else.
 A confirmed turn can also need a next step when the latest exchange has
 neither a current question nor a covering progress update. Combine the
 reminder for the entire uncovered group and check again before delivery.
