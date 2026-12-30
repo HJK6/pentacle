@@ -74,6 +74,32 @@ def latest(conn, ledger, identity, actor):
     return newest(ordered(conn, ledger, identity, actor))
 
 
+def clock(conn, ledger, identity, actor, groups=None):
+    """The latest operator input, or the last opening of a thread the operator never wrote in."""
+    said, key = latest(conn, ledger, identity, actor) if groups is None else newest(groups)
+    if key:
+        return said, key
+    row = conn.execute("""SELECT sequence,created_at FROM v2_thread_events WHERE thread_id=?
+        AND operation IN ('opened','reopened','merge_undo_open') ORDER BY sequence DESC LIMIT 1""", (identity,)).fetchone()
+    if not row:
+        return None, None
+    return tags.instant(row["created_at"]), ["thread_event", "", str(row["sequence"]), "events", row["sequence"]]
+
+
+def unfiled(conn, ledger, identity, actor, now):
+    """Verified operator answers the thread has yet to file, once an hour passed after them. None when in doubt."""
+    try:
+        waiting = set(answers(conn, ledger, identity))
+        groups = waiting and ordered(conn, ledger, identity, actor, check_filing=False)
+        waiting -= {key[2] for _, key in (groups or {}).get("answers", [])}
+        if waiting:
+            last = max(clock(conn, ledger, identity, actor, groups)[0], *(tags.instant(row["answered_at"])
+                       for row in cards(conn, ledger, identity) if row["question_id"] in waiting))
+    except status.SOURCE_ERRORS:
+        return None
+    return sorted(waiting) if waiting and last + INTERVAL <= now else []
+
+
 def newest(groups):
     if not groups:
         return None, None

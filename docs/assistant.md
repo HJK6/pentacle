@@ -10,7 +10,7 @@ When a decision needs your input, look in [Questions](typed_question_cards.md).
 
 ## Supplying assistant guidelines
 
-An assistant checks each message for matching threads by default. The service
+Automatic routing from Home is off by default. The service
 provides subject rules with `pending-replies` even when file guidelines are off.
 Use steps 1 and 4 to supply and verify additional guidelines. The owner can
 check routing and the planner in steps 2 and 3. Provider access, approvals
@@ -79,8 +79,10 @@ The service leaves saved `on` and `off` values intact.
 
 With routing off, the assistant can answer in the main chat. You can
 [start a thread yourself](thread-ledger.md#start-one-yourself).
-The `enroll_home` command refuses enrollment while routing is off and
-leaves both Home protection and the thread writer unchanged.
+The default `off` can prevent enrollment even if you never saved a choice.
+An existing `observe` setting also carries over. The assistant still
+answers in the main chat when it marks a message. If you reply to a
+specific line, that choice can still send the reply to its thread.
 
 Check the current settings in the operator shell.
 
@@ -123,8 +125,19 @@ own matching version. See [delivery timing and file overrides](reference/assista
 if the record is missing or stale. After an update, run
 `bin/pentacle update --verify-rules` to compare delivery with the installed version.
 
+The check can still say delivery is pending after the instructions arrive.
+A pending status alone is no reason to send a second copy.
+
 Close the operator shell. Ask a quick question and check the answer in
 the main chat. Use **New thread** to start a separate discussion.
+
+**If a Codex thread won’t open**, check the launcher. Use the installed
+Codex program directly. If a wrapper replaces itself with a different
+program, Pentacle may be unable to verify which agent started.
+
+Pentacle recognizes setup instructions marked by Codex 0.177.3. If Codex leaves them
+unmarked, a global `AGENTS.md` and no project `AGENTS.md` can keep a new
+thread from opening. Check **Threads** before trying again.
 
 ### Turn it off
 
@@ -151,8 +164,23 @@ You can still use **New thread** with the [manual prerequisites](thread-ledger.m
 These defaults apply to new installations and upgrades. An explicit
 choice for one of these features takes precedence.
 
-- The front desk names a [thread](reference/thread-ledger.md) for each new start, including scheduled starts, or gives a reason with `--no-thread`. Existing schedules still run.
-- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check) stays off by default. [Rolling review](reference/thread-ledger.md#rolling-review-cutover) needs that check and its other prerequisites.
+- The assistant names a [thread](reference/thread-ledger.md) when it starts an agent,
+  even on a schedule, or gives a reason with `--no-thread`. Check older
+  schedules too. With routing on, a task saved by the assistant needs its own
+  active work item or the original Home message and its open discussion.
+  A reason alone won’t start it. Use `--spec-id` to name an active work item.
+- The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check)
+  is on by default while the service counts your messages. A saved `off`
+  stays off. [Rolling review](reference/thread-ledger.md#rolling-review-cutover)
+  starts automatically when the desk is bound and the other requirements
+  are met, unless you saved a different choice.
+- Your assistant can [review a quiet chat](thread-ledger.md#finish-a-discussion)
+  even if you’ve never written there. In that case the review can start
+  an hour after the chat opens or reopens. Your assistant decides whether
+  to close it. If a verified card answer still needs filing after that
+  hour, the assistant gets one reminder for the same set of answers.
+  A change to that list can trigger another reminder. The check resumes
+  after filing.
 - [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.
 - [Plan cards](typed_question_cards.md#plans) are available by default. Set `PENTACLE_PLAN_CARDS=0` in the daemon environment to stop new ones.
 - [Version 2 reports](report_assets.md#version-2) are enabled by default. Older readers receive version 1.

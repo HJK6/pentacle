@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import re
 import shutil
 
 from v2_runtime import env_number
@@ -24,6 +25,8 @@ class VideoSettings:
     prepare_seconds: float = 120.0
     ffmpeg: str | None = None
     ffprobe: str | None = None
+    operator_enabled: bool = False
+    receivers: frozenset[str] = frozenset()
     requires_desk: bool = False
 
     @classmethod
@@ -39,7 +42,14 @@ class VideoSettings:
 
         ffmpeg, ffprobe = tool("ffmpeg"), tool("ffprobe")
         automatic = SWITCH not in env
+        hosts = str(env.get("PENTACLE_OPERATOR_VIDEO_RECEIVERS") or "").strip()
+        receivers = frozenset(host.strip() for host in hosts.split(",")) if hosts else frozenset()
+        if any(len(host) > 253 or any(not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                                      for part in host.split(".")) for host in receivers):
+            raise ValueError("PENTACLE_OPERATOR_VIDEO_RECEIVERS requires comma-separated host names")
         return cls(
+            receivers=receivers,
+            operator_enabled=str(env.get("PENTACLE_OPERATOR_VIDEOS") or "").strip().lower() in {"1", "true", "yes", "on"},
             enabled=(bool(ffmpeg and ffprobe) if automatic else
                      str(env[SWITCH]).strip().lower() in {"1", "true", "yes", "on"}),
             requires_desk=automatic,

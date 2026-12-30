@@ -183,7 +183,7 @@ def settled(conn, ledger, identity, actor, now, row):
         held = review._record(conn, identity)
         if review._kept_open(held, now):
             return None, tags.instant(held["keep_open_until"]) if held["keep_open_until"] else again
-        said, key = thread_discussion.latest(conn, ledger, identity, actor)
+        said, key = thread_discussion.clock(conn, ledger, identity, actor)
         if not key:
             return None, again
         early = row and row["early_input"] and json.loads(row["early_input"]) == key
@@ -197,15 +197,31 @@ def settled(conn, ledger, identity, actor, now, row):
         thread_discussion.require_admission(conn, identity)
         left = obligations(conn, ledger, identity, actor)
         # A point without a place is no open discussion. The desk takes it over with the finish.
+        # A missing next step does not hold the question back. The task names it.
         if (any(left[name] for name in ("messages", "delegated", "questions", "hold"))
-                or row and (row["feedback"] or row["question_needed"] or row["show_first"])
-                or any(_scan(conn, ledger, identity, actor, status._history(conn, identity)[0], strict=True))):
+                or row and (row["feedback"] or row["question_needed"] or row["show_first"])):
             return None, again
         check_close(conn, identity, ledger.questions_path, None)
         guard_close(conn, ledger.composite_stream, identity)
     except status.SOURCE_ERRORS:
         return None, again
     return key, None
+
+
+def unconfirmed(conn, ledger, identity):
+    """What the desk is told it cannot rely on, read as things stand when its task is shown."""
+    from thread_review_events import binding
+
+    try:
+        actor = binding(conn, ledger)[0]
+        missing, waiting = _scan(conn, ledger, identity, actor, status._history(conn, identity)[0], strict=True)
+    except status.SOURCE_ERRORS:
+        return ["What remains there could not be confirmed."]
+    words = ["An answer of the operator still waits to reach its agent."] if waiting else []
+    if missing:
+        s = "" if len(missing) == 1 else "s"
+        words.insert(0, f"Its agent has not saved what remains after {len(missing)} decision{s} or answer{s} of the operator.")
+    return words
 
 
 def working(ledger, stream):

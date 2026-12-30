@@ -85,6 +85,7 @@ from store_assistant_binding import (
 from assistant_lane_rulings import RULING_REQUESTS_DDL, ASSISTANT_LANE_OWNERSHIP_DDL, RULING_AUDIT_DDL
 from voice_answers import VOICE_ANSWER_ACKS_DDL, VOICE_ANSWER_BINDINGS_DDL, VoiceAnswersStoreMixin
 import store_attachments as operator_documents
+from store_attachments import VIDEO_COMMAND
 import store_consent as consent
 from store_qa import QaStoreMixin, SpecInputsUnavailable, spec_binding_source
 from store_exchange import ExchangeStoreMixin
@@ -1067,7 +1068,7 @@ def _unstamped_materialized_send_display(conn, target, digest, event):
     from tell_proof import _send_occurrence_group
 
     text = event["text"]
-    image_input = operator_documents.starts_sentence(text)
+    image_input = operator_documents.starts_sentence(text) or text.startswith(VIDEO_COMMAND)
     voice_input = "\n<voice-context-v1>\n" in text
     summary_input = has_summary_request(text)
     home_input = has_home_hint(text)
@@ -1662,6 +1663,10 @@ def _project_send_receipt_row(
         raw = json.loads(str(original["meta_json"] or "{}")) if original is not None else {}
     except (TypeError, ValueError):
         raw = {}
+    if options.get("include_attachments") and isinstance(raw, dict) and result.get("attachments"):
+        lifecycle = _send_lifecycle_marker(raw)
+        if lifecycle and result["attachments"][0].get("mime") == "video/mp4":
+            result["session_generation"] = lifecycle[1]
     meta = normalize_send_meta(raw)
     # Composite admission owns this internal receipt marker and its stricter
     # voice whitelist. Preserve the established composite receipt shape.
@@ -1747,7 +1752,7 @@ class _ProviderExposure(NamedTuple):
 
 def _materialization_syntax(wire):
     return isinstance(wire, str) and (
-        operator_documents.contains_sentence(wire) or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
+        operator_documents.contains_sentence(wire) or VIDEO_COMMAND in wire or "\n<voice-context-v1>\n" in wire or has_summary_request(wire)
         or has_home_hint(wire)
     )
 
@@ -1904,12 +1909,13 @@ def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stam
             continue
         public = _send_receipt_row(row, include_attachments=True, include_display_text=True)
         voice = normalize_send_meta(meta).get("voice", {}).get("context_v1")
-        if not ((public.get("attachments") and operator_documents.starts_sentence(body))
+        video_input = body.startswith(VIDEO_COMMAND)
+        if not ((public.get("attachments") and (video_input or operator_documents.starts_sentence(body)))
                 or (voice is not None and "\n<voice-context-v1>\n" in body)
                 or ("_summary_request" in meta and has_summary_request(body))
                 or (meta.get("_home_context") and meta["_home_context"] in body)):
             continue
-        if public.get("attachments"):
+        if public.get("attachments") and not video_input:
             try:
                 public["attachments"] = operator_documents.validate_stored(
                     public["attachments"], validate_send_attachments)
@@ -1948,6 +1954,7 @@ def _contained_materialization_wires(conn, target, scope, source):
         "AND json_extract(meta_json,'$._input_proof.proof_generation')=? "
         f"AND instr(?,{RECEIPT_PROOF_WIRE})>0 AND "
         f"({operator_documents.sql_contains_sentence(RECEIPT_PROOF_WIRE)} OR "
+        f"instr({RECEIPT_PROOF_WIRE},'{VIDEO_COMMAND}')>0 OR "
         f"instr({RECEIPT_PROOF_WIRE},'<voice-context-v1>')>0 OR "
         f"instr({RECEIPT_PROOF_WIRE},'{SUMMARY_REQUEST_CUE}')>0) LIMIT ?",
         (target, *scope, source, _PRESENTATION_MATCH_LIMIT + 1), receipt_stream=target,
@@ -1993,7 +2000,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         over_budget = False
         if records:
             encoded = json.dumps(records, ensure_ascii=False)
-            candidate_source = (candidate_source or operator_documents.contains_sentence(encoded)
+            candidate_source = (candidate_source or operator_documents.contains_sentence(encoded) or VIDEO_COMMAND in encoded
                                 or "<voice-context-v1>" in encoded or SUMMARY_REQUEST_CUE in encoded)
             over_budget = len(encoded) > _PRESENTATION_SOURCE_LIMIT
         if not candidate_source:
@@ -10001,6 +10008,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         created_at: str | None = None,
         meta_json: str = "{}",
         thread_public_claim: dict[str, Any] | None = None,
+        video_message=None,
         home_guard=None,
     ) -> dict[str, Any]:
         """Observe an exact key, or atomically bind a new alias or physical claim."""
@@ -10011,6 +10019,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             raise ValueError("invalid_send_receipt_key")
         opt = str(optimistic_id or "").strip()
         actor = _safe_provenance_id(actor_stream_id)
+        if video_message and display_text:
+            content_kind = "video_and_text"
         wire_digest = _send_wire_digest(strip_peer_delivery_envelope(str(wire_text or "")))
         normalized_attachments = [dict(item) for item in attachments if isinstance(item, dict)]
         kind = content_kind or (
@@ -10070,6 +10080,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise ValueError("thread_chat_request_conflict")
 
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            if self.chat_videos is not None and (video_message is not None or history or opt and actor_trusted):
+                self.chat_videos.operator.guard_claim(conn, video_message, target, request, opt,
+                                                      display_text, normalized_attachments, history, actor)
+
             refused = next((row for row in history if row["reason"] == STALE_RECIPIENT
                             and row["delivery"] == "not_landed"), None)
             if refused is not None:
@@ -10153,6 +10167,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
             if prior_delivery is not None:
                 _inherit_front_desk_delivery_id(meta, prior_delivery)
+            if video_message is not None:
+                video_message["_media_locator"] = self.chat_videos.operator.physical(
+                    conn, video_message, target, request, opt, display_text, normalized_attachments, history)
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,
@@ -10277,7 +10294,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         materialized = (
             "receipt_id" not in receipt
             or has_home_hint(text) and display_text != text
-            or (receipt.get("attachments") and operator_documents.starts_sentence(text))
+            or (receipt.get("attachments") and (operator_documents.starts_sentence(text) or text.startswith(VIDEO_COMMAND)))
             or ("\n<voice-context-v1>\n" in text and receipt.get("meta", {}).get("voice", {}).get("context_v1"))
         )
         if kind == "USER" and display_text != text and materialized:
@@ -10300,6 +10317,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         })
         if receipt.get("optimistic_id"):
             payload["optimistic_id"] = receipt["optimistic_id"]
+        if receipt.get("session_generation"):
+            payload["session_generation"] = receipt["session_generation"]
         # Echo durable send metadata (meta.voice={duration_s}) so the voice-input
         # mic-glyph caption survives reload/reconcile. Additive; ignored by clients
         # that do not read it.

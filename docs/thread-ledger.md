@@ -75,8 +75,21 @@ comments. Pentacle retries a waiting close request when it can.
   you’re ready. Answering a question or commenting on a report alone
   doesn’t cancel the request.
 
-After three quiet hours with nothing left to discuss, Pentacle can ask the
-assistant to review the thread for closure. **Silence alone never closes it.**
+An hour after your last message or verified card answer, Pentacle can
+ask your assistant once whether to close the discussion. If you’ve
+never written there, the hour starts when the chat opens or reopens.
+An agent’s updates don’t restart the hour.
+
+The check waits if the agent is working, a reply or question is pending,
+a promise or feedback needs attention, or you asked to wait. It also waits
+if the order of messages is unclear. A missing next step goes to your
+assistant for review without delaying the check.
+
+If your verified card answer still hasn’t been filed in the thread after
+that hour, the assistant gets a reminder instead of a request to decide.
+The check runs again after filing. If the assistant keeps the discussion
+open, your next message or card answer starts a new hour.
+**Silence alone never closes it.**
 See [how closing works](reference/thread-ledger.md#finish-a-thread) for the
 full rules.
 

@@ -219,6 +219,8 @@ class AccountStore:
         if binding is None: raise AccountError("account_generation_unknown")
         allowed={k:observation.get(k) for k in (
             "provider_id","pool_id","auth_mode","collection","observed_at","windows","ordinary_usage_allowed")}
+        if binding.provider == "codex" and observation.get("credits_available") is True:
+            allowed["credits_available"] = True
         if (allowed["provider_id"]!=binding.provider_id or allowed["pool_id"]!=binding.pool_id
                 or allowed["auth_mode"]!="subscription"):
             self.conn.execute("UPDATE v2_account_bindings SET health='identity_conflict', "

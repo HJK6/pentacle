@@ -142,6 +142,8 @@ DOCUMENT_MIMES = frozenset(mime for mime, _magic in MEDIA_TYPES.values()) - IMAG
 MAX_ATTACHMENTS = 5
 SHORT_NAME_MAX = 80
 
+VIDEO_COMMAND = "Fetch the attachment with agent-orch fetch-attachments "
+
 # The two provider-facing sentences. Every recogniser and the staged-path
 # hiding projection derive from these definitions; nothing else spells them.
 IMAGE_LEAD = "Look at the image file"

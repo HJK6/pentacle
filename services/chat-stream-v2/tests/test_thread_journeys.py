@@ -20,7 +20,7 @@ from test_thread_record import APPEND, OPERATOR, rpc
 from test_thread_registry import command
 from test_thread_rolling import live
 from test_thread_status import input_source, update
-from test_thread_task import case
+from test_thread_task import asked, case
 from test_thread_work_notice import bind
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -105,7 +105,7 @@ def test_a_thread_lives_through_two_lost_agents_and_its_finish(tmp_path, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rolling", ["on", "off"])
-async def test_of_several_threads_only_the_ones_that_are_over_become_tasks(tmp_path, monkeypatch, rolling) -> None:
+async def test_of_several_quiet_threads_the_one_with_unsaved_work_is_asked_about_too(tmp_path, monkeypatch, rolling) -> None:
     from test_thread_review import switch
 
     async with live(tmp_path, preview=False) as h:
@@ -121,7 +121,7 @@ async def test_of_several_threads_only_the_ones_that_are_over_become_tasks(tmp_p
                 await command(h, "lead.set", thread, stream=h.source[0])
                 goal = await input_source(h, "goal-" + str(number), "Plan the map")
                 await update(h, "goal-" + str(number), [dict(kind="objective", text="A map", source=goal)])
-            # The last one still has work that somebody named.
+            # The last one still has work that somebody named. Its agent saved no next step after the decision.
             said = tags.instant((await decide(h, "say-" + str(number), progress=number < 3))["happened_at"])
         late = said + QUIET + timedelta(minutes=1)
         monkeypatch.setattr(staffing, "time", lambda: late.timestamp())
@@ -134,12 +134,15 @@ async def test_of_several_threads_only_the_ones_that_are_over_become_tasks(tmp_p
             return {row["thread_id"]: [cause["cause"] for cause in json.loads(row["task_reasons"])] for row in conn.execute(
                 "SELECT * FROM v2_thread_review_jobs WHERE task_id IS NOT NULL AND task_end IS NULL") if row["thread_id"] in threads}
         for _ in range(2):
-            assert await h.store.submit(look) == dict.fromkeys(threads[:3], ["done"])
+            assert await h.store.submit(look) == dict.fromkeys(threads, ["done"])
         for thread in threads[:3]:
             seen = await command(h, "show", thread)
             done = await command(h, "finish", thread, caller=h.desk, reason="Done", request_id="end-" + thread,
                                  expected_revision=seen["revision"])
             assert done["state"] == "finished"
         # A decision without a place kept no discussion open. The desk has it now.
-        assert await h.store.submit(look) == {} and set(await items(h)) == {"file"}
+        # The last one waits for the desk, which is told what its agent left unsaved. No timer finishes it.
+        assert await h.store.submit(look) == {threads[3]: ["done"]} and set(await items(h)) == {"file"}
         assert (await command(h, "show", threads[3]))["state"] == "open"
+        texts = await asked(h, monkeypatch)
+        assert not set(texts) & set(threads[:3]) and "has not saved what remains after 1 decision" in texts[threads[3]]

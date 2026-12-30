@@ -102,10 +102,10 @@ def _key(value):
     return value
 
 
-def _input(value):
+def _input(value, *, video_caption=False):
     from tmux_transport import assert_injectable
 
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or (not video_caption and not value.strip()):
         raise ValueError("thread_direct_input_required")
     # Validate before creating a thread or starting a seat.
     assert_injectable(value)

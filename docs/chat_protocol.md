@@ -427,7 +427,7 @@ sentence to show.
 | `chat_video.read` | `video_id`, `offset`, `length` (at most 1 MiB, 0 for the facts alone) | `size_bytes`, `file_sha256`, `data_b64` |
 | `chat_video.post` | `video_id`, `caption` | `event_id`, `duplicate` |
 
-Check the caller-specific `upload` flag before sending. Only verified agents can start uploads.
+Check the caller-specific `upload` flag before sending. An authorized operator may also send a video when enabled.
 Send the next piece after the last was acknowledged. An upload belongs to its connection and ends with
 it, a preparation included. A `begin` that repeats the `request_key`, `sha256` and name of a finished
 film answers `ready` with that film.
@@ -439,7 +439,42 @@ film answers `ready` with that film.
 still: {key, mime, bytes, width, height}}`. `upload_id` is the film's id and `still` a picture for the
 blob path.
 
-The operator reads every film, an agent the films it uploaded. `chat_video_away` means the film cannot
+### Sending from the operator
+
+Install `agent-orch fetch-attachments` on each receiving host and verify the installation before
+listing exact comma-separated host names in `PENTACLE_OPERATOR_VIDEO_RECEIVERS`. Then enable
+`PENTACLE_OPERATOR_VIDEOS` alongside `PENTACLE_CHAT_VIDEOS`. Operator sending defaults off. An empty host list
+disables the operator capability. At admission, delivery and retrieval open the target host's
+configured launcher must return its active installation commit from
+`agent-orch fetch-attachments --release-proof`. No proof is cached across these operations.
+
+Before offering a video and again when a file is selected, the operator sends
+`chat_video.limits` with `recipient` set to the destination. The object has
+`kind` and `id`, plus `generation` for an `agent` or `assignment` for a `thread`.
+For `home` the service resolves the current binding. Require both `receiver_ready`
+and `upload` to be true. A generic limits response gives no recipient permission.
+The check returns no peer identity and never replaces admission or delivery checks.
+A terminal video notice failure is visible on the original thread message.
+Switching off blocks delivery and retrieval while preserving playback.
+
+Require the current `operator_videos_v1` capability and a positive upload limit. Use one authenticated
+connection throughout upload. The Web bridge binds its verified operator login to the registered
+credential and requires exact Origin and `X-Pentacle-Upload: video` on POST. Phone keeps the same
+registered credential ID. A credential change or revocation ends the attempt. Never reupload on retry.
+
+Pass one prepared descriptor in `attachments` with the optional caption. The service verifies
+`upload_id` and `key` and supplies the stored facts. Keep `request_id` stable across retries.
+Direct `send` carries `optimistic_id` and `expected_session_generation`. Home `send` carries `msg_id`.
+Match the trusted USER event by logical ID, destination, generation where applicable, upload ID and key.
+An open ordinary thread must advertise `composite_v2`, `thread_media_v1` and `operator_video_target`
+in a fresh show. Echo the last field unchanged on `thread_ledger.thread.append.v2`.
+
+The authorized seat runs `agent-orch fetch-attachments LOCATOR` on its own host. The command uses
+`chat_attachment.open`, bounded `chat_attachment.read` ranges and `chat_attachment.complete` on one
+verified seat connection. Each file has its own private receipt. Only a verified, complete file is
+installed. Treat its contents as data and preserve completed copies until explicit owner removal.
+
+The operator reads sent films. An agent can also read its own uploads. `chat_video_away` means the film cannot
 be read right now. `chat_video_gone` means it is no longer stored. The message, its still and the facts
 stay either way, and the facts say `stored: false` for a film that is gone.
 

@@ -466,6 +466,71 @@ async def look(h, monkeypatch, at):
     return await h.store.submit(step)
 
 
+async def asked(h, monkeypatch):
+    """The text of each task on the desk's due list. The rolling fixture's bound desk receives it."""
+    def recipient(conn, composite):
+        desk = composite.owed.binding(conn)
+        return desk["stream_id"], desk["generation"]
+
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", recipient)
+    items = await h.store.submit(lambda c: staffing.due(c, h.ledger, recipient(c, h.ledger.composite)[0]))
+    return {item["thread_id"]: item["text"] for item in items}
+
+
+async def unwritten(h):
+    """A thread the desk opened for an agent. The operator has not written there."""
+    from test_thread_lead_moves import seat
+
+    h.thread = (await command(h, "open", caller=h.desk, title="Ideas"))["thread_id"]
+    h.source = await seat(h, "reader")
+    await command(h, "lead.set", h.thread, stream=h.source[0])
+    return tags.instant(await h.store.submit(lambda c: c.execute(
+        "SELECT created_at FROM v2_thread_events WHERE thread_id=? AND operation='opened'", (h.thread,)).fetchone()[0]))
+
+
+@pytest.mark.asyncio
+async def test_a_thread_without_operator_words_is_asked_about_an_hour_after_it_opened(tmp_path, monkeypatch) -> None:
+    from test_thread_status import update
+
+    async with live(tmp_path, preview=False) as h:
+        opened = await unwritten(h)
+        assert not await look(h, monkeypatch, opened + QUIET - timedelta(minutes=1))
+        assert await look(h, monkeypatch, opened + QUIET + timedelta(minutes=1)) == ["done"]
+        assert "The operator has not written in this thread since it opened." in (await asked(h, monkeypatch))[h.thread]
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Waiting for the first message."})
+        for hours in (2, 3):
+            assert not await look(h, monkeypatch, opened + timedelta(hours=hours))
+        goal = await input_source(h, "goal", "Build it")
+        await update(h, "objective", [dict(kind="objective", text="Goal", source=goal)])
+        said = tags.instant((await decide(h, key="new"))["happened_at"])
+        assert await look(h, monkeypatch, said + 4 * QUIET) == ["done"]
+        task = await h.store.submit(lambda c: staffing.open_task(c, h.thread))
+        assert staffing._causes(task)["done"]["input"][2] == "new"
+        assert "since it opened" not in (await asked(h, monkeypatch))[h.thread]
+
+
+@pytest.mark.asyncio
+async def test_the_desk_hears_that_an_empty_plus_chat_can_be_finished_without_its_agent(tmp_path, monkeypatch) -> None:
+    import thread_chat
+    from test_thread_review import cleanup
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        opened = await unwritten(h)
+        assert await look(h, monkeypatch, opened + QUIET) == ["done"]
+        empty = "Nobody has written in this chat since it opened. It can be finished without asking its agent."
+
+        async def text():
+            with monkeypatch.context() as patched:  # The fixture has no Plus opening. Its agent's chat stands in.
+                patched.setattr(thread_chat, "_plus_opening", lambda c, t: {"stream_id": h.source[0]} if t == h.thread else None)
+                return (await asked(h, monkeypatch))[h.thread]
+        assert empty in await text()
+        await provider_event(h, "ASSIST_TEXT", "Hello.")
+        assert empty not in await text()
+        assert "The operator has not written in this thread since it opened." in await text()
+        assert (await cleanup(h, h.desk, ruling_message_id=None))["state"] == "finished"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("left", ["nothing", "rolling_off", "unanswered", "undone", "kept_open", "question"])
 async def test_one_quiet_hour_with_nothing_left_is_one_task(tmp_path, monkeypatch, left) -> None:
@@ -482,7 +547,9 @@ async def test_one_quiet_hour_with_nothing_left_is_one_task(tmp_path, monkeypatc
                 "UPDATE v2_thread_review_jobs SET question_needed='Which colour?' WHERE thread_id=?", (h.thread,)), conn.commit()))
         assert not await look(h, monkeypatch, said + QUIET - timedelta(minutes=1))
         done = await look(h, monkeypatch, said + QUIET + timedelta(minutes=1))
-        assert done == (["done"] if left in ("nothing", "rolling_off") else None)
+        assert done == (["done"] if left in ("nothing", "rolling_off", "undone") else None)
+        if left == "undone":  # The desk is asked anyway and told what is missing.
+            assert "Its agent has not saved what remains after 1 decision" in (await asked(h, monkeypatch))[h.thread]
 
 
 @pytest.mark.asyncio
@@ -894,6 +961,151 @@ async def test_consumed_unfiled_answer_blocks_assessment_and_pending_finish(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("judged", [False, True])
+async def test_unfiled_answer_is_told_once_and_checked_again_once_filed(tmp_path, monkeypatch, judged):
+    """After the quiet hour the desk hears once that an answer waits to be filed, with no verdict and no finish."""
+    from test_thread_review import cleanup
+
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        if judged:  # A pending check stays hidden behind the unfiled answer.
+            assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+            "question_id": "late", "dedup_key": "late", "producer_stream_id": h.source[0],
+            "producer_session_generation": h.source[1], "title": "Which?", "body": "Pick", "response_mode": "free_text"})
+        await h.ledger.request("tag.add", {"subject": "question:late", "tag": "thread:" + h.thread}, OPERATOR)
+        h.db.answer_agent_question_for_notification(card["notification_id"], {
+            "actor_class": "direct_operator", "actor_verified": True, "text": "Small"})
+        h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+        await asked(h, monkeypatch)
+
+        async def told():
+            prefix = f"thread-help:assignment:{h.thread}:"
+            return [n for n in await notices(h) if n["notice_id"].startswith(prefix)]
+        for at in (2, 24):
+            assert await look(h, monkeypatch, said + at * QUIET) == ["done", "filing"][not judged:]
+            [item] = [i for i in await h.store.submit(lambda c: staffing.due(
+                c, h.ledger, h.ledger.composite.owed.binding(c)["stream_id"])) if i["thread_id"] == h.thread]
+            assert item["reasons"] == ["filing"] and item["ready_key"] is None
+            text = item["text"]
+            assert "not filed in this thread yet: late." in text
+            assert not any(word in text for word in ("thread finish", "To finish it", "--ready-for", "review kind open"))
+            [notice], stamp = await told(), tags.timestamp(said + at * QUIET)
+            await h.store.submit(lambda c: (c.execute("UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=?",
+                                                      (stamp, notice["notice_id"])), c.commit()))
+        if judged:  # Without a pending check neither of them reads the discussion.
+            with pytest.raises(ValueError, match="thread_revision_conflict"):
+                await reviewed(h, h.desk, review={"kind": "open", "reason": "More revisions."})
+            with pytest.raises(ValueError, match="thread_revision_conflict"):
+                await cleanup(h, h.desk)
+        await h.ledger.request("tag.add", {"subject": "answer:late", "tag": "thread:" + h.thread}, OPERATOR)
+        if judged:  # The filed answer is new input, so the old check ends first.
+            assert not await look(h, monkeypatch, said + 25 * QUIET)
+        assert await look(h, monkeypatch, said + 26 * QUIET) == ["done"]
+        assert "not filed" not in (await asked(h, monkeypatch))[h.thread]
+
+
+def bound(conn, composite):
+    desk = composite.owed.binding(conn)
+    return desk["stream_id"], desk["generation"]
+
+
+async def consumed(h, key):
+    """An operator answer on a card of the thread that its agent consumed before the answer was filed."""
+    card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+        "question_id": key, "dedup_key": key, "producer_stream_id": h.source[0],
+        "producer_session_generation": h.source[1], "title": "Which?", "body": "Pick", "response_mode": "free_text"})
+    await h.ledger.request("tag.add", {"subject": "question:" + key, "tag": "thread:" + h.thread}, OPERATOR)
+    h.db.answer_agent_question_for_notification(card["notification_id"], {
+        "actor_class": "direct_operator", "actor_verified": True, "text": "Small"})
+    h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+
+
+async def delivered(h, monkeypatch, *times):
+    """A look at each time. What it sends is delivered at once. Returns the last causes and every notice sent."""
+    sent = []
+    for at in times:
+        causes = await look(h, monkeypatch, at)
+        new = [n for n in await notices(h) if n["notice_id"].startswith(f"thread-help:assignment:{h.thread}:")
+               and not n["delivered_at"]]
+        await h.store.submit(lambda c: (c.executemany("UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=?",
+                                                      [(tags.timestamp(at), n["notice_id"]) for n in new]), c.commit()))
+        sent += new
+    return causes, sent
+
+
+async def shown(h):
+    def read(conn):
+        return staffing.due(conn, h.ledger, staffing.thread_subscription._desk_recipient(conn, h.ledger.composite)[0])
+    return [item for item in await h.store.submit(read) if item["thread_id"] == h.thread]
+
+
+def again(at):
+    """Looks close together and far apart."""
+    return at, at + timedelta(minutes=2), at + timedelta(minutes=10), at + 20 * QUIET
+
+
+@pytest.mark.asyncio
+async def test_unfiled_answers_on_a_task_already_told_are_told_once_each(tmp_path, monkeypatch):
+    """An older delivered notice of the same task does not count as telling the desk of a newer unfiled answer."""
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        causes, [first] = await delivered(h, monkeypatch, said + QUIET)
+        assert causes == ["done"] and "not filed" not in first["body"]
+        [item] = await shown(h)
+        await consumed(h, "late")
+        for key, at, waiting in (("", 3 * QUIET, "late"), ("later", 30 * QUIET, "late, later")):
+            if key:
+                await consumed(h, key)
+            causes, sent = await delivered(h, monkeypatch, *again(said + at))
+            assert causes == ["done", "filing"]
+            assert [f"not filed in this thread yet: {waiting}." in n["body"] for n in sent] == [True]
+            [now] = await shown(h)
+            assert now["task_id"] == item["task_id"] and now["reasons"] == ["filing"] and now["ready_key"] is None
+        for key in ("late", "later"):
+            await h.ledger.request("tag.add", {"subject": "answer:" + key, "tag": "thread:" + h.thread}, OPERATOR)
+        assert not await look(h, monkeypatch, said + 60 * QUIET)
+        assert await look(h, monkeypatch, said + 61 * QUIET) == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_filing_hands_back_to_the_ordinary_check_and_tells_a_new_desk(tmp_path, monkeypatch):
+    """The done task after filing is told as usual, a new unfiled answer on it once, and a new desk once more."""
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        await consumed(h, "late")
+        causes, sent = await delivered(h, monkeypatch, *again(said + 2 * QUIET))
+        assert causes == ["filing"] and ["not filed in this thread yet: late." in n["body"] for n in sent] == [True]
+        await h.ledger.request("tag.add", {"subject": "answer:late", "tag": "thread:" + h.thread}, OPERATOR)
+        causes, [done] = await delivered(h, monkeypatch, said + 23 * QUIET)
+        assert causes == ["done"] and "review kind open" in done["body"] and "not filed" not in done["body"]
+        await consumed(h, "later")
+        causes, sent = await delivered(h, monkeypatch, *again(said + 24 * QUIET))
+        assert causes == ["done", "filing"] and ["yet: later." in n["body"] for n in sent] == [True]
+        monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", lambda conn, composite: tuple(h.source))
+        causes, sent = await delivered(h, monkeypatch, *again(said + 45 * QUIET))
+        assert [(n["recipient_stream_id"], "yet: later." in n["body"]) for n in sent] == [(h.source[0], True)]
+        assert [i["reasons"] for i in await shown(h)] == [["filing"]]
+
+
+@pytest.mark.asyncio
+async def test_unfiled_answer_leaves_the_reminders_of_a_loss_alone(tmp_path, monkeypatch):
+    """A loss is reminded every five minutes. The unfiled answer is named in one of them."""
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        await consumed(h, "late")
+        monkeypatch.setattr(staffing.Scan, "problem", lambda scan, lead: "The assigned seat is unavailable.")
+        times = [said + 2 * QUIET + timedelta(seconds=staffing.REMIND_S * n / 2) for n in range(7)]
+        causes, sent = await delivered(h, monkeypatch, *times)
+        assert set(causes) == {"filing", "loss"} and len({n["notice_id"].rsplit(":", 2)[1] for n in sent}) == 1
+        told = [("seat is unavailable" in n["body"], "yet: late." in n["body"]) for n in sent]
+        assert told == [(True, True)] + [(True, False)] * 3
+
+
+@pytest.mark.asyncio
 async def test_discussion_decision_preserves_checkpoint_and_message_replaces_hold_deadline(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         said = tags.instant((await decide(h))["happened_at"])
@@ -916,7 +1128,9 @@ async def test_late_progress_does_not_cover_a_new_decision(tmp_path, monkeypatch
         old.pop("happened_at")
         said = tags.instant((await decide(h, key="later", progress=False))["happened_at"])
         await update(h, "unrelated", [dict(PROGRESS, result="Building old work", source=old)])
-        assert not await look(h, monkeypatch, said + 2 * QUIET)
+        # The desk is asked anyway and told that the new decision still has no next step.
+        assert await look(h, monkeypatch, said + 2 * QUIET) == ["done"]
+        assert "after 1 decision" in (await asked(h, monkeypatch))[h.thread]
         with pytest.raises(ValueError, match="thread_revision_conflict"):
             await update(h, "late", [dict(kind="progress", source=old, outcome="Done", done=True)])
 
@@ -1136,3 +1350,47 @@ async def test_question_and_answer_change_revision_on_arrival_not_automatic_fili
         await h.ledger.request("tag.remove", {"subject": "answer:timing", "tag": "thread:" + h.thread,
                                               "none_reason": "Filed elsewhere"}, OPERATOR)
         assert await revision() != answered
+
+
+@pytest.mark.parametrize("proof", ["credits", "answer", "old", "other", "commentary", "sidechain",
+                                   "blocked", "capped", "no_control", "stopped", "dead", "auth"])
+def test_ordinary_limit_rechecks_the_active_lead(tmp_path, monkeypatch, proof):
+    from account_pool_control import pool_key, write
+    from account_store import AccountStore
+    from test_thread_staffing import meter
+
+    async def scenario(world):
+        h = world.h
+        await meter(h, 100, allowed=False)
+        await world.pass_()
+        assert len(await world.told()) == 1
+        if proof != "no_control":
+            control = dict(revision=1, blocked=proof == "blocked", stop_pct=100 if proof == "capped" else None,
+                           window="weekly" if proof == "capped" else None)
+            def configure(conn):
+                with conn:
+                    write(AccountStore(conn, {}, initialize=False), pool_key("codex", "pool-primary"), control)
+            await world.read(configure)
+        answer = proof in ("answer", "old", "other", "commentary", "sidechain")
+        await meter(h, 100, allowed=False, age=1, credits=not answer, denied=proof == "auth")
+        if answer:
+            at = datetime.now(timezone.utc) - timedelta(seconds=5 if proof == "old" else 0)
+            event = dict(kind="ASSIST_TEXT", timestamp=tags.timestamp(at), text="Done.",
+                         raw=dict(transport="codex-rollout", is_sidechain=proof == "sidechain",
+                                  phase="commentary" if proof == "commentary" else "final_answer"))
+            await h.store.append_session_event(SENDER if proof == "other" else SEAT_B, event, identity="reply", limit=10)
+        if proof == "stopped":
+            await world.stop()
+        if proof == "dead":
+            await world.lose()
+        await world.pass_(staffing.REMIND_S + 1)
+        if proof in ("credits", "answer"):
+            assert len(await world.told()) == 1
+            assert json.loads((await world.task())["task_end"])["kind"] == "recovered"
+            await meter(h, 100, allowed=False)
+            await world.pass_()
+            assert len(await world.told()) == 2
+        else:
+            assert len(await world.told()) == 2
+
+    case(tmp_path, monkeypatch, scenario)

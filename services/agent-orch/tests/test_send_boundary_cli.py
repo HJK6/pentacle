@@ -112,7 +112,11 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
     assert not any(socket.raw for socket in sockets)
     assert "sentinel" not in output.out + output.err
     assert "OPERATOR-must-not-appear" not in output.out + output.err
-    if row["command"] in {"report get", "work wait-check"}:
+    if row["command"] == "fetch-attachments":
+        assert result == 1
+        assert not output.err
+        assert json.loads(output.out) == {"error": "The attachment could not be retrieved."}
+    elif row["command"] in {"report get", "work wait-check"}:
         assert result == 1
         assert not output.err
         assert json.loads(output.out)["error_code"] == "unavailable"
