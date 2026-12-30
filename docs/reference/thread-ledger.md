@@ -51,7 +51,8 @@ tagged message starts the conversation, even if you opened the thread later.
 The `thread_event` entries have fixed membership. The tag commands refuse
 them and the audit excludes them from `never_tagged`.
 
-With legacy commands, park an open thread, finish an open or parked thread, or reopen a parked or
+With legacy commands, park an open thread, finish an open or parked thread,
+or reopen a parked thread. Only the currently bound desk can reopen a
 finished thread. Parking a finished thread returns `thread_transition_invalid`.
 Titles take one nonblank line. You can rename an ordinary thread in any state. Repeating
 the current state or title adds no event. The registry uses `v2_threads` for
@@ -216,7 +217,7 @@ without sending any input. Retry an uncertain result with the same request
 ID and selection.
 
 A ready reply contains `thread_id` and `chat` with `stream_id` and
-`generation`. Reopen through the thread list and contextual `thread.show`.
+`generation`. Return to an open thread through the thread list and contextual `thread.show`.
 Mount Chat only while the returned binding matches the live session.
 The first user message follows the ordinary Chat path. Filing uses the
 generation recorded on the confirmed input to associate it and its reply
@@ -274,7 +275,8 @@ the shown `expected_revision` and `expected_lead`, which is the shown
 
 The daemon uses the [same finish](#finish-a-thread) as the desk, then closes
 the agent that the page showed. The history stays readable,
-and `thread.reopen` brings the thread back without its earlier agent.
+and only the bound desk can use `thread.reopen` to bring the thread back
+without its earlier agent.
 The reply names what happened to the agent in `agent`:
 
 | Value | Meaning |
@@ -723,46 +725,20 @@ invalidates the action. Undo restores the ordinary view of A.
 
 ### Closed messages in V2
 
-With V2 writes enabled, a contextual public
-`thread.show` that opted into `composite_v2` can return
-`closed_protocol: "composite_v2"` and the source revision. Keep the
-draft on the originating device. The apps show the ordinary composer
-and offer no destination. A fresh show behind an explicit Send supplies
-the revision, and the message continues its own thread through `reopen`.
-Without `closed_protocol` the draft stays on the device.
+When the current thread’s authoritative state is `finished`, Web and mobile
+dismiss its view and return to the previous screen. This includes a chat
+selected through **New thread**. Append unsent text once to the main chat
+draft, below any existing text. Never send it automatically.
 
-For an explicit operator Send, use `thread.append.v2` with the source
-`thread_id`, original `request_id`, exact `input` and a `closed_decision`
-containing the source `expected_revision` and one `route`.
+Only the bound assistant can reopen a finished thread. The service rejects
+a late operator append or an operator’s direct reopen with
+`thread_transition_invalid`. Treat that response as a refusal. Do not
+retry the message or offer a destination.
 
-| Route | Additional field | Committed change |
-| --- | --- | --- |
-| `reopen` | None | Reopen and save on the source |
-| `new` | None | Open one public thread with its first message |
-| `existing` | `destination_id` | Save on the selected eligible thread |
-
-The latter two keep the source closed. No previous history or work
-changes ownership. The desk can advise via chat. Only the authenticated
-operator client submits the local draft. The daemon checks both audiences
-and commits the decision with the message. Success echoes the source
-and includes `destination_thread_id`. If the response is lost, call
-`thread.append.status.v2` with the source and `original_request_id`,
-using a fresh lookup ID. Recovery continues with writes disabled.
-A missing or malformed reply permits only a fresh status lookup.
-For repeated matching unknown results on a writable V2 client, back off
-and replay only the saved request with the identical ID, input and
-decision. A changed source revision blocks replay, and the service no
-longer takes the old frame. On the web, a lookup made after the read that
-showed the change and still unknown returns the words with Resume under
-the same request ID. Nothing is submitted by itself. A lookup made before
-that read is no proof. After
-`thread_revision_conflict` nothing was saved. The app reads the source
-again and submits the same request ID once more, without a decision if the
-thread is now open. It does this once per request and stores that with the
-request, also across a restart. A later refusal leaves the words with
-Resume, and an explicit Send then makes one append. Saved requests that
-carry `new` or `existing` keep that destination. Never send through
-V1 or the blank composer to recover a Closed submission.
+If a Send response was lost, check `thread.append.status.v2` with the
+source thread ID, the original Send ID as `original_request_id` and a
+fresh lookup ID. A missing or malformed reply permits only another
+status lookup. Never use V1 or the blank composer to recover the message.
 
 ### Lead-bound V1 messages
 
@@ -1057,7 +1033,8 @@ that would lose its lead blocks cleanup.
   Rescheduling, reopening or retiring cancels the earlier return.
 - `finish` requires `evidence`. Use `retire` for work that has been
   dropped or superseded. Parking and finishing release the lead.
-  `reopen` restores the timeline without sending a message.
+  Only the bound desk can use `reopen` on a finished thread. This restores
+  the timeline without sending a message.
 - `merge.preview` takes the source thread ID and `survivor_id`. Check
   both revisions and the references before sending `merge` with those
   IDs, `expected_revision` and `expected_survivor_revision`. Only

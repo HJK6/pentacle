@@ -26,7 +26,7 @@ For another device, follow the [Web setup](https://github.com/HJK6/pentacle-web#
 
 1. Open **Threads** and choose **New thread**. On the phone, tap **+**.
 2. Choose a provider and model you can use. Select **Start thread** on Web or **Start agent** on the phone.
-3. Send your first message. Wait for the agent’s reply, then reopen the thread to continue.
+3. Send your first message. Wait for the agent’s reply, then return to the open thread to continue.
 
 ## Save the objective and checks
 
@@ -78,9 +78,13 @@ comments. Pentacle retries a waiting close request when it can.
 **Can work continue after the thread closes?** Yes. Your assistant closes
 the thread when the conversation is over and sends progress to the main
 chat. It keeps the thread open if a specific reply or decision is still
-due, or if you ask it to wait. To continue a finished discussion, send
-a message in the same thread. A [successful send](reference/thread-ledger.md#closed-messages-in-v2)
-reopens it.
+due, or if you ask it to wait.
+
+**What happens if I’m still reading?** When the thread closes, Web and
+mobile take you back to the previous screen. Any unsent text appears
+once in the main chat draft, below anything already there. Pentacle
+doesn’t send it automatically. The [finished thread](reference/thread-ledger.md#closed-messages-in-v2)
+rejects new messages until your assistant reopens it.
 
 After an hour of quiet, your assistant checks whether the conversation
 is over. The hour starts with your last message or verified card answer.
