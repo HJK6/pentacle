@@ -98,7 +98,7 @@ async def owed(h):
         "SELECT COUNT(*) FROM v2_thread_archives WHERE agent IS NULL").fetchone()[0])
 
 
-def test_a_thread_without_an_agent_is_finished_and_can_reopen(tmp_path, monkeypatch):
+def test_a_thread_without_an_agent_stays_finished_for_the_operator(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -113,7 +113,10 @@ def test_a_thread_without_an_agent_is_finished_and_can_reopen(tmp_path, monkeypa
                 assert after["state"] == "finished" and "archive_protocol" not in after
             again = await d.phone.rpc("thread_ledger.thread.reopen", thread_id=identity, request_id="reopen",
                                       expected_revision=after["revision"], reason="Go on")
-            assert again["type"] == "thread_ledger.thread.reopen.ok", again
+            assert again["error_code"] == "thread_transition_invalid", again
+            assert (await show(d.web, identity))["state"] == "finished"
+            from test_thread_registry import desk_reopen
+            await desk_reopen(h, identity, "reopen")
             item = await show(d.web, identity)
             assert item["state"] == "open" and item["archive_protocol"] == "thread_archive_v1"
             assert await archive(d.web, item, request_id="second") == done(item, "none", "second")

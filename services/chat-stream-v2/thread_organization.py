@@ -21,7 +21,7 @@ VISIBLE_SOURCE = """NOT EXISTS (
          json_extract(CASE WHEN json_valid(e.pointer_json) THEN e.pointer_json END,'$.recipient_stream_id')))"""
 
 
-def unanswered(conn, stream, actor):
+def unanswered(conn, stream, actor, *, marks=()):
     """Return candidate physical thread IDs before canonical folding.
 
     Saved routes and unfiled Chat receipts span all streams. Callers must
@@ -46,8 +46,8 @@ def unanswered(conn, stream, actor):
     from thread_native import interrupted_unproven, unfiled
     result.update(unfiled(conn))
     # Acknowledged inputs still await a final. Apply the audience checks to live tags.
-    for thread, source, request, interrupted in conn.execute(f"""
-        SELECT DISTINCT t.target_id,e.subject_stream,e.subject_id,
+    for thread, kind, source, request, interrupted in conn.execute(f"""
+        SELECT DISTINCT t.target_id,e.subject_kind,e.subject_stream,e.subject_id,
             e.subject_kind='direct_message' AND e.detail='unanswered'
         FROM v2_thread_tags t
         JOIN v2_thread_entries e USING(subject_stream,subject_kind,subject_id)
@@ -58,6 +58,8 @@ def unanswered(conn, stream, actor):
             SELECT 1 FROM v2_thread_filing_state f WHERE f.source='reply'
               AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id AND {DIRECT_PENDING})))
     """, (actor, stream)):
+        if (kind, source, request) in marks:
+            continue
         if thread not in result and not (interrupted and interrupted_unproven(conn, source, request)):
             result.add(thread)
     return result

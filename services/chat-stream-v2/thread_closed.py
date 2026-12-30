@@ -40,16 +40,13 @@ def _destination(conn, ledger, actor, auth, key, body, decision):
         if json.loads(prior["route_json"]).get("closed_decision") != decision:
             raise ValueError(composite.CONFLICT)
     else:
+        # Older clients send a reopen decision. Refuse a new send, preserving prior receipts.
+        if decision["route"] == "reopen":
+            raise ValueError("thread_transition_invalid")
         row = conn.execute(registry.CURRENT + " AND t.thread_id=?", (parent, source)).fetchone()
         if (not row or row["state"] != "finished" or registry.canonical_thread_id(conn, source) != source
                 or registry.revision(conn, source, ledger.questions_path) != decision["expected_revision"]):
             raise ValueError("thread_revision_conflict")
-        if decision["route"] == "reopen":
-            if ledger._authorize(conn, "thread.reopen", auth) != ("operator", actor, None):
-                raise ValueError(composite.UNAUTHORIZED)
-            registry.request(conn, parent, "thread.reopen", dict(thread_id=source, request_id="reopen:" + key,
-                             expected_revision=decision["expected_revision"], reason="Resume with a message"),
-                             actor, None, questions_path=ledger.questions_path)
 
     if decision["route"] == "new":
         dest = start._open(conn, ledger, auth, actor, parent, key, body)

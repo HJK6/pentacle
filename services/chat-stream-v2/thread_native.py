@@ -601,15 +601,22 @@ def commit(conn, assignment, final, selector, revisions, prior=()):
 
 def _open_inputs(conn, thread_id):
     """Every direct message of this thread that still waits for an answer, with its filing row if it has one."""
-    sources = json.dumps(registry.thread_source_ids(conn, thread_id))
+    sources = registry.thread_source_ids(conn, thread_id)
     result = {("direct_message", stream, request): None for thread, stream, request, _ in unfiled_sends(conn)
-              if thread in json.loads(sources)}
+              if thread in sources}
+    result.update(filed_waiting(conn, sources))
+    return result
+
+
+def filed_waiting(conn, sources):
+    """Only filed Chat inputs that can transfer to the desk. Public messages keep their own route."""
+    result = {}
     for row in conn.execute(f"""SELECT f.* FROM v2_thread_filing_state f
             JOIN v2_thread_tags t ON t.subject_kind='direct_message' AND t.subject_stream=f.subject_stream
                 AND t.subject_id=f.subject_id AND t.target_kind='thread' AND t.retired_at IS NULL
             WHERE f.source='reply' AND {routing.DIRECT_PENDING} AND t.target_id IN (SELECT value FROM json_each(?))
             AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends p WHERE p.lead_stream_id=f.subject_stream
-                            AND p.request_id=f.subject_id) ORDER BY f.rowid""", (sources,)):
+                            AND p.request_id=f.subject_id) ORDER BY f.rowid""", (json.dumps(sources),)):
         result["direct_message", row["subject_stream"], row["subject_id"]] = row
     return result
 

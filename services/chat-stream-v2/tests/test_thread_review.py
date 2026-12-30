@@ -220,7 +220,8 @@ async def test_only_a_checked_thread_leaves_something_to_save(tmp_path):
         await switch(h, tags.CLOSE_CHECK, "thr-" + "0" * 32)
         assert (await command(h, "finish", h.thread))["state"] == "finished" and not await items(h)
         revision = (await command(h, "show", h.thread))["revision"]
-        await command(h, "reopen", h.thread, request_id="again", reason="Go on", expected_revision=revision)
+        from test_thread_registry import desk_reopen
+        await desk_reopen(h, h.thread, "again", expected_revision=revision)
         await switch(h, tags.CLOSE_CHECK, h.thread)
         assert (await command(h, "finish", h.thread))["state"] == "finished" and set(await items(h)) == {"file"}
 

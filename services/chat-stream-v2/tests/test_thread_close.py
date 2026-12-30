@@ -505,7 +505,8 @@ def test_consumed_report_card_decides_only_its_own_revision(tmp_path, monkeypatc
             assert response["type"] == "prompt.answer.ok"
             assert await h.queue.drain_once(force=True) == 1
             assert (await decide(h, identity, "finish", "first", evidence="receipt"))["state"] == "finished"
-            await decide(h, identity, "reopen", "later")
+            from test_thread_registry import desk_reopen
+            await desk_reopen(h, identity, "later")
             await rpc(h, "thread.lead.set", thread_id=identity, stream=SENDER)
             updated = await assets.asset(dict(publish(h, identity), body=_body("Second")))
             assert updated["asset"]["revision"] == 2

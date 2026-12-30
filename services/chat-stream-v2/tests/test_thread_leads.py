@@ -102,7 +102,11 @@ def test_replace_clear_park_finish_and_rebuild(tmp_path):
 
         async def change(action, expected, **args):
             before = await events()
-            shown = await command(h, action, identity, **args)
+            if action == "reopen" and args["request_id"] == "finish":
+                from test_thread_registry import desk_reopen
+                shown = await desk_reopen(h, identity, "after-finish", **args)
+            else:
+                shown = await command(h, action, identity, **args)
             after = await events()
             assert len(after) == len(before) + bool(expected)
             assert all(r in after for r in before)

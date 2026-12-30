@@ -26,7 +26,7 @@ For another device, follow the [Web setup](https://github.com/HJK6/pentacle-web#
 
 1. Open **Threads** and choose **New thread**. On the phone, tap **+**.
 2. Choose a provider and model you can use. Select **Start thread** on Web or **Start agent** on the phone.
-3. Send your first message. Wait for the agent’s reply, then reopen the thread to continue.
+3. Send your first message. Wait for the agent’s reply, then return to the open thread to continue.
 
 ## Save the objective and checks
 
@@ -76,22 +76,32 @@ comments. Pentacle retries a waiting close request when it can.
   doesn’t cancel the request.
 
 **Can work continue after the thread closes?** Yes. Your assistant closes
-the thread when the conversation is over and sends progress to the main
-chat. It keeps the thread open if a specific reply or decision is still
-due, or if you ask it to wait. To continue a finished discussion, send
-a message in the same thread. A [successful send](reference/thread-ledger.md#closed-messages-in-v2)
-reopens it.
+the thread when the conversation is over. Work stays with its owner.
+Your assistant takes over outstanding replies and promised updates.
+Look for progress in the main chat.
 
-After an hour of quiet, your assistant checks whether the conversation
-is over. The hour starts with your last message or verified card answer.
+**What happens if I’m still reading?** Web and mobile automatically close
+the view of a [finished thread](reference/thread-ledger.md#closed-messages-in-v2).
+You can’t read it or send messages until your assistant reopens it.
+Any unsent text stays with the thread and returns to the message box
+when it reopens.
+
+**Who decides when the conversation is over?** After an hour of quiet,
+Pentacle flags the thread for your assistant to check, even if a message
+in the agent’s chat is still marked as waiting. Your assistant reads the
+conversation, any handoff and the latest saved next step. It keeps the
+thread open if someone still owes a reply, decision or follow-up you
+requested there, or if you asked it to wait.
+
+The hour starts with your last message or verified card answer.
 If you’ve never written there, it starts when the chat opens or reopens.
 An agent’s updates don’t restart the hour. A timer alone can’t close
 the thread.
 
-The check waits for replies, including those owed by another agent.
-It also waits for open questions, feedback that needs attention or an
-unclear message order. If a verified card answer remains unfiled for
-an hour, your assistant gets a reminder. The check resumes after filing.
+The check still waits for a reply delegated to another agent, a queued
+message, an open question, feedback that needs attention or an unclear
+message order. If a verified card answer remains unfiled for an hour,
+your assistant gets a reminder. The check resumes after filing.
 
 A decision to keep the thread open stands until the exchange changes.
 Work in progress or a promise your assistant can take over won’t delay

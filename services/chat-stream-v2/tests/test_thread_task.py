@@ -1511,3 +1511,92 @@ async def test_filed_answer_on_either_side_of_a_merge(tmp_path, monkeypatch, rev
             _, key = thread_discussion.clock(conn, h.ledger, survivor, actor)
             assert key[:3] == ["answer", "", "choice"]
         await h.store.submit(check)
+
+
+async def quiet_checks(h, tmp_path, thread, desk):
+    from _shared.notifications_store import NotificationStore
+    from test_thread_rolling import enable
+
+    h.thread, h.desk = thread, desk
+    h.ledger.questions_path = str(tmp_path / "questions.db")
+    NotificationStore(h.ledger.questions_path).close()
+    await switch(h, tags.CLOSE_CHECK, "on")
+    await enable(h, await command(h, "due", caller=desk, preview=True))
+
+
+@pytest.mark.parametrize("case", ["early", "quiet", "new_input"])
+def test_quiet_chat_stale_waiting_goes_to_the_desk(tmp_path, monkeypatch, case):
+    from test_thread_status import update
+    from test_thread_credit import ask, journey
+    import thread_duties
+
+    async def body(c):
+        h = c.h
+        await quiet_checks(h, tmp_path, c.tid, c.desk)
+        sent = await c.client.rpc("send", to_stream_id=c.sid, request_id="stop", optimistic_id="stop",
+                                  text="Stop here. A new agent will take over.")
+        assert sent["submission_confirmed"]
+        await c.filing.tick()
+        assert await c.states() == {"stop": "waiting"}
+        if case != "quiet":
+            source = dict(subject_kind="direct_message", subject_stream=c.sid, subject_id="stop")
+            await update(h, "stop", [dict(kind="objective", text="Stop here", source=source),
+                                     dict(kind="progress", source=source, outcome="Stopped and handed over.", done=True)],
+                         caller=dict(token_verified=True, stream_id=c.sid, session_generation=c.chat["generation"]))
+        now = datetime.now(timezone.utc)
+        await look(h, monkeypatch, now + QUIET / 2)
+        assert c.tid not in await asked(h, monkeypatch)
+        causes, sent = await delivered(h, monkeypatch, now + QUIET)
+        assert causes == ["done"] and len(sent) == 1
+        text = sent[0]["body"]
+        if case != "quiet":
+            assert "Stopped and handed over." in text
+        assert "marked waiting" in text and "You owe" not in text
+        seen = await command(h, "show", c.tid)
+        assert seen["state"] == "open"
+        args = dict(caller=c.desk, reason="Stopped and handed over", request_id="finish", expected_revision=seen["revision"])
+        if case == "new_input":
+            await ask(c, "more")
+            with pytest.raises(ValueError, match="thread_revision_conflict"):
+                await command(h, "finish", c.tid, **args)
+            assert c.tid not in await asked(h, monkeypatch)
+            return
+        result = await command(h, "finish", c.tid, **args)
+        assert result["state"] == "finished"
+        assert await h.store.submit(lambda conn: thread_duties.taken(
+            conn, c.ledger.composite_stream, c.tid, "direct_message", "stop", c.sid))
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_quiet_handoff_shows_successor_and_requested_return(tmp_path, monkeypatch):
+    from test_thread_replace import ask, journey, native_event, reach, seat, successor, talk
+    from test_thread_status import update
+
+    async def body(h, client, pane, filing, tid, lead):
+        await quiet_checks(h, tmp_path, tid, seat(h, SEAT_A))
+        await talk(h, client, filing, lead, "Prepare the check", "Old agent finished.")
+        source = dict(subject_kind="direct_message", subject_stream=lead["stream_id"], subject_id="talk")
+        await update(h, "goal", [dict(kind="objective", text="Check result", source=source)],
+                     caller=seat(h, lead["stream_id"]))
+        await ask(client, tid, lead, prompt="Walk me through the test.")
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        await pane.reply()
+        await reach(h, tid, "complete")
+        await update(h, "progress", [dict(kind="progress", result="Walkthrough ready",
+                                          next="Run the first check", owner="Operator then agent")],
+                     caller=seat(h, fresh["stream_id"]))
+        await native_event(h, fresh["stream_id"], "Bring the result back here.", "assistant", "fresh")
+        assert tid not in await asked(h, monkeypatch)
+        causes, sent = await delivered(h, monkeypatch, datetime.now(timezone.utc) + QUIET)
+        assert causes == ["done"] and len(sent) == 1
+        text = sent[0]["body"]
+        assert "Run the first check" in text and "Operator then agent" in text
+        assert "Bring the result back here." in text and "Old agent finished." not in text
+        assert "handoff" in text and "follow-up" in text
+        with monkeypatch.context() as hidden:
+            hidden.setattr("thread_chat.visible_seat", lambda *args: False)
+            assert "Bring the result back here." not in (await asked(h, hidden)).get(tid, "")
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "Operator will return with the test result."})
+        assert tid not in await asked(h, monkeypatch)
+    journey(tmp_path, monkeypatch, body)

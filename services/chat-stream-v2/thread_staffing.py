@@ -219,6 +219,45 @@ def _owed(conn, thread):
     return sum(not any(thread_duties.taken(conn, stream, source, *item) for source in sources) for item in found)
 
 
+def _last_answer(scan, thread, lead):
+    """Only the visible chat of this thread or its confirmed replacement, during this assignment."""
+    import thread_chat
+    from thread_turn_boundary import FINAL
+
+    if not lead:
+        return
+    conn = scan.conn
+    stream, generation = lead["stream_id"], lead["generation"]
+    try:
+        binding = dict(stream_id=stream, generation=generation)
+        if not thread_chat._visible_lead(conn, scan.ledger.composite_stream, thread, binding):
+            return
+        seat = _seat_conn(conn, stream)
+        if not conn.execute("""SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND stream_id=? AND generation=?""",
+                            (thread, stream, generation)).fetchone():
+            # The spawn key names the replacement. Never scan completed handoffs.
+            spawn = conn.execute("SELECT idempotency_key FROM v2_spawn_outcomes WHERE host=? AND session_name=?",
+                                 (seat["host"], seat["session_name"])).fetchone()
+            if not spawn or not (spawn[0] or "").startswith(thread_replace.NOTICE):
+                return
+            operation = spawn[0].removeprefix(thread_replace.NOTICE)
+            if not conn.execute("""SELECT 1 FROM v2_thread_replacements WHERE operation_id=? AND thread_id=?
+                    AND successor_stream=? AND successor_generation=? AND state='complete'""",
+                    (operation, thread, stream, generation)).fetchone():
+                return
+        # A handoff can put the latest answer beyond the filed timeline. Bound the lookup to the recent tail.
+        row = conn.execute(f"""SELECT event_json FROM (
+                SELECT event_id,event_ts,event_json FROM session_event_tail WHERE stream_id=? AND session_created_at=?
+                ORDER BY event_id DESC LIMIT 64)
+            WHERE julianday(event_ts) >= (SELECT julianday(created_at) FROM v2_thread_events WHERE sequence=?)
+            AND {FINAL} AND coalesce(json_extract(event_json,'$.raw.is_sidechain'),0)=0 ORDER BY event_id DESC LIMIT 1""",
+            (stream, seat["created_at"], lead["assignment_sequence"])).fetchone()
+        if row and (text := json.loads(row[0]).get("text")):
+            return thread_remaining.excerpt(text)
+    except thread_remaining.status.SOURCE_ERRORS:
+        return None
+
+
 def _body(scan, task, lead, problem, *, retry=False, told=False):
     """Which thread, why, what it owes, and the commands ready to copy. Each one is accepted as things stand now."""
     conn = scan.conn
@@ -230,14 +269,18 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
     if DONE in causes and FILING not in causes:
         if retry:
             why.append("The same discussion check is still pending.")
-        why.append("Finish the thread when the conversation is over, even if work continues. "
-                   "Keep the work with its owner and send progress and promised updates in the main chat. "
-                   "Respect requests to wait or preview.")
+        why.append("Read the latest operator exchange and the current agent's answer, including any handoff. "
+                   "The timeline may end before a change of agent. "
+                   "Keep open for a reply, decision or requested follow-up here, including a result the operator "
+                   "will bring back. Respect requests to wait or preview. "
+                   "Finish the thread when the conversation is over, even if work continues. "
+                   "Before finishing, make sure continuing work has an owner. Send progress and promised updates in the main chat.")
         if assess:
-            why.append("If a reply or decision is still due here, use thread place with review kind open. "
-                       "Say who owes what. Include the duty ID if one applies. Otherwise finish now.")
+            why.append("To keep open, use thread place with review kind open. "
+                       "Say who owes what. Include the duty ID if one applies.")
     if DONE in causes:
-        why += _unwritten(conn, thread, causes[DONE].get("input")) + thread_remaining.unconfirmed(conn, scan.ledger, thread)
+        why += _unwritten(conn, thread, causes[DONE].get("input")) + thread_remaining.unconfirmed(
+            conn, scan.ledger, thread, context=FILING not in causes)
     intent = json.loads(task["finish_intent"] or "{}")
     if FINISH in causes:
         words = thread_registry.lifecycle
@@ -253,7 +296,16 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
         why.append(f"An answer the operator gave on a card is not filed in this thread yet: {waiting}. Until it is, "
                    "do not judge or finish the thread. It is checked again once the answer is filed.")
     owed = _owed(conn, thread)
-    lines = [f"\"{title}\" needs you.", *why, f"You owe {owed} answer{'' if owed == 1 else 's'} there." if owed else "No answer is owed there."]
+    lines = [f'"{title}" needs you.', *why]
+    if DONE in causes and FILING not in causes:
+        if owed:
+            lines.append(f"Messages marked waiting: {owed}. Check whether a reply is actually due.")
+        if answer := _last_answer(scan, thread, lead):
+            lines.append(f"Latest answer from {lead['stream_id']}: {answer}")
+        elif lead:
+            lines.append(f"Check the current agent's conversation with {lead['stream_id']} before deciding.")
+    else:
+        lines.append(f"You owe {owed} answer{'' if owed == 1 else 's'} there." if owed else "No answer is owed there.")
     if owed and thread_leads.gone(conn, lead):  # Until there is an agent the desk may answer itself.
         lines += ["To read them and answer yourself:", f"{ledger} pending-replies {thread} --json"]
     if set(causes) == {FILING}:
@@ -509,14 +561,22 @@ class Scan:
                 ON CONFLICT(thread_id) DO UPDATE SET task_due_at=excluded.task_due_at""", (thread, tags.timestamp(again)))
 
     def _talked(self, task):
-        """New words of the operator after the discussion was called finished."""
+        """Return whether the input changed and the time of the latest word."""
         cause = _causes(task)[DONE]
         thread_discussion.require_admission(self.conn, task["thread_id"])
         desk = thread_review_events.binding(self.conn, self.ledger)
         said, key = thread_discussion.clock(self.conn, self.ledger, task["thread_id"], desk[0])
-        if "input" in cause:
-            return cause["input"] != key
-        return said is not None and said > tags.instant(cause["at"])
+        changed = cause["input"] != key if "input" in cause else said is not None and said > tags.instant(cause["at"])
+        return changed, said
+
+    def check_discussion(self, task):
+        """Recheck input and reply duties at notice and at the desk's finish under the question reservation."""
+        changed, said = self._talked(task)
+        if changed:
+            raise ValueError("thread_revision_conflict")
+        thread = task["thread_id"]
+        marks = thread_remaining.reviewable(self.conn, thread, said, datetime.fromtimestamp(time(), timezone.utc))
+        thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None, marks=marks)
 
     def present(self, task):
         """Hide an unproven discussion without hiding a separate staffing or finish duty."""
@@ -527,10 +587,9 @@ class Scan:
         try:
             with ExitStack() as readers:
                 thread_registry.lifecycle.reserve_discussion(readers, self.ledger)
-                if not self._talked(task) and not review._kept_open(review._record(self.conn, thread)):
-                    thread_registry.lifecycle.check_close(self.conn, thread, self.ledger.questions_path, None)
-                    if causes[DONE].get("input"):
-                        return task
+                self.check_discussion(task)
+                if causes[DONE].get("input") and not review._kept_open(review._record(self.conn, thread)):
+                    return task
         except thread_remaining.status.SOURCE_ERRORS:
             pass
         del causes[DONE]
@@ -654,7 +713,7 @@ class Scan:
             elif task and DONE in _causes(task):
                 held = review._kept_open(review._record(conn, thread), datetime.fromtimestamp(time(), timezone.utc))
                 try:
-                    stale = self._talked(task)
+                    stale, _ = self._talked(task)
                 except thread_remaining.status.SOURCE_ERRORS:
                     stale = False
                 if held or stale:
