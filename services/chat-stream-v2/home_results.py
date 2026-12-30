@@ -38,12 +38,16 @@ def public(part):
     return item
 
 
-def guard_close(conn, stream, thread):
-    if routes._installed(conn) and conn.execute("""SELECT 1 FROM v2_home_route_marks m, json_each(m.handover_json,'$.parts') p
+def owes(conn, stream, thread):
+    return routes._installed(conn) and conn.execute("""SELECT 1 FROM v2_home_route_marks m, json_each(m.handover_json,'$.parts') p
             WHERE m.stream_id=? AND m.state IN ('forwarding','result_open')
             AND json_extract(p.value,'$.thread_id')=? AND json_extract(p.value,'$.ongoing')
             AND json_extract(p.value,'$.state')<>'returned' AND json_extract(p.value,'$.result') IS NULL
-            AND json_extract(p.value,'$.result_return') IS NULL LIMIT 1""", (stream, thread)).fetchone():
+            AND json_extract(p.value,'$.result_return') IS NULL LIMIT 1""", (stream, thread)).fetchone() is not None
+
+
+def guard_close(conn, stream, thread):
+    if owes(conn, stream, thread):
         raise ValueError("home_result_pending")
 
 

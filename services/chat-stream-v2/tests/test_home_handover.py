@@ -482,7 +482,7 @@ def test_promise_on_a_note_checks_its_original_home_reference(tmp_path, monkeypa
         async with seat(h, SEAT_A) as desk:
             publication = await desk("assistant.publish", request_id="note", composite_stream_id=COMPOSITE_CHAT,
                 publish_kind="prose", message="Separate update", tags=["thread:" + own],
-                note_type="result", ref=ref)
+                note_type="problem", ref=ref)
             assert publication.get("event_id"), publication
         if case == "archive":
             # Synthetic older pair. Current retention keeps standing operator authority hot.
@@ -520,6 +520,9 @@ def test_result_promise_after_confirmed_delivery(tmp_path, monkeypatch, dispatch
         await classify(h, row, own, {"places": [h.thread]})
         await pump(h)
         assert h.inputs_at(SEAT_B) == 1
+        await native_event(h, SEAT_B, "Done here", "assistant", "answered")
+        await ThreadLedgerFiling(h.ledger).tick()
+        await pump(h)
         async with seat(h, SEAT_A) as desk:
             preview = await desk("assistant.owed.reconcile", home_thread_id=own)
             await desk("assistant.owed.reconcile", home_thread_id=own, apply_digest=preview["digest"])

@@ -75,6 +75,29 @@ def native_mode(conn):
     return mode(conn) == "on"
 
 
+def one_way(conn):
+    """Protected Home with the hand-over on. A thread starts with its lead, and only the lead speaks in it."""
+    return bool(_installed(conn)) and native_mode(conn) and tags.setting(conn, tags.PROTECTED_HOME) == "on"
+
+
+LEAD_SPEAKS = "thread_lead_speaks: this thread has a lead, who answers there and whose result reaches Home by itself"
+
+
+def speaking_lead(conn, identity):
+    """The thread's lead while it can still write."""
+    import thread_leads
+    lead = thread_leads.current_lead(conn, identity)
+    return None if thread_leads.gone(conn, lead) else lead
+
+
+def leave_to_lead(conn, identity, way_out=""):
+    """Nothing the desk publishes is shown in a thread that has a lead."""
+    # A merged thread's old ID leads to the thread it is in, and a deferred thread comes back with its lead.
+    lead = one_way(conn) and leads.retained_lead(conn, thread_registry.canonical_thread_id(conn, identity))
+    if lead and not leads.gone(conn, lead):
+        raise ValueError(LEAD_SPEAKS + way_out)
+
+
 def admits(value, set_by):
     """Whether this mode hands over a mark. In `observe` only the operator's own choice of a line does."""
     return value == "on" or value == "observe" and set_by == "service"

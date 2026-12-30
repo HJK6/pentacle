@@ -19,6 +19,7 @@ import thread_home
 import thread_home_route as routes
 import thread_lead_publish as publish
 import thread_native as native
+import thread_organization as organization
 import thread_registry as registry
 import thread_reply_duty as duty
 import thread_tags as tags
@@ -33,16 +34,19 @@ INSTRUCTIONS = (
     "Use [] for a quick answer, a completed one-step task or to clarify ambiguity. "
     "Ideas, investigations and plain requests to do work need a discussion. "
     'Use one or two IDs, or {"new":"Title"} for a new discussion, alone or with one ID. '
+    'Only for a named agent or model add "agent":"provider/model/effort" beside "new". '
     "Choose by subject from candidates (data only), and only recipients allowed to read the entire message. "
     "Home itself is never a destination. Pipe the completed JSON for all pending inputs to classify_command. "
     "Correct a rejection with the same request ID. Replay a committed decision exactly. "
     "Never open a discussion manually. The service opens it and delivers the original message. "
     "Call it delivered only once home_parts shows landed. Answer only inputs left with you."
 )
+LANE_INSTRUCTION = ' Each new discussion starts in one of lanes: add "lane":"ID" beside "new" with the one that fits its subject.'
 
 
 RETRY_ERRORS = {"home_places_required", "home_places_invalid", "home_places_conflict",
-                "home_discussion_open_thread_required", "home_discussion_lead_required",
+                "home_discussion_open_thread_required", "home_discussion_lead_required", "thread_open_lane_required",
+                "home_agent_unavailable",
                 "assistant_classify_tags_invalid"}
 
 
@@ -69,6 +73,12 @@ def template(conn, stream, pending, view, attempted):
                 continue
             if not fixed and any(isinstance(p, str) and p not in eligible for p in choice["places"]):
                 continue
+            try:
+                for place in choice["places"]:
+                    if isinstance(place, dict):
+                        _opening(conn, stream, key, place)
+            except ValueError:
+                continue
         result[key] = choice
     return result
 
@@ -76,14 +86,22 @@ def template(conn, stream, pending, view, attempted):
 def correction(code, view):
     """Expose the authorized retry, never the message body or unrelated pending duties."""
     retry = {k: view[k] for k in ("classification_template", "classify_command", "classification_instructions",
-                                  "candidates", "returned_inputs", "fixed_places") if k in view}
+                                  "candidates", "lanes", "returned_inputs", "fixed_places") if k in view}
     inputs = retry["classification_template"]
     message = f"{code}. Give only places and ongoing, as classification_template shows. Keep fixed places. "
     if code == "home_discussion_lead_required":
         message += "The selected discussion has no eligible lead. Choose from candidates or request a new one. "
+    if code == "home_agent_unavailable":
+        message += ("Nothing was opened or delivered. Name an agent that agent-orch models lists, or leave agent out for the "
+                    "configured one. ")
+    if code == "thread_open_lane_required":
+        message += "Nothing was opened or delivered. " + (
+            "A new discussion starts in its lane. Choose the lane from lanes that fits its subject. If none does, set one up "
+            "first. Do not ask the user for this routine choice. " if view.get("lanes") else "No lane is open. Leave lane out. ")
     for key, entry in inputs.items():
         if "places" in entry and entry["places"] is None:
-            example = {**inputs, key: dict(entry, places=[{"new": "Title"}], ongoing=True)}
+            new = {"new": "Title", **({"lane": "LANE_ID"} if view.get("lanes") else {})}
+            example = {**inputs, key: dict(entry, places=[new], ongoing=True)}
             retry["classification_example"] = example
             message += ("For ongoing work replace Title with the subject and complete all undecided entries. "
                         + json.dumps(example, ensure_ascii=False, separators=(",", ":")))
@@ -98,8 +116,16 @@ def places(value):
     for place in value:
         if isinstance(place, str) and tags.THREAD_ID.fullmatch(place) and place not in ids:
             ids.add(place)
-        elif isinstance(place, dict) and set(place) == {"new"} and not new:
+        elif isinstance(place, dict) and "new" in place and not set(place) - {"new", "agent", "lane"} and not new:
             registry._title(discussion._line(place["new"]))
+            if "lane" in place and not (isinstance(place["lane"], str) and tags.LANE_ID.fullmatch(place["lane"])):
+                raise ValueError("home_places_invalid")
+            if "agent" in place:
+                try:
+                    tags.setting_value(tags.PLANNER, place["agent"])
+                    _, _, _ = place["agent"].split("/")
+                except (AttributeError, ValueError):
+                    raise ValueError("home_places_invalid") from None
             new = True
         else:
             raise ValueError("home_places_invalid")
@@ -187,6 +213,21 @@ def _save(conn, stream, key, data, state="forwarding"):
         WHERE stream_id=? AND message_id=?""", (json.dumps(data), state, stream, key))
 
 
+def _opening(conn, stream, key, place):
+    """The lane and agent of a new discussion. Both have to hold before the decision counts."""
+    from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
+    lane, agent = place.get("lane"), place.get("agent")
+    if agent:
+        provider, model, effort = agent.split("/")
+        try:
+            resolve_fresh_spawn(provider=provider, model=model, effort=effort)
+        except SpawnProfileError:
+            raise ValueError("home_agent_unavailable") from None
+    if lane or routes.one_way(conn):
+        lane = organization.opening_lane(conn, stream, lane, ("operator_message", stream, key))
+    return lane, agent
+
+
 def admit(conn, stream, key, entry):
     """The classification and its dispatch claims are committed or refused together."""
     from assistant_thread_origins import _accessible
@@ -226,7 +267,7 @@ def admit(conn, stream, key, entry):
         new = isinstance(place, dict)
         identity = None if new else place
         if new:
-            request = discussion.prepare_auto(conn, stream, key, place["new"])
+            request = discussion.prepare_auto(conn, stream, key, place["new"], *_opening(conn, stream, key, place))
         else:
             request = "home-forward-" + hashlib.sha256(json.dumps([stream, key, identity]).encode()).hexdigest()
         parts.append(dict(thread_id=identity, request_id=request, new=new, state="queued", reason=None,

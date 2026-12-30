@@ -266,11 +266,23 @@ def _lane_source(source):
     return None
 
 
-def lane_choices(conn, ledger):
+def lane_choices(conn, stream):
     """Only the ids and names of open lanes a lead can file into."""
     return [dict(lane_id=row[0], title=row[1]) for row in conn.execute("""SELECT lane_id,title
         FROM v2_assistant_composite_lanes WHERE stream_id=? AND work_state IN ('active','paused','blocked')
-        ORDER BY lane_id""", (ledger.composite_stream,))]
+        ORDER BY lane_id""", (stream,))]
+
+
+def opening_lane(conn, stream, given=None, message=None):
+    """The lane a new thread starts in: the named one, the open lane its message is filed under, or the only open one."""
+    open_lanes = [lane["lane_id"] for lane in lane_choices(conn, stream)]
+    if given is None:
+        filed = {value for kind, value in tags.live_tags(conn, message) if kind == "lane"} if message else set()
+        fitting = [lane for lane in open_lanes if lane in filed] or open_lanes
+        given = fitting[0] if len(fitting) == 1 else None
+    if given not in open_lanes and (given is not None or open_lanes):
+        raise ValueError("thread_open_lane_required: a new thread starts in an open lane")
+    return given
 
 
 def unfiled_lead(conn, ledger, identity, **scope):
