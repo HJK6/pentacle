@@ -41,6 +41,8 @@ def test_whole_message_and_native_answer(tmp_path, monkeypatch, two):
             assert h.inputs_at(target) == 1
             wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
             assert ("only your part" in wire) == two
+            title = (await rpc(h, "thread.show", h.desk, thread_id=thread))["title"]
+            assert f'\n[Service: you lead the thread "{title}".]' in wire
             source, = [event for event in await h.store.fetch_session_event_tail(target, limit=10)
                        if event["kind"] == "USER"]
             assert source["text"] == WORDS
@@ -278,6 +280,10 @@ def test_single_provider_and_upgrade(tmp_path, monkeypatch, primary, both_instal
             return
         assert item["thread_id"] and item["receipt_id"]
         assert h.inputs_at(item["target"]) == pane.created == 1
+        wire, = [text for name, text in h.tmux.inputs if name == item["target"].split(":")[1]]
+        assert wire.endswith('\n[Service: you lead the thread "Panels".]')
+        source, = [event for event in await h.store.fetch_session_event_tail(item["target"], limit=10) if event["kind"] == "USER"]
+        assert source["text"] == "Suggest a separate panel"
         await native_event(h, item["target"], "Panel details", "assistant", "panel-answer")
         await ThreadLedgerFiling(h.ledger).tick()
         await pump(h)

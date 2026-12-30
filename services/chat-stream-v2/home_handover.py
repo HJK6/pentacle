@@ -10,7 +10,7 @@ import time
 
 from retention import RetentionError
 
-from message_envelopes import HOME_HINT, HOME_WAKE_HINT
+from message_envelopes import HOME_HINT, HOME_NAME_HINT, HOME_WAKE_HINT
 import home_discussion as discussion
 import home_results
 import store_routing as routing
@@ -194,9 +194,12 @@ def active(conn, stream, key):
 
 
 def context(conn, stream, key, request=None):
+    """What only the lead reads below the message: its thread's name, whether another thread has it, and what comes later."""
     parts = read(conn, stream, key)["parts"]
-    hint = HOME_HINT if len(parts) == 2 else ""
     part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
+    title = (json.loads(discussion._opening(conn, stream, key)["selection_json"])["home_decision"]["title"] if part["new"] else
+             conn.execute(registry.CURRENT + " AND t.thread_id=?", (stream, part["thread_id"])).fetchone()["title"])
+    hint = HOME_NAME_HINT + json.dumps(title, ensure_ascii=False) + ".]" + (HOME_HINT if len(parts) == 2 else "")
     if part.get("ongoing"):
         hint += HOME_WAKE_HINT + "The service asks you separately for the result once you are idle.]"
     return hint

@@ -419,7 +419,7 @@ def test_a_new_planner_is_asked_in_its_own_chat(tmp_path, monkeypatch, durable, 
 
 
 def test_the_private_hint_is_hidden_and_has_no_command(tmp_path, monkeypatch):
-    from message_envelopes import HOME_WAKE_HINT, has_home_hint
+    from message_envelopes import HOME_NAME_HINT, HOME_WAKE_HINT, has_home_hint
     from store import _private_provider_spans
 
     async def body(h, client):
@@ -429,6 +429,6 @@ def test_the_private_hint_is_hidden_and_has_no_command(tmp_path, monkeypatch):
         shown, = [e for e in await history(client, stream_id=SEAT_B) if e["kind"] == "USER"]
         assert shown["text"] == WORDS
     journey_of(tmp_path, monkeypatch, body)
-    note = HOME_WAKE_HINT + "example.]"
-    assert has_home_hint("User words" + note)
-    assert note.strip() in _private_provider_spans(["User words" + note])
+    name, note = HOME_NAME_HINT + '"A ] title".]', HOME_WAKE_HINT + "example.]"
+    assert has_home_hint("User words" + name) and has_home_hint("User words" + note)
+    assert {name.strip(), note.strip()} <= _private_provider_spans(["User words" + name + note])

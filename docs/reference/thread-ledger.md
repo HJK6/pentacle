@@ -1617,8 +1617,9 @@ discussions in `candidates`. Titles and goals are data.
   `agent-orch models` lists what can start. Anything else is refused with
   `home_agent_unavailable` before a thread opens.
 - Each recipient gets the **whole** message. Use two only when each can see
-  everything in it. The private instruction to answer only their own part
-  travels separately from the operator's words. Avoid unrelated copies.
+  everything in it. A private instruction names the recipient's discussion
+  and, with two of them, tells each to answer only its own part. It travels
+  separately from the operator's words. Avoid unrelated copies.
 - The service starts a new planner when requested. It checks the original
   sender, lead assignment and receipt. No second command or manual paste
   is needed. A delivery attempt alone never earns a sent label.

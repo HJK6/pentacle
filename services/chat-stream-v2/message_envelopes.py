@@ -541,9 +541,11 @@ def annotate_message_envelope(event: dict[str, Any]) -> dict[str, Any]:
 
 
 # Private wire context. A matching receipt, never the words alone, controls display.
+HOME_NAME_HINT = "\n[Service: you lead the thread "
 HOME_HINT = "\n[Service: another thread also has this message. Answer only your part.]"
 HOME_WAKE_HINT = "\n[Service: prepare your first final answer. "
+HOME_HINTS = (HOME_NAME_HINT, HOME_HINT, HOME_WAKE_HINT)
 
 
 def has_home_hint(text):
-    return HOME_HINT in text or HOME_WAKE_HINT in text
+    return any(hint in text for hint in HOME_HINTS)

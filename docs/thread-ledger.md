@@ -95,8 +95,9 @@ requested there, or if you asked it to wait.
 
 The hour starts with your last message or verified card answer.
 If you’ve never written there, it starts when the chat opens or reopens.
-An agent’s updates don’t restart the hour. A timer alone can’t close
-the thread.
+An agent’s updates don’t restart the hour. If its last answer is less
+than an hour old, your assistant waits until an hour after that answer.
+A timer alone can’t close the thread.
 
 The check still waits for a reply delegated to another agent, a queued
 message, an open question, feedback that needs attention or an unclear

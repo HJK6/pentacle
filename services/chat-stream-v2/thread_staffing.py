@@ -274,6 +274,8 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
                    "Keep open for a reply, decision or requested follow-up here, including a result the operator "
                    "will bring back. Respect requests to wait or preview. "
                    "Finish the thread when the conversation is over. "
+                   "If its last answer is less than an hour old, first keep it open until an hour after that answer "
+                   "with thread place --keep-open-until. "
                    "A promised update or work still running is no reason to keep the thread open. "
                    "Before finishing, make sure continuing work has an owner. Send progress and promised updates in the main chat.")
         if assess:
