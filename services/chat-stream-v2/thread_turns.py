@@ -6,7 +6,9 @@ from datetime import timedelta
 from itertools import islice
 import json
 import re
+import sqlite3
 
+from retention import RetentionError
 from store_work_lanes import _binding_streams_conn, _is_composite, _protected
 import thread_chat
 import thread_direct
@@ -166,9 +168,13 @@ def _private_last_line(conn, row):
 def mark_private_line(conn, event):
     """Tells every page which last line it hides. A page can begin inside the turn and then not see what began it."""
     text = event.get("text")
-    if (event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text)
-            or not (row := tags.bound_event(conn, event.get("daemon_seq"))) or not _private_last_line(conn, row)):
+    if event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text):
         return event
+    try:
+        if not (row := tags.bound_event(conn, event.get("daemon_seq"))) or not _private_last_line(conn, row):
+            return event
+    except (RetentionError, sqlite3.Error, ValueError):
+        return event  # The mark is only a hint. A lost archive must not stop the message.
     return {**event, "raw": {**(event.get("raw") or {}), "private_last_line": True}}
 
 
