@@ -2659,7 +2659,7 @@ async def _await_starting_spawn_within(
     receipt = accepted.get("initial_prompt_delivery")
     admitted_session = accepted.get("session")
     watch_folder_trust = isinstance(admitted_session, dict) and admitted_session.get("provider") == "claude"
-    folder_trust_code = "claude_folder_trust_required"
+    folder_trust_codes = ("claude_folder_trust_required", "claude_permission_mode_required")
     if isinstance(receipt, dict) and receipt.get("state") == "indeterminate":
         return indeterminate(
             accepted.get("session") if isinstance(accepted.get("session"), dict) else None,
@@ -2681,7 +2681,7 @@ async def _await_starting_spawn_within(
 
     def folder_trust_failure(response: dict[str, Any]) -> dict[str, Any] | None:
         if (watch_folder_trust and response.get("type") == "await_spawn.error"
-                and response.get("error_code") == folder_trust_code
+                and response.get("error_code") in folder_trust_codes
                 and response.get("stream_id") == stream_id):
             return settle(recovered(response))
         return None
@@ -2829,7 +2829,7 @@ async def _await_starting_spawn_within(
                     return failure
         session = inventory_session(inventory)
         if (watch_folder_trust and session and session.get("state") == "failed"
-                and str(session.get("reason") or "").startswith(f"{folder_trust_code}:")):
+                and str(session.get("reason") or "").startswith(tuple(f"{code}:" for code in folder_trust_codes))):
             if (failure := await durable_readback(session, trust_only=True)) is not None:
                 return failure
         # Proof is established here, before the cleanup below can stall.

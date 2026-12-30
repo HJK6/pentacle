@@ -68,6 +68,7 @@ from _shared.notifications_store import (
     ReportPreflightPassed,
     NotificationStore,
     NotificationStoreError,
+    NotificationStoreNotStarted,
     NotificationStoreUnhealthy,
     NotificationTerminalState,
     PlanAnswerRefused,
@@ -443,7 +444,7 @@ class _StoreThread:
     async def call(self, method: str, /, *args: Any, **kwargs: Any) -> Any:
         store = self._store
         if store is None:
-            raise NotificationStoreError("notification store not started")
+            raise NotificationStoreNotStarted("notification store not started")
         return await self._run(functools.partial(getattr(store, method), *args, **kwargs))
 
     async def _run(self, fn: Callable[..., Any], *args: Any) -> Any:

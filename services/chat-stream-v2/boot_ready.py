@@ -8,6 +8,7 @@ provider interaction behind an explicit adapter.
 from __future__ import annotations
 
 import re
+import shlex
 
 _CLAUDE_PERMISSION_FOOTERS = (
     "⏵⏵ bypass permissions",
@@ -174,10 +175,37 @@ _CLAUDE_TRUST_TITLE = re.compile(
 _CLAUDE_TRUST_CHOICE = re.compile(
     r"(?:[❯›>]\s*)?(?:[12][.)]\s*)?(?:yes, i trust this folder|no, exit)", re.I,
 )
+CLAUDE_PERMISSION_MODE_REQUIRED = "claude_permission_mode_required"
+_CLAUDE_PERMISSION_TITLE = re.compile(r"warning: claude code running in bypass permissions mode", re.I)
+_CLAUDE_PERMISSION_CHOICE = re.compile(
+    r"(?:[❯›>]\s*)?(?:[12][.)]\s*)?(?:no, exit|yes, i accept)", re.I,
+)
+#: Only the person at this computer may answer these. The service never does.
+CLAUDE_QUESTIONS = frozenset({CLAUDE_FOLDER_TRUST_REQUIRED, CLAUDE_PERMISSION_MODE_REQUIRED})
+
+
+CODEX_SIGN_IN_REQUIRED = "codex_sign_in_required"
+#: A start that ends with one of these goes on only after a person did something at that computer.
+NEEDS_PERSON = CLAUDE_QUESTIONS | {CODEX_SIGN_IN_REQUIRED}
+
+
+def codex_sign_in_visible(pane_text: str) -> bool:
+    lowered = pane_text.casefold()
+    return "welcome to codex" in lowered and "sign in with chatgpt" in lowered and not codex_tui_ready(pane_text)
+
+
+def start_help(code: str, host: str, folder: str) -> str:
+    """What the person has to do before the next start. One Claude command asks both questions."""
+    place = "on this computer" if host == "local" else f"on {host}"
+    if code == CODEX_SIGN_IN_REQUIRED:
+        return f"Codex is not signed in {place}. In a terminal there run: codex. Sign in, close it with /quit, then try again."
+    return (f"Claude asks two questions before Pentacle can use it here. In a terminal {place} run: "
+            f"cd {shlex.quote(folder)} && claude --dangerously-skip-permissions. The second question lets agents work "
+            "without asking before each step. Accept both with the arrow keys and Enter, type /exit, then try again.")
 
 
 def claude_tui_readiness(pane_text: str) -> str:
-    """Classify the current Claude composer or folder trust prompt."""
+    """Classify the current Claude composer or one of its two questions."""
     # A booted Claude TUI in bypass mode persistently renders the
     # permission-mode footer and an input caret; the welcome banner scrolls
     # off and newer TUIs omit it, so it must not be required (earlier fix note).
@@ -202,6 +230,15 @@ def claude_tui_readiness(pane_text: str) -> str:
                 return CLAUDE_FOLDER_TRUST_REQUIRED if choices else "not_ready"
         elif "quick safety check:" in lowered or "do you trust this folder" in lowered:
             return "not_ready"
+    lines = [line.strip() for line in pane_text.splitlines()]
+    titles = [i for i, line in enumerate(lines) if _CLAUDE_PERMISSION_TITLE.fullmatch(line)]
+    if titles:
+        after_title = lines[titles[-1] + 1:]
+        choices = [i for i, line in enumerate(after_title) if _CLAUDE_PERMISSION_CHOICE.fullmatch(line)]
+        after_dialog = after_title[choices[-1] + 1:] if choices else after_title
+        if not (any(line.startswith("❯") for line in after_dialog)
+                and any(line.startswith(_CLAUDE_PERMISSION_FOOTERS) for line in after_dialog)):
+            return CLAUDE_PERMISSION_MODE_REQUIRED if choices else "not_ready"
     if "⏵⏵ bypass permissions" in pane_text and "❯" in pane_text:
         return "ready"
     managed_manual = (
@@ -219,6 +256,7 @@ def claude_prompt_ready(pane_text: str) -> bool:
 _BOOT_SCREEN_LABELS = frozenset({
     "Claude Code", "OpenAI Codex", "Gemini CLI",
     "Quick safety check", "Do you trust this folder?", "Yes, I trust this folder", "No, exit",
+    "WARNING: Claude Code running in Bypass Permissions mode", "Yes, I accept",
     "Sign in to continue", "Log in to continue", "Press Enter to continue",
     "Bypass permissions mode was disabled by settings",
 })

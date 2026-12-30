@@ -941,12 +941,15 @@ including each retained availability refusal and the alternate-rendering clock
 fences. Persisted producer renderings and exact binding CAS snapshots remain
 unchanged.
 
-### Claude workspace trust during spawn
+### Claude's two questions during spawn
 
-An active Claude folder trust prompt fails spawn readiness with
-`claude_folder_trust_required`. This is returned by the spawn error or terminal
-`await_spawn` result. The daemon rolls back the owned pane without sending the
-brief or retrying. Establish folder trust in Claude before spawning there again.
+Claude asks once for each folder whether it is trusted, and once whether it may
+run in Bypass Permissions mode. An open question fails spawn readiness with
+`claude_folder_trust_required` or `claude_permission_mode_required`, in the spawn
+error or the terminal `await_spawn` result, with the command that asks both.
+The daemon rolls back the owned pane without sending the brief, retrying or
+answering. A person accepts both in that folder before the next spawn there.
+A Codex that shows its sign-in screen fails with `codex_sign_in_required` in the same way.
 
 Generic `boot_not_ready` failures retain the last observed screen in
 `initial_prompt_delivery.last_screen` on the terminal `await_spawn` result.

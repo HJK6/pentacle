@@ -204,6 +204,10 @@ class NotificationStoreError(Exception):
     """Base for notification store errors."""
 
 
+class NotificationStoreNotStarted(NotificationStoreError):
+    """The service has not opened its store yet, or has closed it."""
+
+
 class NotificationStoreUnhealthy(NotificationStoreError):
     """Raised when ``PRAGMA integrity_check`` fails on store open.
 
