@@ -124,6 +124,14 @@ def test_explicit_off_still_opens_legacy_discussion(tmp_path, monkeypatch):
     home(tmp_path, monkeypatch, journey)
 
 
+def test_the_dispatch_leaves_the_decision_form_to_the_lookup(tmp_path, monkeypatch):
+    async def body(h, client):
+        row, _ = await say(h, client, "one")
+        text = json.loads(row["route_json"])["direct_envelope"]["wire_body"]
+        assert "Follow classification_instructions" in text and "required_thread_tags" not in text
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_the_service_files_the_home_tag_and_keeps_earlier_tags(tmp_path, monkeypatch):
     """Both blind tests failed on a tag that the desk added. It now names the place only."""
     async def body(h, client):

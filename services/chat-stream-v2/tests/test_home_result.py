@@ -9,6 +9,7 @@ import pytest
 import home_handover as handover
 import home_results
 import thread_remaining
+import thread_tags
 from outbound_notices import OutboundNoticeQueue
 from test_home_handover import WORDS, pump
 from test_thread_direct import install_transcript, native_event
@@ -119,7 +120,8 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
 
 
 @pytest.mark.parametrize("text, copied", [("  Finished\n", True), ("that was the COMPLETE result", False),
-                                          ("That was the complete result.", False)])
+                                          ("That was the complete result.", False),
+                                          ("**“That was the complete result.”**", False)])
 def test_the_answer_settles_the_result(tmp_path, monkeypatch, text, copied):
     async def body(h, client):
         row, _ = await deliver(h, client, monkeypatch)
@@ -136,6 +138,51 @@ def test_the_answer_settles_the_result(tmp_path, monkeypatch, text, copied):
     journey_of(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("text", [
+    "**Next update in 60 minutes.**", "I need more time. Next update in 60 minutes.",
+    "The helper is still reading:\n\n*next update in 60 minutes*"])
+def test_more_time_beside_other_words_is_no_result(tmp_path, monkeypatch, text):
+    async def body(h, client):
+        await deliver(h, client, monkeypatch)
+        await first(h)
+        await ask(h, monkeypatch)
+        now = time.time()
+        await answer(h, text, "later", now)
+        await ask(h, monkeypatch, now + 3500)
+        assert await linked(client) == ["Started"] and h.inputs_at(SEAT_B) == 2
+        await ask(h, monkeypatch, now + 3601)
+        await answer(h, "Finished", "result", now + 3700)
+        await ask(h, monkeypatch, now + 3701)
+        assert await linked(client) == ["Started", "Finished"] and not await returns(h)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_question_that_may_have_arrived_is_not_repeated(tmp_path, monkeypatch, durable):
+    async def body(h, client):
+        await deliver(h, client, monkeypatch)
+        await first(h)
+        paste = h.tmux.paste
+
+        async def lost(name, text, **options):
+            await options["before_body"]()
+            h.tmux.inputs.append((name, text))
+            raise RuntimeError("receipt lost")
+
+        monkeypatch.setattr(h.tmux, "paste", lost)
+        await ask(h, monkeypatch)
+        monkeypatch.setattr(h.tmux, "paste", paste)
+
+        def settle(conn):
+            with conn:
+                conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='unproved_after_deadline',
+                    lease_owner=NULL WHERE notice_id LIKE 'home-question:%'""", (thread_tags.timestamp(),))
+        await h.store.submit(settle)
+        for _ in range(3):
+            await ask(h, monkeypatch)
+        assert h.inputs_at(SEAT_B) == 2 and len(await returns(h)) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_a_single_answer_is_never_asked_again(tmp_path, monkeypatch):
     async def body(h, client):
         await deliver(h, client, monkeypatch, ongoing=False)
@@ -148,7 +195,7 @@ def test_a_single_answer_is_never_asked_again(tmp_path, monkeypatch):
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("cause", ["mixed", "repeated", "empty", "lead", "take-back", "off", "access", "late", "silent"])
+@pytest.mark.parametrize("cause", ["mixed", "repeated", "empty", "hours", "inside", "lead", "take-back", "off", "access", "late", "silent"])
 def test_an_unclear_result_returns_to_the_desk_once(tmp_path, monkeypatch, durable, cause):
     import home_discussion
 
@@ -173,8 +220,9 @@ def test_an_unclear_result_returns_to_the_desk_once(tmp_path, monkeypatch, durab
             principal = await h.store.read_feature(
                 lambda c: home_discussion.source(c, h.ledger.composite_stream, "build")[1])
             h.server.operator_credential_registry.revoke(principal.removeprefix("operator:"))
-        elif cause in ("repeated", "empty"):
-            text = {"repeated": " Started ", "empty": " "}[cause]
+        elif cause in ("repeated", "empty", "hours", "inside"):
+            text = {"repeated": " Started ", "empty": " ", "hours": "Next update in 1 hour.",
+                    "inside": "The page still says next update in 5 minutes, so I wait"}[cause]
         if cause != "silent":
             await answer(h, text, "second", now + (90000 if cause == "late" else 1))
         for step in range(3):

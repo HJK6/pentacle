@@ -17,7 +17,9 @@ import thread_turn_boundary as boundary
 from thread_work_notice import RESULT
 
 UNAVAILABLE = "home_result_unavailable"
-LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?\b", re.IGNORECASE)
+LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?\b|.*[.!?:\n][\s*_\"“]*next update in ([0-9]{1,5}) minutes?[.!]?$",
+                   re.IGNORECASE | re.DOTALL)
+MARKUP = " \n\t*_`>\"'“”‘’"
 COMPLETE = "That was the complete result."
 MINIMUM_MINUTES = 5
 
@@ -110,6 +112,14 @@ def _reply(conn, part, first, source):
     return final
 
 
+def _later(words):
+    """Minutes the lead asks for. The fixed sentence opens or ends its reply. Any other form of it is unclear."""
+    if found := LATER.match(words):
+        return max(MINIMUM_MINUTES, int(found[1] or found[2]))
+    if "next update in" in words.casefold():
+        raise ValueError("home_answer_unclear")
+
+
 def _ask(conn, ledger, key, data, part, now):
     """One step for one due result. Returns what it linked."""
     from thread_status_reminders import _tell_event
@@ -124,16 +134,17 @@ def _ask(conn, ledger, key, data, part, now):
         if source:
             try:
                 final = _reply(conn, part, first, source)
+                words = _text(final).strip(MARKUP) if final else ""
+                later = _later(words)
             except ValueError:
                 return give_back(conn, ledger, key, part, "unverified")
             if final and _stamp(final) <= end:
-                text = _text(final)
-                if later := LATER.match(text.strip()):
-                    part["ask"] = {"due": _stamp(final) + max(MINIMUM_MINUTES, int(later[1])) * 60, "number": ask["number"] + 1}
-                elif text.strip().rstrip(".").casefold() == COMPLETE.rstrip(".").casefold():
+                if later:
+                    part["ask"] = {"due": _stamp(final) + later * 60, "number": ask["number"] + 1}
+                elif words.rstrip(".").casefold() == COMPLETE.rstrip(".").casefold():
                     part["result"] = {"complete": True}
                 else:
-                    return handover._publish(conn, ledger, key, data, part, text, post=final["event_id"])
+                    return handover._publish(conn, ledger, key, data, part, _text(final), post=final["event_id"])
                 return
         else:
             notice = conn.execute("""SELECT terminal_at,json_extract(metadata,'$.thread_work_prepared') AS prepared

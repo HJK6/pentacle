@@ -88,9 +88,10 @@ The resulting `outbound_mandate_v1` origin proves home membership for
 receipts and replies. It grants no registered-socket privileges. A client
 retry keeps the same message ID and returns the original receipt.
 
-When classifying pending replies, include the tag listed under
-`required_thread_tags` for each corresponding input. Use the returned
-reply commands. A desk final must name the original dispatch and message
+When classifying pending replies, follow the returned
+`classification_instructions`. Where they ask for tags, include the tag
+listed under `required_thread_tags` for each corresponding input. Use the
+returned reply commands. A desk final must name the original dispatch and message
 ID. An acknowledgment, a staffing alert and a proactive note with a
 reference leave the request open. Reopening either home shows the same
 message and answer.
@@ -1636,7 +1637,7 @@ command and replies with one of these.
 | --- | --- |
 | The result | It is linked once to the original message in Home. |
 | `That was the complete result.` | Nothing more is linked. |
-| `Next update in 60 minutes.` | The service asks again after that time, at least five minutes. |
+| `Next update in 60 minutes.` | The service asks again after that time, at least five minutes. The sentence may open or end a longer reply. |
 
 Only the final answer to a turn that holds just this question counts. Other
 turns in between, such as a helper's report or another conversation, are
@@ -1645,8 +1646,8 @@ first answer.
 
 **As the desk**, check `home_parts` for `result_open`. A pending result must
 be linked or returned before finish. It returns to you privately, once, when
-something else was written into the question's turn, the answer is empty or
-repeats the first one, the lead or its access changed, the question could not
+something else was written into the question's turn, the answer is empty,
+repeats the first one or names the next update in another form, the lead or its access changed, the question could not
 be proven as delivered, or the time ran out. The first answer remains in Home.
 Do not send another final for it. To take back one result yourself, use
 `agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.

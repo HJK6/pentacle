@@ -801,5 +801,8 @@ async def test_only_the_first_threads_without_a_place_are_named(tmp_path, monkey
         monkeypatch.setattr(thread_review, "NAMED", 0)
         more = "1 more without a lane or an objective."
         assert (await command(h, "due", caller=desk))["text"].split("\n")[0] == more
+        with monkeypatch.context() as private:
+            private.setattr("thread_direct.audience", lambda *_: "operator:private")
+            assert more not in (await command(h, "due", caller=desk))["text"]
         await h.store.put(tags.STATUS_ENFORCEMENT, "off")
         assert more not in (await command(h, "due", caller=desk))["text"]

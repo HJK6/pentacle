@@ -90,7 +90,7 @@ def without_place(conn, ledger, actor):
     """One plain line for each of the first threads whose lead works without a lane or an objective."""
     from thread_organization import filing
     from thread_review_events import visible
-    from thread_status import _history
+    from thread_status import SOURCE_ERRORS, _history
 
     lines, more = {}, 0
     if not enforcement.enabled(conn):
@@ -105,7 +105,7 @@ def without_place(conn, ledger, actor):
             missing = (missing_basics(conn, identity, history, _record(conn, identity), [])
                        and reader_missing(conn, ledger, identity, actor, history))
             sequence = filing(conn, identity)["sequence"]
-        except enforcement.SOURCE_ERRORS:
+        except SOURCE_ERRORS:
             continue
         if missing and len(lines) == NAMED:
             more += 1
