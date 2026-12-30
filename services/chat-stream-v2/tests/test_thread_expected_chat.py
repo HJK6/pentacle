@@ -74,11 +74,14 @@ def inputs(h):
     return h.inputs_at(SEAT_B), h.inputs_at(SENDER)
 
 
-@pytest.mark.parametrize("change", ["none", "changed", "cleared"])
+@pytest.mark.parametrize("change", ["none", "changed", "cleared", "finished"])
 def test_only_the_registered_chat_takes_the_message(tmp_path, monkeypatch, change):
     async def journey(h):
         async with thread(h, tmp_path, monkeypatch):
-            if change != "none":
+            if change == "finished":
+                from test_thread_wake import decide
+                await decide(h, h.thread, "finish", "done", evidence="Complete")
+            elif change != "none":
                 await lead(h, SENDER if change == "changed" else None)
             sent = await send(h)
             if change == "none":

@@ -143,11 +143,12 @@ async def task(h):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cause,code", [
-    ("keep_open", "thread_kept_open"), ("until", "thread_kept_open"), ("preview", "thread_show_first"),
+    ("keep_open", "thread_kept_open"), ("tap", "thread_kept_open"),
+    ("until", "thread_kept_open"), ("preview", "thread_show_first"),
     ("review", "thread_review_busy"), ("unsent", "thread_report_pending"), ("submitting", "thread_report_pending"),
     ("message", "thread_pending_reply"), ("change", "thread_replacement_pending")])
 async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypatch, cause, code):
-    async with live(tmp_path, preview=cause == "preview") as h:
+    async with live(tmp_path, preview=cause in ("preview", "tap")) as h:
         monkeypatch.setattr("thread_start._operator", lambda ledger, auth: OPERATOR["operator_principal"])
         facts = {"busy": cause == "review", "reports": [dict(
             thread_id=h.thread, stream_id=h.source[0], asset_id="plan", revision=1, title="Plan", kind=cause)]
@@ -161,7 +162,11 @@ async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypa
         monkeypatch.setattr("thread_replace.pending", lambda conn, thread: change.get(thread))
         until = tags.timestamp(datetime.now(timezone.utc) + timedelta(hours=1))
         if cause == "keep_open":
-            await reviewed(h, h.desk, keep_open=True)
+            placed = await reviewed(h, h.desk, keep_open=True)
+            until = placed["review"]["keep_open_until"]
+            assert until
+        elif cause == "tap":
+            assert (await send(h, tap(await suggest(h), "keep_open")))["outcome"] == "held"
         elif cause == "until":
             await reviewed(h, h.desk, keep_open_until=until)
         elif cause == "preview":
@@ -173,10 +178,10 @@ async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypa
         before = await show_thread(h)
         waits = await finish(h, h.thread, h.desk)
         assert waits["wait_code"] == code and "duties" not in waits
-        if cause in ("keep_open", "preview"):
+        if cause in ("tap", "preview"):
             assert waits["retry_at"] is None  # Only the operator ends it.
         else:
-            assert waits["retry_at"] == until if cause == "until" else waits["retry_at"] < until
+            assert waits["retry_at"] == until if cause in ("keep_open", "until") else waits["retry_at"] < until
         assert (await show_thread(h))["revision"] == before["revision"] and not await items(h)
         opened = await task(h)
         assert opened["task_id"] == waits["task_id"]
@@ -190,7 +195,7 @@ async def test_a_finish_waits_only_for_these_and_then_goes_on(tmp_path, monkeypa
         assert again["task_id"] == opened["task_id"]
         assert again["text"] == lifecycle.wait_words(code, again["retry_at"]) and "thread_" not in again["text"]
         assert lifecycle.WAITS[code] in again["text"] and (again["retry_at"] or "every few minutes") in again["text"]
-        if cause in ("keep_open", "until", "preview"):
+        if cause in ("keep_open", "tap", "until", "preview"):
             # The operator's own Delete is newer than the hold.
             result = await h.ledger.request("thread.archive.v1", fields(before), OPERATOR)
             assert result["state"] == "finished"

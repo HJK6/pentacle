@@ -51,7 +51,8 @@ tagged message starts the conversation, even if you opened the thread later.
 The `thread_event` entries have fixed membership. The tag commands refuse
 them and the audit excludes them from `never_tagged`.
 
-With legacy commands, park an open thread, finish an open or parked thread, or reopen a parked or
+With legacy commands, park an open thread, finish an open or parked thread,
+or reopen a parked thread. Only the currently bound desk can reopen a
 finished thread. Parking a finished thread returns `thread_transition_invalid`.
 Titles take one nonblank line. You can rename an ordinary thread in any state. Repeating
 the current state or title adds no event. The registry uses `v2_threads` for
@@ -216,7 +217,7 @@ without sending any input. Retry an uncertain result with the same request
 ID and selection.
 
 A ready reply contains `thread_id` and `chat` with `stream_id` and
-`generation`. Reopen through the thread list and contextual `thread.show`.
+`generation`. Return to an open thread through the thread list and contextual `thread.show`.
 Mount Chat only while the returned binding matches the live session.
 The first user message follows the ordinary Chat path. Filing uses the
 generation recorded on the confirmed input to associate it and its reply
@@ -273,8 +274,8 @@ the shown `expected_revision` and `expected_lead`, which is the shown
 `{stream_id, generation}` or `null` for a thread without an agent.
 
 The daemon uses the [same finish](#finish-a-thread) as the desk, then closes
-the agent that the page showed. The history stays readable,
-and `thread.reopen` brings the thread back without its earlier agent.
+the agent that the page showed. Only the bound desk can use
+`thread.reopen` to bring the thread back without its earlier agent.
 The reply names what happened to the agent in `agent`:
 
 | Value | Meaning |
@@ -706,14 +707,15 @@ and check once a minute for missed updates. Without an explicit `true` on
 the latest reply, keep checking every five seconds.
 
 For browsing, add `view: "open_attention"` without a state. The reply
-echoes this view and includes open threads and accessible finished or
+echoes this view and includes open threads and accessible
 parked conversations with an open question or an outstanding input.
 The existing return worker reopens scheduled threads. An open promise
 alone does not put a parked conversation back in the browser. Omit the
 view for a full inventory, audit or title search. An explicit `state`
 still requests exactly that state. A filtered list cannot establish or
 revoke access to a selected thread. Use an authorized `thread.show`
-and `timeline` by original ID, including for history links. A missing or merged
+and `timeline` by original ID. In Web and mobile, a history link can’t
+open a finished thread. A missing or merged
 selection never redirects automatically. On Web, when A is combined into B,
 keep A selected and its draft separate. Remove its history and composer.
 Only show the name of B and the action to open it after fresh reads of A
@@ -723,46 +725,20 @@ invalidates the action. Undo restores the ordinary view of A.
 
 ### Closed messages in V2
 
-With V2 writes enabled, a contextual public
-`thread.show` that opted into `composite_v2` can return
-`closed_protocol: "composite_v2"` and the source revision. Keep the
-draft on the originating device. The apps show the ordinary composer
-and offer no destination. A fresh show behind an explicit Send supplies
-the revision, and the message continues its own thread through `reopen`.
-Without `closed_protocol` the draft stays on the device.
+When the current thread’s authoritative state is `finished`, Web and mobile
+close its view automatically, including a chat selected through **New thread**.
+The thread stays unreadable in both apps until the assistant reopens it.
+Unsent text stays with the thread and returns to the message box on reopening.
 
-For an explicit operator Send, use `thread.append.v2` with the source
-`thread_id`, original `request_id`, exact `input` and a `closed_decision`
-containing the source `expected_revision` and one `route`.
+Only the bound assistant can reopen a finished thread. The service rejects
+a late operator append or an operator’s direct reopen with
+`thread_transition_invalid`. Treat that response as a refusal. Do not
+retry the message or offer a destination.
 
-| Route | Additional field | Committed change |
-| --- | --- | --- |
-| `reopen` | None | Reopen and save on the source |
-| `new` | None | Open one public thread with its first message |
-| `existing` | `destination_id` | Save on the selected eligible thread |
-
-The latter two keep the source closed. No previous history or work
-changes ownership. The desk can advise via chat. Only the authenticated
-operator client submits the local draft. The daemon checks both audiences
-and commits the decision with the message. Success echoes the source
-and includes `destination_thread_id`. If the response is lost, call
-`thread.append.status.v2` with the source and `original_request_id`,
-using a fresh lookup ID. Recovery continues with writes disabled.
-A missing or malformed reply permits only a fresh status lookup.
-For repeated matching unknown results on a writable V2 client, back off
-and replay only the saved request with the identical ID, input and
-decision. A changed source revision blocks replay, and the service no
-longer takes the old frame. On the web, a lookup made after the read that
-showed the change and still unknown returns the words with Resume under
-the same request ID. Nothing is submitted by itself. A lookup made before
-that read is no proof. After
-`thread_revision_conflict` nothing was saved. The app reads the source
-again and submits the same request ID once more, without a decision if the
-thread is now open. It does this once per request and stores that with the
-request, also across a restart. A later refusal leaves the words with
-Resume, and an explicit Send then makes one append. Saved requests that
-carry `new` or `existing` keep that destination. Never send through
-V1 or the blank composer to recover a Closed submission.
+If a Send response was lost, check `thread.append.status.v2` with the
+source thread ID, the original Send ID as `original_request_id` and a
+fresh lookup ID. A missing or malformed reply permits only another
+status lookup. Never use V1 or the blank composer to recover the message.
 
 ### Lead-bound V1 messages
 
@@ -1057,7 +1033,8 @@ that would lose its lead blocks cleanup.
   Rescheduling, reopening or retiring cancels the earlier return.
 - `finish` requires `evidence`. Use `retire` for work that has been
   dropped or superseded. Parking and finishing release the lead.
-  `reopen` restores the timeline without sending a message.
+  Only the bound desk can use `reopen` on a finished thread. This restores
+  the timeline without sending a message.
 - `merge.preview` takes the source thread ID and `survivor_id`. Check
   both revisions and the references before sending `merge` with those
   IDs, `expected_revision` and `expected_survivor_revision`. Only
@@ -1384,24 +1361,41 @@ threads and Home. The thread gets one task for the desk when a lead is
 missing or stopped, its seat is lost, or the current account has a confirmed
 refusal or exhausted usage. Idle time and missing or stale usage readings do
 not establish a loss. It also gets one when its lead saves that the
-discussion is over. A fallback asks once after an hour from the latest
-accepted operator message or verified card answer, or from the opening when
-the operator never wrote there. Lead replies and work updates never move that
-deadline. Missing next steps no longer hold the question back. The task names
-them, and says when the operator has not written since the opening. A New
-Chat in which nobody has written can be finished without asking its agent.
-Outstanding replies, questions, feedback, promises, holds and uncertain input
-order or evidence still delay the quiet assessment. When a verified card
-answer of the operator is still not filed in the thread an hour after the
-latest input, the desk is told once, with no verdict or finish to offer. The
-quiet check looks again once the answer is filed. A new operator input supersedes an older discussion assessment,
-even when two messages have the same timestamp. A timer cannot close a thread.
+discussion is over.
 
-Use an open assessment to record what remains. This ends the discussion
-check and preserves independent tasks. No more timed reviews are due until
-the next operator input. When a specific promise is outstanding, include
-its owed ID as a separate word in the reason. The lead may cite a subsequent
-publication resolving that promise to request a new assessment once.
+The desk reads the current conversation, any handoff and the latest saved
+next step. Keep the thread open if someone owes a reply, decision or
+requested follow-up there, or if the operator asked to wait. Running work
+and transferable updates do not keep a discussion open. When the
+conversation is over, [finish the thread](#finish-a-thread). Work stays
+with its owner. The desk takes over outstanding replies and promised
+updates and sends progress in the main chat.
+
+The fallback checks after an hour from the latest accepted operator
+message or verified card answer. If there is none, count from opening
+or reopening. Lead replies and work updates never move the deadline.
+After an upgrade, the desk reconsiders pre-upgrade decisions once.
+A decision to keep the thread open stands until the exchange changes,
+for at most six hours. Then the assistant is asked again. A new operator
+input supersedes an older assessment even at the same timestamp.
+A timer cannot close a thread.
+
+Only after that hour can a message still marked as waiting in the agent’s
+chat reach the desk for this check. The service flags it for review.
+The desk decides whether the conversation still needs a reply.
+Delegated replies, queued public inputs, open questions, operator feedback,
+holds, requested previews and uncertain input order or evidence still
+delay the check. A transferable promise does not. The desk keeps the
+same promise ID and due time. Missing next steps appear in the task
+without delaying it. If a verified operator card answer remains unfiled
+for an hour, the desk gets a reminder without a verdict or
+finish to offer. The check resumes after filing.
+
+Use `thread place` with review kind `open` to record who owes which
+reply, decision or requested follow-up. This preserves independent tasks.
+When a specific promise is outstanding, include its owed ID as a separate word in the reason. The lead may cite
+a subsequent publication resolving that promise to request a new
+assessment once.
 
 During the ordinary desk sweep, check new or changed generated titles.
 Replace a garbled name or placeholder only when the discussion gives a
@@ -2303,8 +2297,12 @@ agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
 A place is `now` with its lead's stream, `next`, `later` or `parked`. The
 daemon refuses the call with `thread_revision_conflict` if the revision or the
 filing position has moved since the read. Each call replaces the record,
-except the keep-open flag. Set that on the operator's word with `--keep-open`
-or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
+except the keep-open flag. When the assistant sets `--keep-open`, a new
+hold ends after one hour or at the next planned `--next-check`, whichever
+comes first. Repeating the flag preserves an active hold. Only the
+operator’s own **Keep open** has no time limit. If the operator requests
+a specific time, use `--keep-open-until UTC_TIME`. Clear a hold with
+`--clear-keep-open`.
 
 An open thread with a lead needs a saved objective and a home. A lane
 filing, an accountable lane, a current point filed to a lane or work item,

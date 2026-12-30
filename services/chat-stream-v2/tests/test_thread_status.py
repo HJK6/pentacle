@@ -989,9 +989,9 @@ def test_list_revoked_attention_without_progress(tmp_path, monkeypatch):
         await prepare(h)
         identity = await opened(h, "Attention only")
         shown = await rpc(h, "thread.show", thread_id=identity)
-        finished = await rpc(h, "thread.finish", thread_id=identity, request_id="finish-attention",
-                             expected_revision=shown["revision"], reason="Operator decision", evidence="Complete")
-        assert finished["state"] == "finished"
+        parked = await rpc(h, "thread.park", thread_id=identity, request_id="park-attention",
+                           expected_revision=shown["revision"], reason="Operator decision", due_at="2099-01-01T00:00:00Z")
+        assert parked["state"] == "parked"
         h.ledger.questions_path = str(tmp_path / "proof.db")
         with closing(NotificationStore(h.ledger.questions_path)) as db:
             seed_question(db, "origin-only")
@@ -1001,7 +1001,7 @@ def test_list_revoked_attention_without_progress(tmp_path, monkeypatch):
             options = dict(overview=True, include_context=True, view="open_attention")
             before = await client.rpc("thread_ledger.thread.list", **options)
             row, = [row for row in before["threads"] if row["thread_id"] == identity]
-            assert row["waiting"] is True and row["state"] == "finished"
+            assert row["waiting"] is True and row["state"] == "parked"
             original = h.store.read_feature
             revoked = False
 

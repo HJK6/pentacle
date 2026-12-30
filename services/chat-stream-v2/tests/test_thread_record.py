@@ -558,7 +558,7 @@ def test_media_refusal_precedes_new_thread_and_closed_decision(tmp_path, monkeyp
         await decide(h, source, "finish", "close", evidence="Done")
         await enable(h)
         current = await show(h, source, append_protocol="composite_v2")
-        assert (current["closed_protocol"], current["media_protocol"]) == ("composite_v2", "thread_media_v1")
+        assert "closed_protocol" not in current and "media_protocol" not in current
         decision = dict(route="new", expected_revision=current["revision"])
         request = dict(thread_id=source, input="Caption", request_id="closed", closed_decision=decision)
         photos = [dict(key=test_send_semantics.SHA, mime="image/png")]

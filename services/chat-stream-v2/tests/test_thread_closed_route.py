@@ -17,7 +17,7 @@ APPEND = "thread_ledger.thread.append.v2"
 STATUS = "thread_ledger.thread.append.status.v2"
 
 
-@pytest.mark.parametrize("route", ["reopen", "new", "existing"])
+@pytest.mark.parametrize("route", ["new", "existing"])
 @pytest.mark.parametrize("mobile_first", [False, True])
 def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
     monkeypatch.chdir(tmp_path)
@@ -36,7 +36,7 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
                                             include_context=True, append_protocol="composite_v2")
                 await enable(h)
                 current = await selected()
-                assert current.get("closed_protocol") == "composite_v2", current
+                assert "closed_protocol" not in current
                 decision = dict(route=route, expected_revision=current["revision"])
                 if route == "existing":
                     decision["destination_id"] = target
@@ -67,8 +67,8 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
                 if route == "new":
                     assert dest not in (source, target)
                 else:
-                    assert dest == (source if route == "reopen" else target)
-                assert (await show(h, source))["state"] == ("open" if route == "reopen" else "finished")
+                    assert dest == target
+                assert (await show(h, source))["state"] == "finished"
                 if source != dest:
                     assert not (await peer.rpc(PENDING, thread_id=source))["pending"]
                 item, = (await peer.rpc(PENDING, thread_id=dest))["pending"]
@@ -95,7 +95,7 @@ def test_closed_recovery(tmp_path, monkeypatch, route, mobile_first):
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_only_a_finished_thread_offers_the_closed_send_while_v2_writes_are_on(tmp_path, monkeypatch):
+def test_a_finished_thread_never_offers_a_closed_send(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
@@ -106,7 +106,7 @@ def test_only_a_finished_thread_offers_the_closed_send_while_v2_writes_are_on(tm
         async def offer(identity):
             return (await show(h, identity, append_protocol="composite_v2")).get("closed_protocol")
 
-        assert await offer(source) == "composite_v2"
+        assert await offer(source) is None
         assert await offer(active) is None
 
     _run(tmp_path, journey, front_desk=True)
@@ -153,7 +153,7 @@ def test_competing_choices_and_audience_change(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("route", ["reopen", "new", "existing"])
+@pytest.mark.parametrize("route", ["new", "existing"])
 def test_admission_interruption_rolls_back_lifecycle(tmp_path, monkeypatch, route):
     import thread_record
 
@@ -186,33 +186,35 @@ def test_admission_interruption_rolls_back_lifecycle(tmp_path, monkeypatch, rout
     _run(tmp_path, journey, front_desk=True)
 
 
-def test_message_reopens_finished_thread_with_evolution_retired(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mobile", [False, True])
+def test_late_send_cannot_reopen_a_finished_thread(tmp_path, monkeypatch, mobile):
     monkeypatch.chdir(tmp_path)
 
     async def journey(h):
         await prepare(h)
         source = await opened(h)
         await rpc(h, "thread.finish", thread_id=source)
-        async with clients(h, tmp_path) as ((_, desktop), _):
-            async with operator(h, desktop) as writer:
-                async def selected():
-                    return await writer.rpc("thread_ledger.thread.show", thread_id=source,
-                                            include_context=True, append_protocol="composite_v2")
-                await enable(h)
-                current = await selected()
-                assert current.get("closed_protocol") == "composite_v2", current
+        await enable(h)
+        async with clients(h, tmp_path) as devices:
+            async with operator(h, devices[int(mobile)][1]) as writer:
+                current = await show(h, source)
                 decision = dict(route="reopen", expected_revision=current["revision"])
-                saved = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, closed_decision=decision)
-                assert saved.get("destination_thread_id") == source, saved
-                reopened = await selected()
-                assert reopened["state"] == "open" and "closed_protocol" not in reopened, reopened
+                for options in (dict(closed_decision=decision), {}):
+                    refused = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, **options)
+                    assert refused["type"] == APPEND + ".error" and refused["request_id"] == KEY, refused
+                    assert refused.get("thread_id", source) == source
+                    assert refused["error_code"] == "thread_transition_invalid"
+                assert (await show(h, source))["state"] == "finished"
+                status = await writer.rpc(STATUS, thread_id=source, original_request_id=KEY, request_id="find")
+                assert status["state"] == "unknown"
+                assert await h.receipts() == (0, 0)
+
+                from test_thread_registry import desk_reopen
+                await desk_reopen(h, source, "resume")
+                args = dict(thread_id=source, input=BODY, request_id="after-reopen")
+                saved = await writer.rpc(APPEND, **args)
+                assert saved["state"] == "saved" and await writer.rpc(APPEND, **args) == saved
                 page = await writer.rpc("thread_ledger.timeline", thread=source, full=True)
-                assert [row["text"] for row in page["entries"] if row.get("request_id") == KEY] == [BODY]
-                # The same request replays its receipt. A new one with the old decision is refused.
-                replay = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id=KEY, closed_decision=decision)
-                assert replay.get("dispatch_id") == saved["dispatch_id"], replay
-                late = await writer.rpc(APPEND, thread_id=source, input=BODY, request_id="late", closed_decision=decision)
-                assert late["error_code"] == "thread_revision_conflict", late
-                assert (await rpc(h, "setting.get", name="thread.evolution.writes"))["retired"] is True
+                assert [r["text"] for r in page["entries"] if r.get("request_id")] == [BODY]
 
     _run(tmp_path, journey, front_desk=True)

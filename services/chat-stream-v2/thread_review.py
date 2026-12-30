@@ -144,6 +144,7 @@ def _places(value):
 
 def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     """Only the bound desk at its current generation reaches the desk role."""
+    import thread_discussion
     from thread_status import TRANSPORT_FIELDS, _authorize_read_scope, _history
 
     if role != "desk":
@@ -172,6 +173,15 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
         until = _time(args["keep_open_until"]) if "keep_open_until" in args else None
         if type(keep_open) is not bool or until and not keep_open:
             raise ValueError(INVALID)
+        if keep_open and until is None:
+            now = datetime.now(timezone.utc)
+            # Preserve an operator hold and never extend a timed hold by repeating the request.
+            if _kept_open(prior, now):
+                until = prior["keep_open_until"]
+            else:
+                check = tags.instant(next_check) if next_check else None
+                end = now + thread_discussion.INTERVAL
+                until = tags.timestamp(check if check and now < check < end else end)
     conn.execute("INSERT OR REPLACE INTO v2_thread_reviews VALUES (?,?,?,?,?,?,?,?,?,?)",
                  (identity, registry.state(conn, identity, ledger.questions_path), args["filing_position"], next_check,
                   json.dumps(places, sort_keys=True), int(keep_open), until, actor, generation, tags.timestamp()))
@@ -179,11 +189,9 @@ def place(conn, ledger, args, role, actor, generation, *, check_only=False):
     hold = keep_open and ("keep_open" in args or "keep_open_until" in args)
     withdrawn = hold and registry.lifecycle.withdraw(conn, identity)
     if hold:
-        import thread_discussion
         thread_discussion.remember_hold(conn, ledger, identity)
         registry.lifecycle.later_word(conn, identity, ledger.questions_path)
     elif prior and prior["keep_open"] and not keep_open:
-        import thread_discussion
         thread_discussion.released(conn, identity)
     history = _history(conn, identity)[0]
     seen = points.visible(conn, ledger, identity, actor, history, strict=True)

@@ -220,7 +220,8 @@ async def test_only_a_checked_thread_leaves_something_to_save(tmp_path):
         await switch(h, tags.CLOSE_CHECK, "thr-" + "0" * 32)
         assert (await command(h, "finish", h.thread))["state"] == "finished" and not await items(h)
         revision = (await command(h, "show", h.thread))["revision"]
-        await command(h, "reopen", h.thread, request_id="again", reason="Go on", expected_revision=revision)
+        from test_thread_registry import desk_reopen
+        await desk_reopen(h, h.thread, "again", expected_revision=revision)
         await switch(h, tags.CLOSE_CHECK, h.thread)
         assert (await command(h, "finish", h.thread))["state"] == "finished" and set(await items(h)) == {"file"}
 
@@ -743,7 +744,8 @@ async def test_due_threads_are_read_from_the_record_and_message_times(tmp_path):
         assert (await reasons(2))[h.thread] == "next_check"
         await reviewed(h, desk, keep_open=True)
         await update(h, "more", [{"kind": "decision", "choice": "Newer", "source": source}])
-        assert h.thread not in await reasons(100)
+        assert h.thread not in await reasons(0)
+        assert (await reasons(100))[h.thread] == "changed"
 
         # Without proven coverage the state is unknown, never quiet.
         await reviewed(h, desk, keep_open=False)

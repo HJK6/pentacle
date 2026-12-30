@@ -21,8 +21,9 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Automatic handover from the main chat is still in testing and is off by default. Use [New thread](docs/thread-ledger.md#start-one-yourself) to start a discussion.
 - Look in the thread for updates posted by its lead. Standalone posts appear in the thread’s chat or, if it has none, its history. This also applies when automatic handover is off.
-- Your assistant can answer if an agent stops. [Closing a thread](docs/thread-ledger.md#finish-a-discussion) passes unfinished work to the assistant. Without one, settle it first. A new message cancels a pending close. Silence alone never closes a thread.
-- Your assistant can review a quiet chat an hour after your last message or verified card answer. If you’ve never written there, the hour starts when the chat opens or reopens. A missing next step is flagged for review. If a verified card answer still needs filing, the assistant gets a reminder and the check waits.
+- Your assistant can answer if an agent stops. [Closing a thread](docs/thread-ledger.md#finish-a-discussion) passes outstanding replies and promised updates to the assistant. Without an assistant, settle these first. Work stays assigned. A new message cancels a pending close.
+- Your assistant closes a thread when the conversation is over, even if work continues. After closure, look in the main chat for progress. The thread stays open for a reply, decision or requested follow-up due there, or if you ask the assistant to wait. After an hour without input from you, your assistant can check the conversation even if a message in the agent’s chat is still marked as waiting. A timer alone can’t close the thread.
+- When a thread finishes, it leaves the open list and its view closes automatically on Web and mobile. You can’t read it or send messages until your assistant reopens it. Your unsent text stays with the thread and returns to the message box when it reopens.
 - Repeat any request to close a thread made before the update. Reconnect your phone once for closure notices. [Status reminders](docs/thread-ledger.md#save-the-objective-and-checks) and closure notices default to on. Saved choices still apply.
 - Repeated messages get separate confirmations. In older chats, a repeated short message can look unconfirmed even after it arrives.
 - [Plan cards](docs/typed_question_cards.md#plans) are on by default. A changed plan gets a new question. [Cursor](docs/cursor_provider.md) is optional and off by default. It shows turn notices and the plan when available.
@@ -32,13 +33,15 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Atlas shows progress as soon as work starts. New visible Claude and Codex chats remind agents to claim work before editing code. `pentacle doctor` flags unclear assignments.
 - For [work completed](docs/web_work_lanes.md#start-and-complete-work) on or after 2026-12-31, verify each check or waive it with a reason. Open checks on earlier work get a warning. `PENTACLE_COMPLETION_CHECKS=off` restores warnings.
 - Check [scheduled tasks and assistant defaults](docs/assistant.md#service-defaults). The daemon installer adds a local health check on macOS and Linux. Saved settings still apply.
+- On your phone, a quiet thread can show a saved recap and the next step, if available. Your own messages show their formatting as soon as you open a saved chat. Code you send no longer leaves extra space below it. The app also uses clearer labels for copying messages and sharing files.
+- If a thread changes agents while you’re reading earlier replies, Web keeps the same reply in view when it can match it in the thread history.
 - Every browser signed in to local Web can use Threads. [Unpairing](https://github.com/HJK6/pentacle-web#updating-a-previously-paired-browser) clears the old draft binding and leaves access in place.
 - Clients must sign in with `hello` to receive updates. The apps already do. Updates stop at sign-out. Idle connections close after a minute without sign-in.
 - Use `agent-orch prompt ask` for questions. `agent-orch notify` rejects answer buttons. `agent-orch triage scan-publish --dry-run` lists pending decisions without publishing them.
 
 On Web, wait for a send to finish before typing again. The next message
-can repeat the first words if you type too soon. A refused message returns
-to the draft box. Copy it before leaving the thread. If the agent changes
+can repeat the first words if you type too soon. In an open thread, a refused
+message returns to the draft box. Copy it before leaving the thread. If the agent changes
 while you’re away, a reload can clear that draft.
 
 ## 2026-12-28

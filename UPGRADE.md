@@ -47,7 +47,12 @@ The update keeps a saved routing choice, including `on`, `off` and
 
 - **Threads.** Check any discussion that was waiting to close. If you still
   want to finish it, ask again or confirm **Delete** on the current thread.
-  A request from before this update can’t close it. See [what stays open](docs/thread-ledger.md#finish-a-discussion).
+  A request from before this update can’t close it.
+  When a thread finishes, Web and mobile close its view automatically. You
+  can’t read it or send messages until your assistant reopens it. Your
+  unsent text stays with the thread and returns to the message box when it
+  reopens.
+  See [what stays open](docs/thread-ledger.md#finish-a-discussion).
 - **Assistant.** Review the [service defaults](docs/assistant.md#service-defaults).
   Look in the thread for posts from its lead, even with automatic handover off.
 - **Thread settings.** `thread.status.enforcement.enabled` and `thread.close.notice`
@@ -60,7 +65,9 @@ The update keeps a saved routing choice, including `on`, `off` and
   to `on`. It keeps your saved choice. If you haven’t set a preference,
   [rolling review](docs/reference/thread-ledger.md#rolling-review-cutover)
   starts automatically once the desk is bound and the other requirements
-  are met. Chats you’ve never written in can now come up for review too.
+  are met. After the upgrade, your assistant takes one more look at
+  threads it previously decided to keep open. Work can continue after
+  the discussion ends. Look for progress in the main chat.
   Before closing a thread by hand, check for unfiled card answers. If no
   check is pending, the assistant can still close it with an answer unfiled.
 - **Atlas.** Open a work item and compare its stage, remaining hours and
@@ -242,7 +249,7 @@ open SQLite stores; backup verifies copies only after both processes stop.
    descriptor, set `PENTACLE_WEB_DESCRIPTOR` for step 9.
 
 9. Verify. Sign in, compare the served `build_commit` at `/api/health`
-   with the new `releases/web.commit` and reopen an earlier conversation.
+   with the new `releases/web.commit` and return to an earlier conversation that’s still open.
    Confirm a new reply. Doctor must exit 0 with `live.reply` passing.
 
    Open **Threads** with the owner’s login. Local Web needs no pairing
@@ -290,7 +297,7 @@ files in place and stops for review if a shared file changed.
 If you moved the original profile to a backup, set the new file aside and
 restore the original file at its exact path **before restarting Web**.
 Use the original `start-web.sh` and `start-daemon.sh` unchanged, with
-the same browser profile. Verify sign-in and reopen the conversation
+the same browser profile. Verify sign-in and return to the open conversation
 and run step 9 if that release has Doctor. Otherwise, send a short message
 and check the reply. The return block skips release selection and ancestry
 checks and keeps the plan and its copies.

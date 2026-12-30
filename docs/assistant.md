@@ -174,11 +174,15 @@ choice for one of these features takes precedence.
   stays off. [Rolling review](reference/thread-ledger.md#rolling-review-cutover)
   starts automatically when the desk is bound and the other requirements
   are met, unless you saved a different choice.
-- Your assistant can [review a quiet chat](thread-ledger.md#finish-a-discussion)
-  even if you’ve never written there. In that case the review can start
-  an hour after the chat opens or reopens. Your assistant decides whether
-  to close it. If a verified card answer still needs filing after that
-  hour, the assistant gets one reminder for the same set of answers.
+- Your assistant [closes a thread](thread-ledger.md#finish-a-discussion)
+  when the conversation ends and sends further progress to the main chat.
+  Only your assistant can reopen a finished thread.
+  It keeps the thread open for a reply, decision or requested follow-up
+  due there, or if you ask it to wait. After an hour of quiet, it can
+  check the conversation even if you’ve never written there or a message
+  in the agent’s chat is still marked as waiting. If a verified card
+  answer remains unfiled for an hour,
+  the assistant gets one reminder for the same set of answers.
   A change to that list can trigger another reminder. The check resumes
   after filing.
 - [Fleet checks](../services/chat-stream-v2/deploy/fleet-checks.md) start when a desk is bound. To stop them, run `agent-orch heartbeat check-remove fleet`.

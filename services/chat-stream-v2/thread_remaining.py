@@ -170,12 +170,22 @@ def paused(conn, ledger, identity, *, placement=False):
             or _snooze(conn, ledger, identity, None) is not None)
 
 
+def reviewable(conn, identity, said, now):
+    """After a quiet hour the desk judges the conversation behind these marks."""
+    import thread_discussion
+    import thread_native
+
+    if not said or said + thread_discussion.INTERVAL > now:
+        return ()
+    return thread_native.filed_waiting(conn, thread_registry.thread_source_ids(conn, identity)).keys()
+
+
 def settled(conn, ledger, identity, actor, now, row):
     """Return the operator input key when the desk should assess this discussion.
     Otherwise (None, the next time to look). A source that cannot be read never means that nothing is left."""
     import thread_discussion
     from thread_lifecycle import check_close
-    from thread_promises import guard_close
+    from home_results import guard_close
     from thread_review_events import obligations
 
     again = now + timedelta(minutes=5)
@@ -187,40 +197,53 @@ def settled(conn, ledger, identity, actor, now, row):
         if not key:
             return None, again
         early = row and row["early_input"] and json.loads(row["early_input"]) == key
-        if not early and thread_discussion.judged(row, said, key):
-            return None, now + thread_discussion.INTERVAL
+        if not early and thread_discussion.judged(row, key):
+            expires = tags.instant(json.loads(row["judgment"])["at"]) + timedelta(hours=6)
+            if now < expires:
+                return None, min(now + thread_discussion.INTERVAL, expires)
         if not early and said + thread_discussion.INTERVAL > now:
             return None, said + thread_discussion.INTERVAL
-        lead = thread_leads.current_lead(conn, identity)
-        if lead and working(ledger, lead["stream_id"]):
-            return None, again
+        # A busy worker can continue after finish. Only outstanding conversation
+        # blocks review. The finish transfers dated promises to the desk.
         thread_discussion.require_admission(conn, identity)
-        left = obligations(conn, ledger, identity, actor)
+        marks = reviewable(conn, identity, said, now)
+        left = obligations(conn, ledger, identity, actor, marks=marks)
         # A point without a place is no open discussion. The desk takes it over with the finish.
         # A missing next step does not hold the question back. The task names it.
         if (any(left[name] for name in ("messages", "delegated", "questions", "hold"))
                 or row and (row["feedback"] or row["question_needed"] or row["show_first"])):
             return None, again
-        check_close(conn, identity, ledger.questions_path, None)
+        check_close(conn, identity, ledger.questions_path, None, marks=marks)
         guard_close(conn, ledger.composite_stream, identity)
     except status.SOURCE_ERRORS:
         return None, again
     return key, None
 
 
-def unconfirmed(conn, ledger, identity):
+def excerpt(text):
+    line = " ".join(text.split())
+    return json.dumps(line if len(line) <= 280 else line[:135] + " … " + line[-140:], ensure_ascii=False)
+
+
+def unconfirmed(conn, ledger, identity, *, context=False):
     """What the desk is told it cannot rely on, read as things stand when its task is shown."""
     from thread_review_events import binding
 
     try:
         actor = binding(conn, ledger)[0]
-        missing, waiting = _scan(conn, ledger, identity, actor, status._history(conn, identity)[0], strict=True)
+        history = status._history(conn, identity)[0]
+        missing, waiting = _scan(conn, ledger, identity, actor, history, strict=True)
+        progress = status._fold(history)[-1] if context else None
     except status.SOURCE_ERRORS:
         return ["What remains there could not be confirmed."]
     words = ["An answer of the operator still waits to reach its agent."] if waiting else []
     if missing:
         s = "" if len(missing) == 1 else "s"
         words.insert(0, f"Its agent has not saved what remains after {len(missing)} decision{s} or answer{s} of the operator.")
+    if progress and progress.get("next"):
+        words.append(f"Saved next step: {excerpt(progress['next'])}. Owner: {excerpt(progress['owner'])}.")
+    elif progress and progress.get("outcome"):
+        words.append(f"Saved outcome: {excerpt(progress['outcome'])}.")
     return words
 
 
