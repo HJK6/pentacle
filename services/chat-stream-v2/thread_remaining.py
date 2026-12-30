@@ -175,7 +175,7 @@ def settled(conn, ledger, identity, actor, now, row):
     Otherwise (None, the next time to look). A source that cannot be read never means that nothing is left."""
     import thread_discussion
     from thread_lifecycle import check_close
-    from thread_promises import guard_close
+    from home_results import guard_close
     from thread_review_events import obligations
 
     again = now + timedelta(minutes=5)
@@ -187,13 +187,12 @@ def settled(conn, ledger, identity, actor, now, row):
         if not key:
             return None, again
         early = row and row["early_input"] and json.loads(row["early_input"]) == key
-        if not early and thread_discussion.judged(row, said, key):
+        if not early and thread_discussion.judged(row, key):
             return None, now + thread_discussion.INTERVAL
         if not early and said + thread_discussion.INTERVAL > now:
             return None, said + thread_discussion.INTERVAL
-        lead = thread_leads.current_lead(conn, identity)
-        if lead and working(ledger, lead["stream_id"]):
-            return None, again
+        # A busy worker can continue after finish. Only outstanding conversation
+        # blocks review. The finish transfers dated promises to the desk.
         thread_discussion.require_admission(conn, identity)
         left = obligations(conn, ledger, identity, actor)
         # A point without a place is no open discussion. The desk takes it over with the finish.

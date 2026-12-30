@@ -580,8 +580,8 @@ async def test_new_words_end_the_conclusion_and_the_desk_is_asked_once(tmp_path,
         said = tags.instant((await decide(h))["happened_at"])
         late = said + QUIET + timedelta(minutes=1)
         assert await look(h, monkeypatch, late) == ["done"] and await look(h, monkeypatch, late) == ["done"]
-        # The desk lets the agent go on. The same words are not judged again.
-        await h.store.submit(lambda conn: (staffing._end(conn, h.thread, "ready"), conn.commit()))
+        # A current discussion decision, unlike a legacy staffing receipt, settles these words.
+        await reviewed(h, h.desk, review={"kind": "open", "reason": "The operator is comparing the layouts."})
         for hours in (4, 8, 24):
             assert not await look(h, monkeypatch, said + timedelta(hours=hours))
         # The agent says that the discussion is over, and then the operator writes again.
@@ -861,7 +861,7 @@ async def test_admission_in_flight_blocks_quiet_check_delivery_and_judgment(tmp_
 
 
 @pytest.mark.asyncio
-async def test_upgrade_rechecks_old_deadlines_and_preserves_legacy_judgment(tmp_path, monkeypatch):
+async def test_upgrade_rechecks_old_deadlines_and_legacy_judgment(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         said = tags.instant((await decide(h))["happened_at"])
 
@@ -876,11 +876,11 @@ async def test_upgrade_rechecks_old_deadlines_and_preserves_legacy_judgment(tmp_
         assert await look(h, monkeypatch, said + QUIET) == ["done"]
         await h.store.submit(lambda c: (staffing._end(c, h.thread, "ready"), c.commit()))
         await h.store.submit(upgrade)
-        assert not await look(h, monkeypatch, said + 4 * QUIET)
+        assert await look(h, monkeypatch, said + 4 * QUIET) == ["done"]
 
 
 @pytest.mark.asyncio
-async def test_ten_active_builds_get_one_discussion_check_each(tmp_path, monkeypatch):
+async def test_active_builds_and_legacy_wait_get_one_discussion_check_each(tmp_path, monkeypatch):
     from test_thread_lead_moves import seat
     from test_thread_status import update
     from test_thread_status_enforcement import provider_event
@@ -923,16 +923,17 @@ async def test_ten_active_builds_get_one_discussion_check_each(tmp_path, monkeyp
 
         await look(h, monkeypatch, threads[0][1] + QUIET - timedelta(seconds=1))
         assert await count() == (set(), 0)
+        expected = {t for t, _ in threads} - {threads[10][0]}  # Only the explicit hold remains.
         for offset in (0, 1):
             await look(h, monkeypatch, threads[-1][1] + QUIET + timedelta(seconds=offset))
-            assert await count() == ({t for t, _ in threads[:10]}, 10)
-        for t, _ in threads[:10]:
+            assert await count() == (expected, 11)
+        for t in sorted(expected):
             await reviewed(h, h.desk, identity=t, review=dict(kind="open", reason="Waiting for feedback."))
         assert h.store.stop()
         h.store.start()
         await h.ledger.initialize()
         await look(h, monkeypatch, threads[-1][1] + 6 * QUIET)
-        assert await count() == (set(), 10)
+        assert await count() == (set(), 11)
 
 
 @pytest.mark.asyncio
@@ -1136,7 +1137,7 @@ async def test_late_progress_does_not_cover_a_new_decision(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_legacy_judgment_survives_unrelated_staffing(tmp_path, monkeypatch):
+async def test_legacy_judgment_is_rechecked_after_unrelated_staffing(tmp_path, monkeypatch):
     async with live(tmp_path, preview=False) as h:
         said = tags.instant((await decide(h))["happened_at"])
         assert await look(h, monkeypatch, said + QUIET) == ["done"]
@@ -1147,7 +1148,7 @@ async def test_legacy_judgment_survives_unrelated_staffing(tmp_path, monkeypatch
                 staffing.require_task(conn, h.thread, staffing.LOSS)
                 staffing._end(conn, h.thread, "recovered")
         await h.store.submit(replace)
-        assert not await look(h, monkeypatch, said + 3 * QUIET)
+        assert await look(h, monkeypatch, said + 3 * QUIET) == ["done"]
 
 
 def test_replacement_readiness_cannot_judge_the_discussion(tmp_path, monkeypatch):
@@ -1394,3 +1395,119 @@ def test_ordinary_limit_rechecks_the_active_lead(tmp_path, monkeypatch, proof):
             assert len(await world.told()) == 2
 
     case(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ordinary", "working", "promise", "upgrade"])
+async def test_first_review_finishes_discussion_while_work_continues(tmp_path, monkeypatch, case):
+    from test_thread_lead_moves import auth
+    from test_thread_post_wire import mode
+
+    monkeypatch.setenv("PENTACLE_THREAD_PROMISES_ENABLED", "1")
+    monkeypatch.setattr("thread_promises.ready", lambda *args: True)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        if case == "working":
+            monkeypatch.setattr("thread_remaining.working", lambda *args: True)
+        if case == "promise":
+            await mode(h, "reply")
+            promised = await command(h, "post", h.thread, caller=auth(h.source), key="build", message="I will report.",
+                                     owes="Send progress", owes_due="+2h")
+        if case == "upgrade":
+            assert await look(h, monkeypatch, said + QUIET) == ["done"]
+            await reviewed(h, h.desk, review={"kind": "open", "reason": "Tests are running."})
+            def old(conn):
+                with conn:
+                    job = events.job(conn, h.thread)
+                    record = json.loads(job["judgment"])
+                    previous = {field: record[field] for field in ("input", "at", "reason", "owed")}
+                    conn.execute("UPDATE v2_thread_review_jobs SET judgment=?,task_due_at=? WHERE thread_id=?",
+                                 (json.dumps(previous), tags.timestamp(said + 3 * QUIET), h.thread))
+                    staffing.initialize(conn)
+            await h.store.submit(old)
+        assert await look(h, monkeypatch, said + QUIET) == ["done"]
+        text = (await asked(h, monkeypatch))[h.thread]
+        assert "Finish the thread when the conversation is over" in text
+        assert "main chat" in text and "who owes" in text
+        seen = await command(h, "show", h.thread)
+        result = await command(h, "finish", h.thread, caller=h.desk, reason="Decision made", request_id="finish",
+                               expected_revision=seen["revision"])
+        assert result["state"] == "finished"
+        if case == "promise":
+            row = await h.store.submit(lambda c: c.execute("""SELECT o.state,o.due_at,p.thread_id FROM v2_assistant_owed o
+                LEFT JOIN v2_promise_threads p USING(owed_id) WHERE o.owed_id=?""", (promised["owed_id"],)).fetchone())
+            assert row["state"] == "open" and row["due_at"] == promised["next_check_in"]
+            assert row["thread_id"] != h.thread
+
+
+@pytest.mark.asyncio
+async def test_filing_notice_does_not_need_chat_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        await consumed(h, "waiting")
+        def unavailable(*args, **kwargs):
+            raise ValueError("thread_ledger_source_unavailable")
+        with monkeypatch.context() as reader:
+            reader.setattr("thread_remaining._activity_rows", unavailable)
+            reader.setattr(staffing, "time", lambda: (said + 2 * QUIET).timestamp())
+            await h.store.submit(lambda c: next(staffing.Scan(c, h.ledger)._filing(h.thread, None), None))
+        causes, notices_sent = await delivered(h, monkeypatch, said + 2 * QUIET)
+        assert causes == ["filing"]
+        assert len(notices_sent) == 1 and "waiting" in notices_sent[0]["body"]
+
+
+@pytest.mark.asyncio
+async def test_card_check_skips_unrelated_questions(tmp_path, monkeypatch):
+    from contextlib import closing, contextmanager
+    import sqlite3
+    import thread_discussion
+
+    async with live(tmp_path, preview=False) as h:
+        await consumed(h, "both")
+        await consumed(h, "tagged")
+        with closing(sqlite3.connect(h.ledger.questions_path)) as db, db:
+            db.execute("UPDATE agent_questions SET origin_thread_id=NULL WHERE question_id='tagged'")
+            db.executemany("""INSERT INTO agent_questions(question_id,schema_version,state,envelope,origin_thread_id)
+                VALUES (?,1,?,'{}','unrelated')""",
+                ((str(i), ("open", "answered", "consumed")[i % 3]) for i in range(10000)))
+            db.executemany("""INSERT INTO agent_questions(question_id,schema_version,state,envelope,origin_thread_id)
+                VALUES (?,1,?,'{}',?)""", [(state, state, h.thread) for state in ("open", "answered", "consumed")])
+        reads = []
+        original = tags.open_questions
+
+        @contextmanager
+        def measured(path):
+            with original(path) as reader:
+                reader.set_progress_handler(lambda: reads.append(1), 100)
+                yield reader
+
+        monkeypatch.setattr(tags, "open_questions", measured)
+        ids = await h.store.submit(lambda c: sorted(
+            card["question_id"] for card in thread_discussion.cards(c, h.ledger, h.thread)))
+        assert ids == ["answered", "both", "consumed", "open", "tagged"]
+        assert len(reads) < 100  # Even a single full pass over unrelated cards would exceed this.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_filed_answer_on_either_side_of_a_merge(tmp_path, monkeypatch, reverse):
+    from test_thread_review import merge
+    import thread_discussion
+
+    async with live(tmp_path, preview=False) as h:
+        origin = h.thread
+        other = (await command(h, "open", caller=h.desk, title="Other"))["thread_id"]
+        await consumed(h, "choice")
+        await h.ledger.request("tag.add", {"subject": "answer:choice", "tag": "thread:" + origin}, OPERATOR)
+        for thread in (origin, other):
+            await reviewed(h, h.desk, identity=thread)
+        source, survivor = (other, origin) if reverse else (origin, other)
+        await merge(h, OPERATOR, source, survivor)
+        now = datetime.now(timezone.utc) + 2 * QUIET
+        def check(conn):
+            actor = bound(conn, h.ledger.composite)[0]
+            assert thread_discussion.unfiled(conn, h.ledger, survivor, actor, now) == []
+            _, key = thread_discussion.clock(conn, h.ledger, survivor, actor)
+            assert key[:3] == ["answer", "", "choice"]
+        await h.store.submit(check)

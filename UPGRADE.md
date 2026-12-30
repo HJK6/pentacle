@@ -60,7 +60,9 @@ The update keeps a saved routing choice, including `on`, `off` and
   to `on`. It keeps your saved choice. If you haven’t set a preference,
   [rolling review](docs/reference/thread-ledger.md#rolling-review-cutover)
   starts automatically once the desk is bound and the other requirements
-  are met. Chats you’ve never written in can now come up for review too.
+  are met. After the upgrade, your assistant takes one more look at
+  threads it previously decided to keep open. Work can continue after
+  the discussion ends. Look for progress in the main chat.
   Before closing a thread by hand, check for unfiled card answers. If no
   check is pending, the assistant can still close it with an answer unfiled.
 - **Atlas.** Open a work item and compare its stage, remaining hours and

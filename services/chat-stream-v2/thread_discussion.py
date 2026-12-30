@@ -26,9 +26,17 @@ def cards(conn, ledger, identity):
         AND target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) AND retired_at IS NULL""",
         (json.dumps(list(sources)),))}
     with tags.open_questions(ledger.questions_path) as db:
-        for row in db.execute("""SELECT * FROM agent_questions
-                WHERE origin_thread_id IN (SELECT value FROM json_each(?))
-                OR question_id IN (SELECT value FROM json_each(?))""", (json.dumps(list(origins)), json.dumps(list(tagged)))):
+        # Match the two partial origin indexes. A card may also be tagged here,
+        # so return it once even when both lookups find it.
+        for row in db.execute("""SELECT * FROM agent_questions INDEXED BY idx_pending_thread_questions
+                WHERE state IN ('open','answered') AND origin_thread_id IS NOT NULL
+                AND origin_thread_id IN (SELECT value FROM json_each(:origins))
+                UNION SELECT * FROM agent_questions INDEXED BY idx_consumed_report_card
+                WHERE state='consumed' AND origin_thread_id IS NOT NULL
+                AND origin_thread_id IN (SELECT value FROM json_each(:origins))
+                UNION SELECT * FROM agent_questions
+                WHERE question_id IN (SELECT value FROM json_each(:tagged))""",
+                {"origins": json.dumps(list(origins)), "tagged": json.dumps(list(tagged))}):
             origin, key = row["origin_thread_id"], row["question_id"]
             if origin and mapping.get((origin, "question:" + key), origin) not in sources:
                 continue
@@ -40,6 +48,17 @@ def answers(conn, ledger, identity):
         entry = tags.answer_entry(row)
         if entry and entry.author == "operator" and entry.verified_answer:
             yield row["question_id"]
+
+
+def _filed_answer(conn, ledger, identity, actor, sources, key):
+    """An answer can stay filed on its original thread after a merge."""
+    from thread_ledger import _entry_out
+
+    row = conn.execute("""SELECT e.* FROM v2_thread_tags t JOIN v2_thread_entries e
+        USING(subject_kind,subject_stream,subject_id)
+        WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?)) AND t.retired_at IS NULL
+        AND t.subject_kind='answer' AND t.subject_stream='' AND t.subject_id=?""", (sources, key)).fetchone()
+    return row and status._resolve_row(conn, ledger, identity, actor, _entry_out(row), strict=True)
 
 
 def ordered(conn, ledger, identity, actor, *, check_filing=True):
@@ -64,7 +83,14 @@ def ordered(conn, ledger, identity, actor, *, check_filing=True):
         key = [*(row[name] for name in status.SOURCE_FIELDS), *place]
         groups.setdefault(place[0], []).append((at, key))
     if admitted:
-        raise ValueError("thread_revision_conflict")
+        from thread_registry import thread_source_ids
+        sources = json.dumps(thread_source_ids(conn, identity))
+        for key in admitted:
+            filed = _filed_answer(conn, ledger, identity, actor, sources, key)
+            if not filed:
+                raise ValueError("thread_revision_conflict")
+            at = tags.instant(filed["happened_at"])
+            groups.setdefault("answers", []).append((at, ["answer", "", key, "answers", tags.timestamp(at)]))
     for group in groups.values():
         group.sort(key=lambda item: item[1][-1], reverse=True)
     return groups
@@ -74,9 +100,9 @@ def latest(conn, ledger, identity, actor):
     return newest(ordered(conn, ledger, identity, actor))
 
 
-def clock(conn, ledger, identity, actor, groups=None):
+def clock(conn, ledger, identity, actor):
     """The latest operator input, or the last opening of a thread the operator never wrote in."""
-    said, key = latest(conn, ledger, identity, actor) if groups is None else newest(groups)
+    said, key = latest(conn, ledger, identity, actor)
     if key:
         return said, key
     row = conn.execute("""SELECT sequence,created_at FROM v2_thread_events WHERE thread_id=?
@@ -88,16 +114,23 @@ def clock(conn, ledger, identity, actor, groups=None):
 
 def unfiled(conn, ledger, identity, actor, now):
     """Verified operator answers the thread has yet to file, once an hour passed after them. None when in doubt."""
+    from thread_registry import thread_source_ids
+
+    # Look up only the card's own filed entry. The preliminary reader may lack
+    # archived chat history, which says nothing about whether a card was filed.
     try:
-        waiting = set(answers(conn, ledger, identity))
-        groups = waiting and ordered(conn, ledger, identity, actor, check_filing=False)
-        waiting -= {key[2] for _, key in (groups or {}).get("answers", [])}
-        if waiting:
-            last = max(clock(conn, ledger, identity, actor, groups)[0], *(tags.instant(row["answered_at"])
-                       for row in cards(conn, ledger, identity) if row["question_id"] in waiting))
+        sources = json.dumps(thread_source_ids(conn, identity))
+        waiting = []
+        for card in cards(conn, ledger, identity):
+            entry = tags.answer_entry(card)
+            if (not entry or entry.author != "operator" or not entry.verified_answer
+                    or tags.instant(entry.happened_at) + INTERVAL > now):
+                continue
+            if not _filed_answer(conn, ledger, identity, actor, sources, card["question_id"]):
+                waiting.append(card["question_id"])
+        return sorted(waiting)
     except status.SOURCE_ERRORS:
         return None
-    return sorted(waiting) if waiting and last + INTERVAL <= now else []
 
 
 def newest(groups):
@@ -162,19 +195,10 @@ def require_admission(conn, identity):
         raise ValueError("thread_revision_conflict")
 
 
-def judged(row, at, key):
-    if not row:
-        return False
-    if row["judgment"]:
-        saved = json.loads(row["judgment"])
-        if "legacy_at" in saved:
-            return at <= tags.instant(saved["legacy_at"])
-        return saved["input"] == key
-    prior = json.loads(row["task_end"] or "{}")
-    if prior.get("staffing_only") or prior.get("kind") not in ("ready", "reviewed"):
-        return False
-    # Legacy decisions did not store a key. Never wake the desk for old or tied input on upgrade.
-    return prior["input"] == key if "input" in prior else at <= tags.instant(prior["at"])
+def judged(row, key):
+    """Only an assessment made under the discussion-only rule settles this input."""
+    saved = json.loads(row["judgment"] or "{}") if row else {}
+    return saved.get("discussion_only") and saved["input"] == key
 
 
 def decision(conn, identity, key, reason):
@@ -193,7 +217,7 @@ def decision(conn, identity, key, reason):
     owed = [row[0] for row in conn.execute("""SELECT p.owed_id FROM v2_promise_threads p
         JOIN v2_assistant_owed o USING(owed_id) WHERE p.thread_id=? AND o.state='open'""", (identity,))
         if row[0] in named]
-    saved = dict(input=key, reason=reason, owed=owed, at=tags.timestamp())
+    saved = dict(input=key, reason=reason, owed=owed, at=tags.timestamp(), discussion_only=True)
     conn.execute("UPDATE v2_thread_review_jobs SET judgment=?,early_input=NULL WHERE thread_id=?",
                  (json.dumps(saved), identity))
     _drop(conn, task, DONE, kind="reviewed", input=key, reason=reason)
@@ -203,7 +227,7 @@ def completion(conn, ledger, identity, actor, source):
     from thread_review_events import job
     from thread_staffing import DONE, require_task
 
-    at, key = latest(conn, ledger, identity, actor)
+    _, key = latest(conn, ledger, identity, actor)
     if not key:
         return
     require_admission(conn, identity)
@@ -211,7 +235,7 @@ def completion(conn, ledger, identity, actor, source):
     subject = list(status._source_identity(source))
     if subject[0] != "publication" and subject != key[:3]:
         raise ValueError("thread_revision_conflict")
-    if judged(row, at, key):
+    if judged(row, key):
         decision = json.loads(row["judgment"] or "{}")
         if not decision.get("owed") or subject[0] != "publication":
             return
