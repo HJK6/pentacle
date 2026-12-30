@@ -69,6 +69,20 @@ def retained_lead(conn, thread_id):
     return _binding(row) if row else None
 
 
+def last_lead(conn, thread_id):
+    """Who led a reopened thread until it was finished. None as soon as anybody was set or cleared since."""
+    row = conn.execute(f"""SELECT b.sequence FROM v2_thread_events b
+        LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
+        WHERE b.thread_id=:thread AND b.operation='finished' AND b.sequence=(SELECT max(b.sequence) FROM v2_thread_events b
+            LEFT JOIN v2_thread_lifecycle_events d USING(sequence) WHERE b.thread_id=:thread AND {BINDING_DECISION})
+        AND (SELECT operation FROM v2_thread_events WHERE thread_id=:thread
+            AND operation IN ({STATE_EVENTS}) ORDER BY sequence DESC LIMIT 1)='reopened'""", dict(thread=thread_id)).fetchone()
+    lead = row and conn.execute("""SELECT lead_stream_id,lead_generation FROM v2_thread_events e
+        JOIN v2_thread_lead_events l USING(sequence) WHERE e.thread_id=? AND e.sequence<? ORDER BY e.sequence DESC LIMIT 1""",
+        (thread_id, row[0])).fetchone()
+    return _binding(lead) if lead and lead["lead_stream_id"] else None
+
+
 def terms(conn, thread_ids):
     """Each time an agent led one of these threads: the agent, from when, and until when if another decision followed.
 
@@ -233,6 +247,14 @@ def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, acto
     from thread_home_route import follow_lead
     follow_lead(conn, thread_id, stream_id, generation)
     return sequence
+
+
+def write_lead_return(conn, thread_id, lead, actor, actor_generation):
+    """The record that a change of agent starts from. This agent is gone and gets nothing, so it needs no right to lead."""
+    from store_work_lanes import sync_accountable_staffing_conn
+
+    sequence = _write(conn, thread_id, "lead_set", lead["stream_id"], lead["generation"], None, actor, actor_generation)
+    sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation)
 
 
 def write_lead_clear(conn, thread_id, previous, actor, actor_generation):

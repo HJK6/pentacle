@@ -1484,7 +1484,8 @@ lead can do the same for its own thread, for example when its context is full.
 This is the only way: `spawn --handoff` of a thread's lead is refused with
 `thread_replace_required`, and a handoff of it that was scheduled runs this
 command instead. The current agent keeps the thread until the new one has
-confirmed.
+confirmed. In a reopened thread the new agent follows the one that led it
+until it was finished, once that one is closed.
 
 ```sh
 agent-orch thread-ledger thread replace <thread-id> --request-id <key> --model <model>

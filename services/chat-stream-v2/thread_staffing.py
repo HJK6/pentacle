@@ -347,7 +347,8 @@ def _unwritten(conn, thread, key):
 def _new_agent(scan, task):
     """How the thread gets another agent now. The model stays as it was ordered."""
     conn, thread, ledger = scan.conn, task["thread_id"], "agent-orch thread-ledger thread"
-    lead, change = thread_leads.current_lead(conn, thread), thread_replace.pending(conn, thread)
+    lead = thread_leads.current_lead(conn, thread) or thread_leads.last_lead(conn, thread)
+    change = thread_replace.pending(conn, thread)
     if change and change["state"] != "recovery":
         return ["A new agent is on its way."]
     stop = lead and agent_stop.current(conn, lead["stream_id"])

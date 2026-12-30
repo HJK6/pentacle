@@ -267,6 +267,8 @@ def _choice(conn, ledger, args):
     if shown["state"] != "open" or shown["canonical_thread_id"] != identity or shown["merged_into"] is not None:
         raise ValueError("thread_transition_invalid")
     source = thread_leads.current_lead(conn, identity)
+    if not source and (last := thread_leads.last_lead(conn, identity)) and thread_leads.gone(conn, last):
+        source = last  # A reopened thread goes on from the agent that its finish closed.
     if not source or args.get("expected_lead", source) != source:
         raise ValueError(STALE)
     seat = _session_conn(conn, source["stream_id"])
@@ -298,6 +300,8 @@ def _admit(conn, ledger, args, auth, key, digest):
             raise ValueError("thread_replacement_unavailable")  # The operator and the desk replace a dead agent.
     elif not thread_leads.gone(conn, source) and _unchanged(seat, target):
         raise ValueError("thread_replacement_unchanged")
+    if not thread_leads.current_lead(conn, identity):
+        thread_leads.write_lead_return(conn, identity, source, actor, generation)
     operation, now = uuid.uuid4().hex, datetime.now(timezone.utc)
     conn.execute("""INSERT INTO v2_thread_replacements
         (operation_id,thread_id,actor,actor_generation,request_id,payload_hash,spawn_host,spawn_key,source_stream,
