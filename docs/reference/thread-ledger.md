@@ -1660,8 +1660,9 @@ first answer.
 be linked or returned before finish. It returns to you privately, once, when
 something else was written into the question's turn, the answer is empty,
 repeats the first one, puts one of the fixed sentences beside other words or
-names the next update in another form, the lead or its access changed, the
-question could not be proven as delivered, or the time ran out. The first answer remains in Home.
+names the next update in another form or is only "Nothing new.", the lead or
+its access changed, the question could not be proven as delivered, or the
+time ran out. The first answer remains in Home.
 Do not send another final for it. To take back one result yourself, use
 `agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
 The other destination keeps its own work.

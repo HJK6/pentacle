@@ -197,7 +197,8 @@ UNCLEAR = {"repeated": " Started ", "empty": " ", "hours": "Next update in 1 hou
            "colon": "**Next update**: 60 minutes", "before": "The report is ready: 42 pages. Next update in 60 minutes.",
            "after": "Next update in 60 minutes. The helper is still reading.",
            "complete": "That was the complete result. The report has 42 pages.",
-           "inside": "The page still says next update in 5 minutes, so I wait"}
+           "inside": "The page still says next update in 5 minutes, so I wait",
+           "nothing": "**Nothing new.**"}
 
 
 @pytest.mark.parametrize("cause", ["mixed", *UNCLEAR, "lead", "take-back", "off", "access", "late", "silent"])
