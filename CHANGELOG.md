@@ -21,8 +21,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Automatic handover from the main chat is still in testing and is off by default. Use [New thread](docs/thread-ledger.md#start-one-yourself) to start a discussion.
 - Look in the thread for updates posted by its lead. Standalone posts appear in the thread’s chat or, if it has none, its history. This also applies when automatic handover is off.
-- Your assistant can answer if an agent stops. [Closing a thread](docs/thread-ledger.md#finish-a-discussion) passes unfinished work to the assistant. Without one, settle it first. A new message cancels a pending close. Silence alone never closes a thread.
-- Your assistant can review a quiet chat an hour after your last message or verified card answer. If you’ve never written there, the hour starts when the chat opens or reopens. A missing next step is flagged for review. If a verified card answer still needs filing, the assistant gets a reminder and the check waits.
+- Your assistant can answer if an agent stops. [Closing a thread](docs/thread-ledger.md#finish-a-discussion) passes unfinished work to the assistant. Without one, settle it first. A new message cancels a pending close.
+- Your assistant closes a thread when the conversation is over, even if work continues. After closure, look in the main chat for progress. The thread stays open for a specific reply or decision, or if you ask the assistant to wait. An hour of quiet prompts a check, never an automatic close.
 - Repeat any request to close a thread made before the update. Reconnect your phone once for closure notices. [Status reminders](docs/thread-ledger.md#save-the-objective-and-checks) and closure notices default to on. Saved choices still apply.
 - Repeated messages get separate confirmations. In older chats, a repeated short message can look unconfirmed even after it arrives.
 - [Plan cards](docs/typed_question_cards.md#plans) are on by default. A changed plan gets a new question. [Cursor](docs/cursor_provider.md) is optional and off by default. It shows turn notices and the plan when available.
