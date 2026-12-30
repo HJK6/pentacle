@@ -287,7 +287,6 @@ def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, m
         await enable(h)
         await cutoff(h)
         await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
-        await h.store.put(thread_tags.HOME_ROUTE, "on")
         h.composite.dispatch = _landed
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with clients(h, tmp_path) as devices, seat(h, SEAT_A) as desk:

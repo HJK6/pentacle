@@ -3,7 +3,7 @@ import pytest
 
 from sessions import VerbError
 from start_threads import StartThreads
-from test_start_threads import Desk, HOST, agent, seat
+from test_start_threads import Desk, HOST, agent, change, seat
 from test_thread_home_route import classify, desk_answer, journey_of, opened, say
 from test_work_lane_assignment import env  # noqa: F401 - fixture
 
@@ -18,8 +18,9 @@ async def test_desk_commission_origin(env, case):
     msg = desk.start(thread_id=thread)
     if case in {"planner", "off"}:
         msg = desk.start(spec=None, role="planner", no_thread_reason="Check a report")
-    await env.store.put("thread.home.route.mode", "off" if case == "off" else "on")
-    if case == "promptless":
+    if case == "off":
+        await change(env.store, "INSERT OR REPLACE INTO kv(k,v) VALUES ('thread.home.route.mode','off')")
+    elif case == "promptless":
         msg = desk.start(spec=None, role="worker", thread_id=thread)
         msg.pop("command")
     elif case == "bare_thread":
@@ -75,7 +76,6 @@ async def test_desk_commission_origin_checked_in_claim(env, path):
     import home_handover
 
     desk = await Desk.open(env)
-    await env.store.put("thread.home.route.mode", "on")
     origin = dict(thread_id=await desk.thread(), home_message_id="original")
     checked = []
 
@@ -118,7 +118,6 @@ async def test_desk_commission_origin_checked_in_claim(env, path):
 @pytest.mark.asyncio
 async def test_invalid_origin_precedes_advisor_ruling(env):
     desk = await Desk.open(env)
-    await env.store.put("thread.home.route.mode", "on")
     await seat(env.store, "advisor", role="advisor")
     msg = dict(desk.start(key="held", thread_id=await desk.thread(), home_message_id="missing"),
                request_id="held", type="spawn")

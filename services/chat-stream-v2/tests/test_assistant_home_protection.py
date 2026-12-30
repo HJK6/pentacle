@@ -54,7 +54,6 @@ def test_protected_assistant_home(tmp_path, monkeypatch, mobile_first, enforce):
         h.composite.thread_ledger, _ = await prepare(h)
         await enable(h)
         await cutoff(h)
-        await h.store.put(thread_tags.HOME_ROUTE, "on")
         activated = await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
         assert activated.get("value") == "on", activated
         assert h.composite.project_session({})["capabilities"][thread_home.CAPABILITY]
