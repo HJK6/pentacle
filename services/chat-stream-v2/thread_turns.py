@@ -141,11 +141,14 @@ def _events(conn, period, birth, limit):
     return [found[key] for key in sorted(found)][:limit]
 
 
+def _fixed(text):
+    return LAST_LINE.fullmatch(" ".join(re.sub(r"[*_`>\"“”]", "", text).split()).rstrip(".!").lower())
+
+
 def _private_last_line(conn, row):
     """The fixed last line of a turn that a private notice or the lead's own timer or helper began. Nobody asked for it."""
     event = json.loads(row["event_json"])
-    words = " ".join(re.sub(r"[*_`>\"“”]", "", event["text"]).split()).rstrip(".!").lower()
-    if not LAST_LINE.fullmatch(words) or not tags.is_turn_final(event):
+    if not _fixed(event["text"]) or not tags.is_turn_final(event):
         return False
     woken = False
     with closing(boundary.events(conn, row["stream_id"], row["session_created_at"], TURN_START, PAGE,
@@ -158,6 +161,15 @@ def _private_last_line(conn, row):
                 return woken
             woken = True
     return False
+
+
+def mark_private_line(conn, event):
+    """Tells every page which last line it hides. A page can begin inside the turn and then not see what began it."""
+    text = event.get("text")
+    if (event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text)
+            or not (row := tags.bound_event(conn, event.get("daemon_seq"))) or not _private_last_line(conn, row)):
+        return event
+    return {**event, "raw": {**(event.get("raw") or {}), "private_last_line": True}}
 
 
 def _file(conn, period):

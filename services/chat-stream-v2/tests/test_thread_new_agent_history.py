@@ -236,12 +236,15 @@ def test_words_that_the_lead_brings_by_itself_stay(tmp_path, monkeypatch, way):
     journey(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("starts,text,shown", [
+LAST_LINES = pytest.mark.parametrize("starts,text,shown", [
     ([NOTICE], "Nothing new.", False), ([NOTICE], "**Next update in 60 minutes.**", False),
     ([NOTICE], "That was the complete result.", False), ([WAKE], "Nothing new.", False),
     ([NOTICE], "Nothing new. The helper still reads.", True), (["Anything new?"], "Nothing new.", True),
     (["Anything new?", WAKE], "Nothing new.", True), ([NOTICE, "Anything new?"], "Nothing new.", True),
     (["[from fixture:desk] [tell:one]\nAnything new?"], "Nothing new.", True)])
+
+
+@LAST_LINES
 def test_a_private_last_line_stays_hidden_after_a_new_agent(tmp_path, monkeypatch, starts, text, shown):
     """The same sentence stays when a person or another agent asked."""
     async def body(h, client, pane, tid, lead):
@@ -260,5 +263,19 @@ def test_a_private_last_line_stays_hidden_after_a_new_agent(tmp_path, monkeypatc
                      await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True)):
             assert [turn for turn in spoken(page) if turn not in WHOLE] == ([(True, text)] if shown else [])
         assert (text in pane.handoff) is shown
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@LAST_LINES
+def test_a_page_that_begins_with_the_last_line_is_told_what_the_whole_chat_hides(tmp_path, monkeypatch, starts, text, shown):
+    async def body(h, client, pane, tid, lead):
+        for index, start in enumerate(starts):
+            await native_event(h, lead["stream_id"], start, "user", f"start-{index}")
+        await native_event(h, lead["stream_id"], text, "assistant", "last-line")
+        for limit in (1, 50):
+            rows = (await client.rpc("request_stream_events", stream_id=lead["stream_id"], limit=limit))["events"]
+            assert rows[-1]["text"] == text and ("private_last_line" not in rows[-1]["raw"]) is shown
+            assert not [row for row in rows[:-1] if "private_last_line" in row["raw"]]
 
     journey(tmp_path, monkeypatch, body)

@@ -2231,6 +2231,7 @@ def _project_session_events_conn(
     with _public_event_snapshot(conn):
         projected = _project_daemon_notice_events_conn(conn, events)
         from tell_proof import input_origin, delivery_wire
+        from thread_turns import mark_private_line
         lookup = {}
         for index, event in enumerate(projected):
             internal = events[index]
@@ -2289,6 +2290,7 @@ def _project_session_events_conn(
                 public["kind"] = "SYSTEM"
                 public["raw"] = {**public["raw"], "subtype": "handoff-initial-prompt",
                                  "input_provenance": {"kind": "service", "verified": True}}
+            projected[index] = mark_private_line(conn, public)
         return projected
 
 

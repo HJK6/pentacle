@@ -25,7 +25,7 @@ function ownWake(item: PentacleInterpretedEvent) {
 /**
  * The fixed last line of a turn that a private notice or the lead's own timer or helper began, with the turn's end if the
  * turn holds nothing else. Every other row stays, also while the lead still works, because a hidden request is far worse
- * than a visible note. So does every row of a turn whose start is not loaded.
+ * than a visible note.
  */
 export function privateTurnRows(items: readonly PentacleInterpretedEvent[]): Set<PentacleInterpretedEvent> {
   const hidden = new Set<PentacleInterpretedEvent>();
@@ -35,7 +35,8 @@ export function privateTurnRows(items: readonly PentacleInterpretedEvent[]): Set
   let idle = false;
   const begin = (byService: boolean) => [last, own, rows, idle] = [null, byService, 0, false];
   const settle = (end?: PentacleInterpretedEvent) => {
-    if (own && last && fixedLastLine(last.text)) {
+    // The service names the line too, for a page that begins inside the turn and does not hold what began it.
+    if (last && (own || last.event.raw?.private_last_line === true) && fixedLastLine(last.text)) {
       hidden.add(last);
       if (end && rows === 1) hidden.add(end);
     }

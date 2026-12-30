@@ -2686,8 +2686,9 @@ new for the operator the agent writes only "Nothing new."
 minutes." with any number, and "That was the complete result." It hides one only
 as the whole last row of a turn that a private notice or the agent's own timer
 or helper began, never when the operator asked. Every other row stays, also
-while the agent works. If the loaded page begins inside such a turn, the
-sentence shows until the older rows load. Known limit: an operator who asked for
+while the agent works. The service marks such a line with
+`raw.private_last_line`, so a page that begins inside the turn hides it too.
+Known limit: an operator who asked for
 regular reports does not see a "Nothing new." that the agent's own timer brought.
 A confirmed turn can also need a next step when the latest exchange has
 neither a current question nor a covering progress update. Combine the

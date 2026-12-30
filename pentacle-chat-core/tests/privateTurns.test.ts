@@ -127,6 +127,18 @@ test('the same words are an answer when the user asked, or when the start of the
   assert.deepEqual(shown(state(interrupted)), [...plain, 'Checking.', 'Anything new?', 'Nothing new.', 'Worked for 4s']);
 });
 
+test('a page that begins inside the turn hides the line that the service names', () => {
+  const named = says('Nothing new.', { raw: { private_last_line: true } }), after = [user('Thanks'), says('Gladly.'), worked(1)];
+  const rest = ['Thanks', 'Gladly.', 'Worked for 1s'];
+  assert.deepEqual(shown(state([named, worked(56), ...after])), rest);
+  // Only the whole last row of the turn goes, whatever the mark says.
+  assert.deepEqual(shown(state([says('The ink is dry.'), named, worked(56), ...after])), ['The ink is dry.', 'Worked for 56s', ...rest]);
+  assert.deepEqual(shown(state([says('The ink is dry.', { raw: { private_last_line: true } }), worked(56), ...after])),
+    ['The ink is dry.', 'Worked for 56s', ...rest]);
+  assert.deepEqual(shown(state([named, says('The hall is closed.'), worked(56)])), ['Nothing new.', 'The hall is closed.', 'Worked for 56s']);
+  assert.ok(shown(state([named, worked(56)]), { includeTools: true }).includes('Nothing new.'));
+});
+
 test('older pages, a reload and a saved copy show the same rows', () => {
   const rows = [...asked, notice(REMINDER), says('Nothing new.'), worked(38), user('Thanks'), says('Gladly.'), worked(1)];
   const all = events(rows), expected = [...plain, 'Thanks', 'Gladly.', 'Worked for 1s'];
