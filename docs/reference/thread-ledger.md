@@ -707,7 +707,7 @@ and check once a minute for missed updates. Without an explicit `true` on
 the latest reply, keep checking every five seconds.
 
 For browsing, add `view: "open_attention"` without a state. The reply
-echoes this view and includes open threads and accessible finished or
+echoes this view and includes open threads and accessible
 parked conversations with an open question or an outstanding input.
 The existing return worker reopens scheduled threads. An open promise
 alone does not put a parked conversation back in the browser. Omit the
@@ -2297,8 +2297,12 @@ agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
 A place is `now` with its lead's stream, `next`, `later` or `parked`. The
 daemon refuses the call with `thread_revision_conflict` if the revision or the
 filing position has moved since the read. Each call replaces the record,
-except the keep-open flag. Set that on the operator's word with `--keep-open`
-or `--keep-open-until UTC_TIME`, and clear it with `--clear-keep-open`.
+except the keep-open flag. When the assistant sets `--keep-open`, a new
+hold ends after one hour or at the next planned `--next-check`, whichever
+comes first. Repeating the flag preserves an active hold. Only the
+operator’s own **Keep open** has no time limit. If the operator requests
+a specific time, use `--keep-open-until UTC_TIME`. Clear a hold with
+`--clear-keep-open`.
 
 An open thread with a lead needs a saved objective and a home. A lane
 filing, an accountable lane, a current point filed to a lane or work item,
