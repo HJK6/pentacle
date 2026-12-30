@@ -213,7 +213,7 @@ def overview(conn, stream, state, actor, path, *, browse=False):
             key = item["thread_id"]
             if item["state"] == "open":
                 return True
-            if item["merged_into"] or key in private:
+            if item["state"] == "finished" or item["merged_into"] or key in private:
                 return False
             return key in attention or (key in direct and pending(conn, key))
         items = [item for item in items if visible(item)]
