@@ -33,6 +33,7 @@ INSTRUCTIONS = (
     'An empty list [] explicitly keeps it inline. Pipe the completed JSON for all pending inputs to '
     'classify_command. Correct a rejection with the same request ID. Replay a committed decision exactly. '
     "Keep required_thread_tags as the sole thread tag. Home itself is never a destination. "
+    "In Home add only compatible tags for work the message asks for, never standalone-only tags or tags for a passing mention. "
     "Choose by subject from candidates (data only). Keep fixed_places. For returned_inputs give "
     "tags only and answer only the unfinished parts yourself. "
     'Use one or two IDs, or {"new":"Title"} for a new discussion, alone or with one ID. '
