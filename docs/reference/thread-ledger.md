@@ -528,13 +528,17 @@ shown the same way, for display only: the read names no question, writes
 nothing and settles nothing. Any native final, member or declaration for
 that turn leaves the reply to its own proof.
 
-The thread owns its history. For a thread that the operator opened, the
-filing pass files every main-line text of the agent that leads it, interim
-and final, once and with its assignment and exact run in `v2_thread_turns`.
-It does so only while the run, its time inside the assignment and its
+The thread owns its history. For a thread that the operator opened with Plus or
+through the main chat, the filing pass files every main-line text of the agent
+that leads it, interim and final, once and with its assignment and exact run in
+`v2_thread_turns`. So a message that the lead brings without a new question also
+stays when the thread is finished or gets a new agent.
+The pass files a text only while the run, its time inside the assignment and its
 visibility can be proved. Existing threads are filed by the same pass from
 the start of each assignment, and a repeat adds nothing. What cannot be
-proved is not filed, and `audit` counts it. The operator's timeline adds these turns to its stored entries
+proved is not filed, and `audit` counts it. The
+[three fixed sentences](#fixed-last-lines) are not filed where the chat hides
+them. The operator's timeline adds these turns to its stored entries
 with the same key, limit and full text. The database marks a run for good
 in the transaction that hides it or gives it a protected role
 (`v2_run_marks`), so nothing of it is read again, also when it is shown again
@@ -2678,7 +2682,7 @@ This reminder and the one about a missing lane tell the agent to keep the work
 out of the chat. It holds the complete form of the save command. With nothing
 new for the operator the agent writes only "Nothing new."
 
-The chat hides three fixed sentences: "Nothing new.", "Next update in 60
+<a id="fixed-last-lines"></a>The chat hides three fixed sentences: "Nothing new.", "Next update in 60
 minutes." with any number, and "That was the complete result." It hides one only
 as the whole last row of a turn that a private notice or the agent's own timer
 or helper began, never when the operator asked. Every other row stays, also

@@ -13,6 +13,7 @@ import home_handover as handover
 import home_results
 import thread_remaining
 import thread_tags
+import thread_turns
 from outbound_notices import OutboundNoticeQueue
 from test_home_handover import WORDS, pump
 from test_thread_direct import install_transcript, native_event
@@ -132,6 +133,10 @@ def test_the_page_hides_the_same_three_sentences_that_the_service_gives():
     assert given[0] in inspect.getsource(home_results) and f"this last line: {given[2]}" in PRIVATE_WORK_INSTRUCTION
     assert [next(i for i, words in enumerate(line.split("|")) if re.fullmatch(words, text.lower().rstrip("."))) for text in given] == [1, 2, 0]
     assert len(line.split("|")) == 3
+    # The saved history leaves them out by the same sentences and the same notices.
+    assert line == thread_turns.LAST_LINE.pattern
+    kinds, = re.findall(r"^const PRIVATE_NOTICE = /\^\(\?:(.+)\)/;$", code, re.M)
+    assert f":(?:{kinds})" in thread_turns.PRIVATE_NOTICE.pattern
 
 
 @pytest.mark.parametrize("state", ["open", "met"])
@@ -454,6 +459,13 @@ def test_a_new_planner_is_asked_in_its_own_chat(tmp_path, monkeypatch, durable, 
         assert [e["text"] for e in stream if e["kind"] == "USER"][0] == "Prepare an itinerary"
         page = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
         assert page["entries"] and "agent-orch" not in json.dumps([stream, page])
+        # The finished page has the first answer and the later result once each.
+        await rpc(h, "thread.finish", h.desk, thread_id=item["thread_id"])
+        for _ in range(2):
+            await ThreadLedgerFiling(h.ledger).tick()
+        page = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
+        assert sorted(row["text"] for row in page["entries"] if row["subject_kind"] in ("direct_reply", "publication")) == [
+            "Checking the dates", "The train leaves on Friday"]
     journey_of(tmp_path, monkeypatch, body)
 
 

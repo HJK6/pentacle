@@ -13,6 +13,7 @@ from test_thread_record import rpc
 from test_thread_registry import desk_reopen
 from test_thread_replace import AnsweringPane, another, ask, reach, reads, successor, talk
 from test_thread_spawn import HOST, choice, operator
+from test_thread_turns import says
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 ANSWER = "Blue goes first. " + "The label then follows the legend, one colour after the other. " * 5
@@ -177,5 +178,87 @@ def test_a_worker_that_was_always_hidden_stays_private(tmp_path, monkeypatch, up
         marks = await h.store.submit(lambda conn: [row[0] for row in conn.execute(
             "SELECT mark FROM v2_run_marks WHERE stream_id=? ORDER BY mark", (helper,))])
         assert marks == ["hidden", "role:planner"]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+LATER = "The export is ready now. " + ANSWER
+WAKE = "<task-notification>\n<status>completed</status>\n</task-notification>"
+NOTICE = "[pentacle-notice:home-question:one]\nThe result of this earlier request is due."
+
+
+async def brings(h, lead):
+    """The lead's own helper has ended. It says so without a new question, and its helper's words stay private."""
+    await native_event(h, lead["stream_id"], WAKE, "user", "own-wake")
+    await says(h, lead["stream_id"], "Private side words.", "side", isSidechain=True)
+    await native_event(h, lead["stream_id"], LATER, "assistant", "later")
+    for _ in range(2):
+        await h.filing.tick()
+
+
+@pytest.mark.parametrize("way", ["replaced", "reopened", "finished", "before-the-update"])
+def test_words_that_the_lead_brings_by_itself_stay(tmp_path, monkeypatch, way):
+    periods, whole = thread_turns._periods, sorted([*WHOLE, (True, LATER)])
+    if way == "before-the-update":
+        monkeypatch.setattr(thread_turns, "_periods", lambda conn, parent: [])
+
+    async def body(h, client, pane, tid, lead):
+        async def read():
+            return await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+
+        await brings(h, lead)
+        # The live Chat shows its own transcript. The thread adds no second copy.
+        assert LATER not in str(await read())
+        if way == "finished":
+            desk = seat(h, SEAT_A)
+            revision = (await rpc(h, "thread.show", desk, thread_id=tid))["revision"]
+            await rpc(h, "thread.finish", desk, request_id="finish", thread_id=tid, expected_revision=revision, reason="Done")
+        else:
+            if way == "reopened":
+                await reopened(h, pane, tid, lead)
+            else:
+                assert "error_code" not in await ask(client, tid, lead, target=another())
+            await reach(h, tid, "confirming")
+            fresh = await successor(h, tid)
+            assert (" ".join(LATER.split()) in " ".join(pane.handoff.split())) is (way != "before-the-update")
+            await pane.reply()
+            await reach(h, tid, "complete")
+        monkeypatch.setattr(thread_turns, "_periods", periods)
+        for _ in range(2):
+            await h.filing.tick()
+            page = await read()
+            assert spoken(page) == whole
+            assert "Private side" not in str(page)
+        if way != "finished":
+            assert "Private side" not in pane.handoff
+            assert spoken(await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True)) == whole
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("starts,text,shown", [
+    ([NOTICE], "Nothing new.", False), ([NOTICE], "**Next update in 60 minutes.**", False),
+    ([NOTICE], "That was the complete result.", False), ([WAKE], "Nothing new.", False),
+    ([NOTICE], "Nothing new. The helper still reads.", True), (["Anything new?"], "Nothing new.", True),
+    (["Anything new?", WAKE], "Nothing new.", True), ([NOTICE, "Anything new?"], "Nothing new.", True),
+    (["[from fixture:desk] [tell:one]\nAnything new?"], "Nothing new.", True)])
+def test_a_private_last_line_stays_hidden_after_a_new_agent(tmp_path, monkeypatch, starts, text, shown):
+    """The same sentence stays when a person or another agent asked."""
+    async def body(h, client, pane, tid, lead):
+        for index, start in enumerate(starts):
+            await native_event(h, lead["stream_id"], start, "user", f"start-{index}")
+        await native_event(h, lead["stream_id"], text, "assistant", "last-line")
+        for _ in range(2):
+            await h.filing.tick()
+        assert "error_code" not in await ask(client, tid, lead, target=another())
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        await pane.reply()
+        await reach(h, tid, "complete")
+        await h.filing.tick()
+        for page in (await client.rpc("thread_ledger.timeline", thread=tid, full=True),
+                     await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True)):
+            assert [turn for turn in spoken(page) if turn not in WHOLE] == ([(True, text)] if shown else [])
+        assert (text in pane.handoff) is shown
 
     journey(tmp_path, monkeypatch, body)

@@ -1,15 +1,18 @@
 """The thread owns its history: each text of the agent that led it is filed once, with its assignment and exact run.
 
 Filing decides eligibility while the evidence exists. A read only takes stored rows and can still withhold them."""
+from contextlib import closing
 from datetime import timedelta
 from itertools import islice
 import json
+import re
 
 from store_work_lanes import _binding_streams_conn, _is_composite, _protected
 import thread_chat
 import thread_direct
 import thread_leads
 import thread_tags as tags
+import thread_turn_boundary as boundary
 
 PAGE = 500
 # Events of a run can be saved late. After this long without one its period is complete.
@@ -18,6 +21,12 @@ NEAR = timedelta(seconds=2)
 SPOKEN = """CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.kind')='ASSIST_TEXT'
     AND COALESCE(json_extract(event_json,'$.raw.is_sidechain'),0)=0
     AND trim(COALESCE(json_extract(event_json,'$.text'),''))<>'' END"""
+# The live Chat hides these last lines by the same rule (privateTurns.ts). A test compares both files.
+LAST_LINE = re.compile(r"nothing new|next update in [0-9]{1,5} minutes?|that was the complete result")
+PRIVATE_NOTICE = re.compile(r"\[pentacle-notice:(?:thread_status_reminder:|plus-lane-|plus-title-|home-question:)")
+TURN_START = f"""CASE WHEN json_valid(event_json) THEN {boundary.INPUT} OR {boundary.FINAL}
+    OR json_extract(event_json,'$.raw.subtype')='synthetic-user'
+    AND ltrim(json_extract(event_json,'$.text'),char(9,10,13,32)) GLOB '<task-notification>*' END"""
 
 
 def initialize(conn):
@@ -89,13 +98,14 @@ def readable(conn, identity, stream, generation, birth, *, live_too=False):
 
 
 def _periods(conn, parent):
-    """Assignments of operator-opened threads that have no record yet."""
-    return [row for row in conn.execute("""SELECT e.sequence,e.thread_id,l.lead_stream_id,l.lead_generation
+    """Assignments that have no record yet, of threads that the operator opened with Plus or through the main chat."""
+    return [row[:4] for row in conn.execute("""SELECT e.sequence,e.thread_id,l.lead_stream_id,l.lead_generation,
+            EXISTS (SELECT 1 FROM v2_home_discussions d WHERE d.thread_id=e.thread_id) AS home
         FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence) JOIN v2_threads t USING(thread_id)
         WHERE t.stream_id=? AND e.operation='lead_set' AND l.lead_stream_id<>'' AND l.lead_generation<>''
           AND NOT EXISTS (SELECT 1 FROM v2_thread_turn_periods p WHERE p.assignment_sequence=e.sequence)
-          AND EXISTS (SELECT 1 FROM v2_thread_chats c WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*')
-        ORDER BY e.sequence""", (parent,)) if thread_chat.operator_opened(conn, row["thread_id"])]
+          AND (home OR EXISTS (SELECT 1 FROM v2_thread_chats c WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*'))
+        ORDER BY e.sequence""", (parent,)) if row["home"] or thread_chat.operator_opened(conn, row["thread_id"])]
 
 
 def _run(conn, period):
@@ -124,11 +134,30 @@ def _events(conn, period, birth, limit):
     """Saved texts after the cursor. The archive keeps the event ID, so a copy in both places is one event."""
     found = {}
     for table in ["main.session_event_tail", *filter(None, [tags.archived_event_table(conn)])]:
-        for row in conn.execute(f"""SELECT event_id,event_ts,event_json,session_created_at FROM {table} WHERE stream_id=?
+        for row in conn.execute(f"""SELECT event_id,event_ts,event_json,session_created_at,stream_id FROM {table} WHERE stream_id=?
                 AND session_created_at=? AND event_id>? AND {SPOKEN} ORDER BY event_id LIMIT ?""",
                 (period["stream_id"], birth, period["cursor"], limit)):
             found.setdefault(row["event_id"], row)
     return [found[key] for key in sorted(found)][:limit]
+
+
+def _private_last_line(conn, row):
+    """The fixed last line of a turn that a private notice or the lead's own timer or helper began. Nobody asked for it."""
+    event = json.loads(row["event_json"])
+    words = " ".join(re.sub(r"[*_`>\"“”]", "", event["text"]).split()).rstrip(".!").lower()
+    if not LAST_LINE.fullmatch(words) or not tags.is_turn_final(event):
+        return False
+    woken = False
+    with closing(boundary.events(conn, row["stream_id"], row["session_created_at"], TURN_START, PAGE,
+                                 through=row["event_id"] - 1)) as earlier:
+        for found in earlier:
+            start = json.loads(found["event_json"])
+            if start["kind"] in ("USER", "TELL"):
+                return start["kind"] == "USER" and PRIVATE_NOTICE.match(start.get("text") or "") is not None
+            if start["kind"] == "ASSIST_TEXT":
+                return woken
+            woken = True
+    return False
 
 
 def _file(conn, period):
@@ -159,6 +188,8 @@ def _file(conn, period):
             continue
         if hidden:
             withheld += 1
+            continue
+        if _private_last_line(conn, event):
             continue
         words = " ".join(json.loads(event["event_json"])["text"].split())[:160]
         conn.execute("INSERT OR IGNORE INTO v2_thread_turns VALUES (?,?,?,?,?,?,?,?)", (
