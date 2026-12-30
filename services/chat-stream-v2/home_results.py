@@ -11,6 +11,7 @@ import thread_native as native
 import thread_registry as registry
 import thread_remaining
 import thread_reply_duty as duty
+import thread_status as status
 import thread_subscription as subscriptions
 import thread_tags as tags
 import thread_turn_boundary as boundary
@@ -86,10 +87,12 @@ def _decision(conn, ledger, key, data, part, first, now):
     title = conn.execute(registry.CURRENT + " AND t.thread_id=?",
                          (ledger.composite_stream, part["thread_id"])).fetchone()["title"]
     subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
+    _, checks, *_ = status._fold(status._history(conn, part["thread_id"])[0])
+    finish = (f"If it finishes an open check of the thread {part['thread_id']}, save that check as met before you reply. "
+              if any(check["state"] == "open" for check in checks.values()) else "")
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
-        "result only. If it finishes an open check of the thread, save that check as met before you reply. "
-        "Do not repeat an action that is already done. The user has seen only your first answer. If that "
+        f"result only. {finish}Do not repeat an action that is already done. The user has seen only your first answer. If that "
         f"already gave the whole result, reply only \"{COMPLETE}\" If you need more time, reply only \"Next update in 60 minutes.\" with the "
         f"number of whole minutes you need, at least {MINIMUM_MINUTES}.")
 

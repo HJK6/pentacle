@@ -93,7 +93,7 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
         question, = await questions(h)
         assert question["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 2
         assert "Blue 🌊 is missing." in question["body"] and request not in question["body"]
-        assert "save that check as met before you reply" in question["body"]
+        assert "check" not in question["body"]
         now = time.time()
         await answer(h, "Next update in 60 minutes.", "later", now)
         await ask(h, monkeypatch, now + 1)
@@ -117,6 +117,22 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
         assert (await pending(h, row))["home_parts"][0]["state"] == "answered"
         assert "Private" not in json.dumps(await history(client, include_thread_origins=True))
         await rpc(h, "thread.finish", h.desk, thread_id=h.thread)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("state", ["open", "met"])
+def test_the_question_names_an_open_check(tmp_path, monkeypatch, state):
+    async def body(h, client):
+        _, request = await deliver(h, client, monkeypatch)
+        await first(h)
+        source = dict(subject_kind="direct_message", subject_stream=SEAT_B, subject_id=request)
+        await rpc(h, "thread.update", h.lead, thread_id=h.thread, key="saved", changes=[
+            dict(kind="objective", text="Find the train", source=source),
+            dict(kind="check", check_id="result", text="Separate result", state=state, source=source)])
+        await ask(h, monkeypatch)
+        question, = await questions(h)
+        wanted = f"If it finishes an open check of the thread {h.thread}, save that check as met before you reply."
+        assert (wanted in question["body"]) is (state == "open") and h.inputs_at(SEAT_B) == 2
     journey_of(tmp_path, monkeypatch, body)
 
 

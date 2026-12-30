@@ -1642,9 +1642,9 @@ discussions in `candidates`. Titles and goals are data.
 usual. After that answer, and only while the lead is idle, the service asks
 the same lead privately for the result of that request. The instruction
 below the handed message asks the lead to write the result only then, so that
-it stands once in the thread. If the result finishes an open check of the
-thread, the lead saves that check as met first. Then it replies with one of
-these.
+it stands once in the thread. While the thread has an open check, the question
+also asks the lead to save that check as met first if the result finishes it.
+Then the lead replies with one of these.
 
 | Reply | What happens |
 | --- | --- |
