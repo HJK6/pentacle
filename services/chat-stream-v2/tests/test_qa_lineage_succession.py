@@ -724,3 +724,93 @@ def test_untagged_owner_cannot_adjudicate_without_ruling(monkeypatch):
             store.stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["current", "rebind", "mixed", "unproven", "wrong_generation", "late", "legacy", "legacy_late"])
+def test_bound_assistant_diagnoses_own_reports(monkeypatch, case):
+    from test_assistant_hot_rebind import record_handoff_proof, _seat
+    from v2_runtime import primary_assistant_name
+
+    async def run():
+        store, _, _, comms, ledger, server = await state()
+        try:
+            for stream, token in ((DESK, DESK_TOKEN), (FD, FD_TOKEN)):
+                await _seat(store, stream, token_hash=_hash(token), token_hash_version="sha256:v1")
+            env = {"stream_id": DESK, "generation": await _generation(store, DESK)}
+            store.lifecycle_front_desk = {"name": primary_assistant_name(), "env_binding": env}
+            if case == "late":
+                store.lifecycle_front_desk = None
+                for name in ("qa1", "qa2"):
+                    await comms.send(_send_msg(name, from_stream_id=DESK, stream_token=DESK_TOKEN))
+                    await ledger.ingest(report_msg(name))
+                store.lifecycle_front_desk = {"name": primary_assistant_name(), "env_binding": env}
+                for name in ("qa1", "qa2"):
+                    ruled = await issue(server, "adjudicate", report_id=f"reject-{name}", adjudicated_valid=True,
+                                        reason="valid", ruling_id=f"late-{name}", from_stream_id=DESK,
+                                        stream_token=DESK_TOKEN)
+                    assert ruled["type"].endswith(".ok"), ruled
+                denied = await _cli(server, monkeypatch, _diagnose_argv("late"), stream=DESK, token=DESK_TOKEN)
+                assert denied.get("error_code") == "qa_unauthorized", denied
+                return
+            await _desk_rejects(store, comms, ledger, server, ("qa1",))
+            if case == "mixed":
+                await comms.send(_send_msg("qa2"))
+                await ledger.ingest(report_msg("qa2"))
+                assert (await issue(server, "adjudicate", report_id="reject-qa2",
+                                    adjudicated_valid=True, reason="valid"))["type"].endswith(".ok")
+            else:
+                await _desk_rejects(store, comms, ledger, server, ("qa2",))
+            if case in {"legacy", "legacy_late"}:
+                from datetime import datetime, timezone
+
+                times = [datetime(2026, 12, 30, 1, m, s, tzinfo=timezone.utc).timestamp()
+                         for m, s in ((7, 27), (15, 36))]
+                assert 1798591441.2880268 < times[0] < times[1]
+
+                def legacy(conn):
+                    conn.executemany("UPDATE v2_qa_commissions SET desk_name=NULL,created_at=? WHERE report_id=?",
+                                     zip(times, ("reject-qa1", "reject-qa2")))
+                    conn.execute("INSERT INTO v2_lifecycle_authority_audit "
+                                 "(action,actor_kind,result,target_stream_id,target_generation,created_at) "
+                                 "VALUES ('fd_binding_change','seat','applied',?,?,?)",
+                                 (DESK, env["generation"], 1798591441.2880268 if case == "legacy" else times[0]+1))
+                    conn.commit()
+                await store.submit(legacy)
+            if case == "wrong_generation":
+                await store.submit(lambda c: (c.execute(
+                    "UPDATE v2_qa_commissions SET coordinator_generation='stale' WHERE report_id='reject-qa1'"),
+                    c.commit()))
+            active, other = (DESK, DESK_TOKEN), (FD, FD_TOKEN)
+            if case == "unproven":
+                store.lifecycle_front_desk["env_binding"] = {
+                    "stream_id": FD, "generation": await _generation(store, FD)}
+                active, other = other, active
+            if case == "rebind":
+                await record_handoff_proof(store, FD, DESK)
+                generation = await _generation(store, FD)
+                await store.rebind_assistant(env_binding=env, actor_stream_id=FD, actor_generation=generation,
+                                             target_stream_id=FD, target_generation=generation,
+                                             request_id="move-desk", expected_revision=0)
+                active, other = other, active
+            argv = _diagnose_argv("bound-pivot")
+            for stream, token in (other, (LEAD, TOKEN), (active[0], other[1])):
+                denied = await _cli(server, monkeypatch, argv, stream=stream, token=token)
+                assert denied.get("error_code") == "qa_unauthorized", denied
+            before = await issue(server, "show")
+            result = await _cli(server, monkeypatch, argv, stream=active[0], token=active[1])
+            if case in {"mixed", "unproven", "wrong_generation", "legacy_late"}:
+                assert result.get("error_code") == "qa_unauthorized", result
+                assert await issue(server, "show") == before
+                return
+            assert result["type"] == "coordination.spec_issue.diagnose.ok", result
+            assert before["diagnosis_owner"] == {"status": "resolved", "stream_id": active[0],
+                                                  "generation": await _generation(store, active[0])}
+            assert json.loads(result["report_ids"]) == ["reject-qa1", "reject-qa2"]
+            assert result["next_cycle"] == 2
+            assert (await issue(server, "show"))["commissions"] == before["commissions"]
+            sent = await comms.send(_send_msg("qa3", qa_cycle=2, from_stream_id=active[0], stream_token=active[1]))
+            assert sent["delivery"] == "landed", sent
+        finally:
+            store.stop()
+
+    asyncio.run(run())
