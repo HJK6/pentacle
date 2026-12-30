@@ -26,7 +26,22 @@ async def rpc(h, action, auth=OPERATOR, **args):
 
 async def opened(h, title="Notes"):
     desk = {"token_verified": True, "stream_id": SEAT_A, "session_generation": h.gen[SEAT_A]}
-    return (await rpc(h, "thread.open", desk, title=title))["thread_id"]
+    try:
+        return (await rpc(h, "thread.open", desk, title=title))["thread_id"]
+    except VerbError as error:
+        if error.code != "thread_open_lead_required":
+            raise
+
+    # With the hand-over on a desk's thread needs its lead. The service still opens one first.
+    def bare(conn):
+        import thread_public_append
+        import thread_registry
+        with conn:
+            made = thread_registry.request(conn, h.ledger.composite_stream, "thread.open", {"title": title}, SEAT_A,
+                                           h.gen[SEAT_A])["thread_id"]
+            thread_public_append.record_public_open(conn, h.ledger.composite_stream, made, SEAT_A, h.gen[SEAT_A])
+        return made
+    return await h.store.submit(bare)
 
 
 async def enable(h):

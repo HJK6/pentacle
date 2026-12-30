@@ -932,6 +932,23 @@ def _list_marker(conn, action, identity):
 
 
 class ThreadLedger:
+    def _open_with_lead(self, conn, opened, args, actor, generation):
+        """A desk's thread gets its lead and lane in the transaction that opens it."""
+        lead = args.get("lead")
+        if lead is None:
+            if args.get("home_lane") is not None or thread_home_route.one_way(conn):
+                raise ValueError("thread_open_lead_required: hand the message over with places, which opens the thread "
+                                 "with its lead, or open it with --lead and --home-lane")
+            return opened
+        identity, lane = opened["thread_id"], organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
+        bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
+                                        actor, generation, front_desk=front_desk_spec(self.composite))
+        thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream))
+        if lane is not None:
+            organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1", expected_filing=0,
+                                                         home_lane=lane), actor, generation, role="desk")
+        return thread_registry.request(conn, self.composite_stream, "thread.show", dict(thread_id=identity), actor, generation)
+
     def __init__(self, store=None, composite=None, server=None, *, shadow=None):
         self._store, self._composite, self.server = store, composite, server
         self._local_parent = None
@@ -1640,7 +1657,6 @@ class ThreadLedger:
 
         import thread_promises
         promise_intent = (action in {thread_answer.ANSWER, "thread.reply", "thread.post"}
-                          and not (action == "thread.post" and thread_lead_publish.result_request(args))
                           and thread_promises.enabled() and thread_promises.requested(args))
         design = (await thread_lead_publish.prepare_design(self, args, auth)
                   if action == "thread.post" and "dashboard_link" in args
@@ -1839,13 +1855,6 @@ class ThreadLedger:
                     else:
                         read_promises = True
                 if action in {"thread.show", "thread.lead.set"} and thread_direct.audience(conn, identity) is None:
-                    if action == "thread.show" and role == "seat" and not retained:
-                        import home_results
-                        assignment = thread_leads.current_assignment(conn, identity)
-                        entries = home_results.show(conn, self.composite_stream, identity, assignment)
-                        if entries:
-                            result["home_results"] = entries
-                            result["text"] += "".join("\n" + entry["command"] for entry in entries)
                     # A scheduled deferral hides the lead in the ordinary show result.
                     assigned = (thread_leads.retained_lead(conn, identity)
                                 if action == "thread.lead.set" and role == "desk" else None)
@@ -1865,9 +1874,12 @@ class ThreadLedger:
                     thread_staffing.require_task(conn, identity, thread_staffing.LOSS)
                 if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
                     thread_chat.file_replaced(conn, identity)
+                if action == "thread.open" and role != "desk" and (args.get("lead") or args.get("home_lane")):
+                    raise ValueError("thread_open_desk_only: only the desk opens a thread for a lead")
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
                                                             result["thread_id"], actor, generation)
+                    result = self._open_with_lead(conn, result, args, actor, generation)
                 if releasing and isinstance(identity, str) and result.get("lead") != lead:
                     pending = thread_direct_answers.pending(conn, self.questions_path, lead)
                     if closing:
@@ -1888,7 +1900,7 @@ class ThreadLedger:
                                 conn, self, item["thread_id"], source) == {"stream_id": actor, "generation": generation}
                                 for source in organization.LANE_CHOICE_SOURCES):
                             # Only a proved producer's lead that may make the first filing sees lane names, nothing more.
-                            item["lane_choices"] = organization.lane_choices(conn, self)
+                            item["lane_choices"] = organization.lane_choices(conn, self.composite_stream)
                             item["text"] = item.get("text", "") + "".join(f"\nlane {lane['lane_id']} {lane['title'] or ''}".rstrip()
                                                     for lane in item["lane_choices"])
                         if role == "operator" and action == "thread.show":
@@ -1924,6 +1936,10 @@ class ThreadLedger:
                 target = tags.parse_tag(args.get("tag"), kinds)
                 if target[0] == "thread":
                     thread_home.require_ordinary(conn, target[1])
+                    # Only a lead's own post can be filed elsewhere. A former desk and a lane update speak for the desk too.
+                    if role == "desk" and action == "tag.add" and entry.subject[0] == "publication" and (
+                            entry.author == actor or not thread_leads.has_led(conn, entry.author)):
+                        thread_home_route.leave_to_lead(conn, target[1])
                 if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
                         not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):
                     # general_question may not join a work set; reclassify by removing the work tags first.
@@ -2259,9 +2275,6 @@ class ThreadLedger:
                     # The registered Chat uses ordinary live and replay events.
                     event, = await self.store.project_session_events([result["event"]])
                     await self.server.broadcast({"type": "chat.event", "event": event})
-                if linked := result.get("home_result"):
-                    await thread_lead_publish.fanout(self.composite, linked)
-                    await self._notify_origins([linked["event_id"]])
                 return thread_lead_publish.receipt(result)
             if action == "setting.set":
                 await thread_home_route.show_direct_replies(self)

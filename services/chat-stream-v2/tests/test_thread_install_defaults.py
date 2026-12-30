@@ -47,7 +47,7 @@ def test_read_defaults_without_writing(stored):
 
 @pytest.mark.parametrize("stored", [None, "off", "invalid", "nondefault", "home-on"])
 def test_default_routing_respects_saved_choices(stored):
-    defaults = {tags.ENFORCE: "on", tags.LEAD_MODE: "on", tags.LEAD_PUBLISH_MODE: "reply", tags.HOME_ROUTE: "off"}
+    defaults = {tags.ENFORCE: "on", tags.LEAD_MODE: "on", tags.LEAD_PUBLISH_MODE: "reply", tags.HOME_ROUTE: "on"}
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
         previous = {k: stored for k in defaults} if stored else {}

@@ -23,6 +23,7 @@ import work_lane_vacancy
 
 WORK = "thread-work:"
 HELP = "thread-help:"
+RESULT = "home-question:"
 ASSIGNMENT = work_lane_vacancy.ASSIGNMENT
 SECURITY = "thread_work_security_refused"
 SECURITY_CODES = frozenset({SECURITY, "thread_public_append_unauthorized", "thread_direct_unauthorized",
@@ -192,7 +193,7 @@ async def tick(ledger):
 
 
 def owns(identity):
-    return identity.startswith((WORK, HELP))
+    return identity.startswith((WORK, HELP, RESULT))
 
 
 STALE = "thread_work_superseded"
@@ -227,7 +228,10 @@ def check_input(ledger, owner, conn, tell_id, delivery):
         raise VerbError(MISSING, MISSING, phase="not_started")
     _, stream, key = meta["thread_subject"]
     scan = thread_staffing.Scan(conn, ledger)
-    if tell_id.startswith(ASSIGNMENT):
+    if tell_id.startswith(RESULT):
+        import home_results
+        decision = home_results.due_question(conn, ledger, key, tell_id)
+    elif tell_id.startswith(ASSIGNMENT):
         event = conn.execute("SELECT thread_id FROM v2_thread_events WHERE sequence=?", (key,)).fetchone()
         decision = event and scan.notice(event[0])
     else:

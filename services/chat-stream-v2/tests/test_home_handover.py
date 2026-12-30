@@ -12,6 +12,8 @@ from thread_filing import ThreadLedgerFiling
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 WORDS = "  Blue 🌊 is missing.\nCan we also add green?  "
+PRIVATE = (". Answer only what the user asks. Unless they ask about it, never mention your own record keeping in this chat: "
+           "records, saving, labels, lanes, the desk or closing.]")
 
 
 async def pump(h, *, expire=False):
@@ -30,8 +32,7 @@ def test_whole_message_and_native_answer(tmp_path, monkeypatch, two):
             await rpc(h, "thread.lead.set", h.desk, thread_id=other, stream=SENDER)
             leads[other] = SENDER
         row, own = await say(h, client, "whole", text=WORDS)
-        mark = dict(places=list(leads), tags=["thread:" + own, "issue", "idea"])
-        saved = await classify(h, row, own, mark)
+        saved = await classify(h, row, own, dict(places=list(leads)))
         assert saved["pass"]["members"] == []
         await desk_answer(h, row, error="thread_lead_holds_reply")
         await pump(h)
@@ -42,6 +43,8 @@ def test_whole_message_and_native_answer(tmp_path, monkeypatch, two):
             assert h.inputs_at(target) == 1
             wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
             assert ("only your part" in wire) == two
+            title = (await rpc(h, "thread.show", h.desk, thread_id=thread))["title"]
+            assert f'\n[Service: you lead the thread "{title}"{PRIVATE}' in wire
             source, = [event for event in await h.store.fetch_session_event_tail(target, limit=10)
                        if event["kind"] == "USER"]
             assert source["text"] == WORDS
@@ -97,10 +100,9 @@ def test_home_destination_requires_open_discussion(tmp_path, monkeypatch):
         for choice, why in [([own], "home_discussion_open_thread_required"),
                             (["message:source"], "home_places_invalid"),
                             (["thread:" + own], "home_places_invalid"),
-                            ([h.thread, h.thread], "home_places_invalid"),
-                            ([], "home_work_requires_thread")]:
-            await classify(h, row, own, {"places": choice, "tags": ["thread:" + own, "idea"]}, error=why)
-        choice = {"places": [h.thread], "tags": ["thread:" + own, "idea"]}
+                            ([h.thread, h.thread], "home_places_invalid")]:
+            await classify(h, row, own, {"places": choice}, error=why)
+        choice = {"places": [h.thread]}
         await classify(h, row, own, choice, error="home_discussion_lead_required")
         await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
         await classify(h, row, own, choice)
@@ -132,10 +134,9 @@ def test_prior_home_reference_never_stands_for_a_discussion(tmp_path, monkeypatc
         await classify(h, row, own, dict(tags=["thread:" + own, "management"], about_thread_ids=[],
             answer="leads", home_decision={"kind": "continue", "reference": "message:earlier"}),
             error="home_places_required")
-        await classify(h, row, own, dict(tags=["thread:" + own, "issue"], places=[]), error="home_work_requires_thread")
-        await classify(h, row, own, dict(tags=["thread:" + own, "idea"], places=[], inline="completed"),
-                       error="home_work_requires_thread")
-        await classify(h, row, own, dict(tags=["thread:" + own, "issue"], places=[], inline="completed"))
+        for extra in (dict(tags=["thread:" + own]), dict(inline="completed"), dict(ongoing=True), dict(ongoing="yes")):
+            await classify(h, row, own, dict(places=[], **extra), error="home_places_invalid")
+        await classify(h, row, own, dict(places=[], ongoing=False))
         await desk_answer(h, row)
     journey_of(tmp_path, monkeypatch, body)
 
@@ -262,7 +263,7 @@ def test_single_provider_and_upgrade(tmp_path, monkeypatch, primary, both_instal
                 SimpleNamespace(is_local=True, claude_bin=launcher, codex_bin="only-codex")])
             scope.setattr(shutil, "which", lambda name, *a, **kw:
                           "/mock/" + name if name in {"only-codex", "installed-claude"} else binary(name, *a, **kw))
-            choice = {"tags": ["thread:" + own, "idea"], "places": [{"new": "Panels"}]}
+            choice = {"places": [{"new": "Panels"}]}
             await classify(h, row, own, choice)
             await pump(h)
             await pump(h)
@@ -281,6 +282,10 @@ def test_single_provider_and_upgrade(tmp_path, monkeypatch, primary, both_instal
             return
         assert item["thread_id"] and item["receipt_id"]
         assert h.inputs_at(item["target"]) == pane.created == 1
+        wire, = [text for name, text in h.tmux.inputs if name == item["target"].split(":")[1]]
+        assert wire.endswith('\n[Service: you lead the thread "Panels"' + PRIVATE)
+        source, = [event for event in await h.store.fetch_session_event_tail(item["target"], limit=10) if event["kind"] == "USER"]
+        assert source["text"] == "Suggest a separate panel"
         await native_event(h, item["target"], "Panel details", "assistant", "panel-answer")
         await ThreadLedgerFiling(h.ledger).tick()
         await pump(h)
@@ -485,7 +490,7 @@ def test_promise_on_a_note_checks_its_original_home_reference(tmp_path, monkeypa
         async with seat(h, SEAT_A) as desk:
             publication = await desk("assistant.publish", request_id="note", composite_stream_id=COMPOSITE_CHAT,
                 publish_kind="prose", message="Separate update", tags=["thread:" + own],
-                note_type="result", ref=ref)
+                note_type="problem", ref=ref)
             assert publication.get("event_id"), publication
         if case == "archive":
             # Synthetic older pair. Current retention keeps standing operator authority hot.
@@ -523,6 +528,9 @@ def test_result_promise_after_confirmed_delivery(tmp_path, monkeypatch, dispatch
         await classify(h, row, own, {"places": [h.thread]})
         await pump(h)
         assert h.inputs_at(SEAT_B) == 1
+        await native_event(h, SEAT_B, "Done here", "assistant", "answered")
+        await ThreadLedgerFiling(h.ledger).tick()
+        await pump(h)
         async with seat(h, SEAT_A) as desk:
             preview = await desk("assistant.owed.reconcile", home_thread_id=own)
             await desk("assistant.owed.reconcile", home_thread_id=own, apply_digest=preview["digest"])

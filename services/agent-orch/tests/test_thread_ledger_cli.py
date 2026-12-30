@@ -141,8 +141,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"thread_id": "key", "original_request_id": "a", "stream": "fixture:seat", "message": "Done", "state": "final"}),
     (["thread", "take-back", "key", "--thread-id", "thread", "--reason", "wrong_mark"],
      "thread.take-back", {"thread_id": "thread", "message_id": "key", "reason": "wrong_mark"}),
-    (["thread", "post", "mine", "--key", "k", "--result-for", "home-input-1", "--message", "Ready"],
-     "thread.post", {"thread_id": "mine", "key": "k", "result_for": "home-input-1", "message": "Ready"}),
+    (["thread", "open", "--title", "Led", "--lead", "host:agent", "--home-lane", "wl-example"], "thread.open",
+     {"title": "Led", "lead": "host:agent", "home_lane": "wl-example"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []

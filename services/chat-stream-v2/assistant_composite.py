@@ -287,8 +287,6 @@ def direct_dispatch_envelope(
             "if publication fails, report that failure rather than claiming delivery. "
             "Several inputs in one batch: answer all of them in this dispatch's single publication, "
             "listing every input id in --reply-to-message-ids; never publish the same body twice.\n")
-    if classify_first and json.loads(route.get("route_json") or "{}").get("home_thread_id"):
-        instructions += "Include each input's required_thread_tags value from pending-replies in its tags.\n"
     # Keep original_input byte-compatible with the delivery verifier and carry path.
     if name := json.loads(route.get("route_json") or "{}").get("home_sender"):
         instructions += (f"Home sender (display only): {json.dumps(name, ensure_ascii=False)}. "

@@ -274,6 +274,8 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
                    "Keep open for a reply, decision or requested follow-up here, including a result the operator "
                    "will bring back. Respect requests to wait or preview. "
                    "Finish the thread when the conversation is over. "
+                   "If its last answer is less than an hour old, first keep it open until an hour after that answer "
+                   "with thread place --keep-open-until. "
                    "A promised update or work still running is no reason to keep the thread open. "
                    "Before finishing, make sure continuing work has an owner. Send progress and promised updates in the main chat.")
         if assess:
@@ -345,7 +347,8 @@ def _unwritten(conn, thread, key):
 def _new_agent(scan, task):
     """How the thread gets another agent now. The model stays as it was ordered."""
     conn, thread, ledger = scan.conn, task["thread_id"], "agent-orch thread-ledger thread"
-    lead, change = thread_leads.current_lead(conn, thread), thread_replace.pending(conn, thread)
+    lead = thread_leads.current_lead(conn, thread) or thread_leads.last_lead(conn, thread)
+    change = thread_replace.pending(conn, thread)
     if change and change["state"] != "recovery":
         return ["A new agent is on its way."]
     stop = lead and agent_stop.current(conn, lead["stream_id"])

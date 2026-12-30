@@ -22,7 +22,7 @@ from test_thread_account_handoff import PromptPane, named_accounts
 from test_thread_direct import install_transcript, native_event
 from test_thread_plus_manual import die, seat, show
 from test_thread_record import rpc
-from test_thread_registry import command
+from test_thread_registry import command, desk_reopen
 from test_thread_spawn import HOST, SPAWN, SpawnCtl, _native_machine, choice, clients, enable, operator, prepare
 from test_thread_turns import reuse_name, says
 from test_thread_work_notice import drain, notices
@@ -336,6 +336,53 @@ def test_crashed_agent_is_replaced_and_input_waits_for_a_confirmed_one(tmp_path,
         await one_delivery(h, tid, fresh, [lead], {})
 
     journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("accounts", [False, True])
+def test_a_reopened_thread_gets_a_new_agent_after_its_last_one(tmp_path, monkeypatch, accounts):
+    async def body(h, client, pane, filing, tid, lead):
+        import thread_staffing
+        desk = seat(h, SEAT_A)
+
+        async def change(action, key):
+            revision = (await show(client, tid))["revision"]
+            await rpc(h, "thread." + action, desk, request_id=key, thread_id=tid, expected_revision=revision, reason="Asked for")
+
+        async def new_agent(key):
+            return await rpc(h, replace.REPLACE, desk, request_id=key, thread_id=tid, target={})
+
+        async def note():
+            return await h.store.submit(lambda conn: thread_staffing._new_agent(
+                thread_staffing.Scan(conn, h.ledger), dict(thread_id=tid, task_id="task")))
+
+        await selected(h, lead["stream_id"])
+        await talk(h, client, filing, lead, "Which label comes first?", "The title.")
+        await change("finish", "finish")
+        with pytest.raises(VerbError, match="thread_transition_invalid"):
+            await new_agent("early")
+        await desk_reopen(h, tid, "again")
+        assert (await show(client, tid))["lead"] is None
+        # The agent kept running for other work. It lost this thread and may not come back by itself.
+        if await h.store.read_feature(lambda c: not thread_leads.gone(c, lead)):
+            with pytest.raises(VerbError, match="thread_revision_conflict"):
+                await new_agent("running")
+            await die(h, pane, lead)
+        assert f"thread replace {tid} --request-id task-1" in (await note())[1]
+        await new_agent("desk-1")
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        assert "Which label comes first?" in pane.handoff and "The title." in pane.handoff
+        await pane.reply()
+        await reach(h, tid, "complete")
+        assert (await show(client, tid))["lead"] == fresh
+        old, new = [await h.store.fetch_session(*agent["stream_id"].split(":")) for agent in (lead, fresh)]
+        assert [(run["account_binding"] or {}).get("alias") for run in (old, new)] == [accounts and "primary" or None] * 2
+        before = h.inputs_at(lead["stream_id"])
+        await send(client, tid)
+        await one_delivery(h, tid, fresh, [], {})
+        assert h.inputs_at(lead["stream_id"]) == before
+
+    journey(tmp_path, monkeypatch, body, accounts=accounts)
 
 
 async def as_lead(h, tid, agent, key="own-1", **fields):

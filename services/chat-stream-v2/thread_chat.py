@@ -6,6 +6,7 @@ import hashlib
 import logging
 
 import desk_stamp
+from launch import PRIVATE_WORK_INSTRUCTION
 from store_assistant_binding import _seat_conn
 from store_lifecycle_authority import front_desk_spec
 from store_work_lanes import _validate_chat_pointer_conn
@@ -330,7 +331,8 @@ def lane_text(identity):
     return (f"Private daemon reminder: Pentacle thread {identity} has no lane. List lane_choices:\n"
             f"agent-orch thread-ledger thread show {identity} --include-context --json\n"
             "If one fits, file it. Otherwise leave it unfiled. Do not guess:\n"
-            f"agent-orch thread-ledger thread file {identity} --expected-filing 0 --home-lane LANE_ID")
+            f"agent-orch thread-ledger thread file {identity} --expected-filing 0 --home-lane LANE_ID\n"
+            f"{PRIVATE_WORK_INSTRUCTION}")
 
 
 def _closed(conn, chat):

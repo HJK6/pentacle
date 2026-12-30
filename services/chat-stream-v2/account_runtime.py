@@ -415,10 +415,18 @@ class AccountRuntime:
                 return bool(value and value.get('alias')==alias)
             return await self.store.submit(retained)
         if str(key or "").startswith("thread-replace:"):
-            # The desk's own stored choice, which was authorized with the operation.
-            row=await self.store.submit(lambda c:c.execute(
-                "SELECT target_json FROM v2_thread_replacements WHERE spawn_key=? AND state='starting'",(key,)).fetchone())
-            return bool(row and json.loads(row[0]).get("account")==alias)
+            # The desk's own stored choice, which was authorized with the operation. Without one the account stays.
+            def chosen(c):
+                from store_assistant_binding import _seat_conn
+                row=c.execute("SELECT target_json,source_stream,source_generation FROM v2_thread_replacements "
+                    "WHERE spawn_key=? AND state='starting'",(key,)).fetchone()
+                named=row and json.loads(row["target_json"]).get("account")
+                if not row or named:
+                    return named==alias
+                seat=_seat_conn(c,row["source_stream"])
+                kept=seat and seat["session_generation"]==row["source_generation"] and seat["account_binding"]
+                return bool(kept) and (json.loads(kept) if isinstance(kept,str) else kept).get("alias")==alias
+            return await self.store.submit(chosen)
         # Authority restoration freezes the complete spawn payload before dispatch.
         if actor=="daemon:scheduler" and str(key or "").startswith("authority-restore:"):
             def retained(c):

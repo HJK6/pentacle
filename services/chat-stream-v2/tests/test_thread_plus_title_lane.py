@@ -436,6 +436,7 @@ def test_prompt_commands_parse_as_the_exact_lead_cli():
 
     identity = "thr-" + "a" * 32
     texts = (thread_chat.title_text(identity), thread_chat.lane_text(identity))
+    assert texts[1].endswith("\n" + launch.PRIVATE_WORK_INSTRUCTION)
     commands = {line.removeprefix("agent-orch ") for text in texts for line in text.splitlines()
                 if line.startswith("agent-orch ")}
     # The launch instruction's commands, with the values agent-orch title prints.

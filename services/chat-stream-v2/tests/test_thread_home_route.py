@@ -68,11 +68,12 @@ async def say(h, client, key, text="Which blue?", **fields):
 
 
 async def classify(h, row, own, mark, *, error=None, request="classify", **others):
-    """The desk's pass over one message, with the given mark fields."""
+    """The desk's pass over one message, with the given mark fields. A Home place needs no tags."""
+    tagged = {} if await h.store.read_feature(route.native_mode) else {"tags": ["thread:" + own]}
     async with seat(h, SEAT_A) as desk:
         result = await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT, dispatch_id=row["dispatch_id"],
                             request_id=f"{request}:{row['dispatch_id']}",
-                            inputs={row["input_identity"]: {"tags": ["thread:" + own], **mark}, **others})
+                            inputs={row["input_identity"]: {**tagged, **mark}, **others})
     if error:
         assert result.get("error_code") == error, result
     else:

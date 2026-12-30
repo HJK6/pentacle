@@ -38,7 +38,7 @@ async def pair(h, client, monkeypatch):
     row, own = await say(h, client, "old")
     await say(h, client, "healthy")
     await classify(h, row, own, {"places": [h.thread]},
-                   healthy={"tags": ["thread:" + own], "places": [other]})
+                   healthy={"places": [other]})
     return row
 
 

@@ -94,7 +94,6 @@ async def choices(h):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("device", [0, 1])
 async def test_first_registered_app(tmp_path, monkeypatch, device):
-    monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "on")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "primary.db")))
     h = _Harness(tmp_path)
@@ -137,9 +136,8 @@ async def test_first_registered_app(tmp_path, monkeypatch, device):
                     own = pending["required_thread_tags"]["first"]
                     decision = await desk("assistant.classify", request_id="try-work", **args,
                         inputs={"first": {"tags": [own, "issue"], "places": []}})
-                    assert decision.get("error_code") == "home_work_requires_thread", decision
-                    choice = ({"tags": [own], "places": []} if device else
-                              {"tags": [own, "issue"], "places": [{"new": "Blue"}]})
+                    assert decision.get("error_code") == "home_places_invalid", decision
+                    choice = {"places": [] if device else [{"new": "Blue"}]}
                     decision = await desk("assistant.classify", request_id="new", **args, inputs={"first": choice})
                     assert decision.get("status") == "committed", decision
                     if device:
@@ -162,8 +160,8 @@ async def test_first_registered_app(tmp_path, monkeypatch, device):
 async def test_upgrade_requires_operator_and_preserves_choices(tmp_path, monkeypatch, case):
     import sqlite3
     monkeypatch.chdir(tmp_path)
-    if case != "default_off":
-        monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "on")
+    if case == "default_off":
+        monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "off")
     path = tmp_path / "earlier.db"
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY,v TEXT)")
@@ -236,9 +234,10 @@ async def test_registered_upgrade_command(tmp_path, monkeypatch):
                     row, = [s for s in frame["sessions"] if s["stream_id"] == stream]
                     return row["capabilities"]
                 assert not flags(start[-1]).get("protected_home_v1")
+                await h.store.put(tags.HOME_ROUTE, "off")
                 with pytest.raises(ValueError, match="Home routing is off or a saved choice prevents enrollment"):
                     await asyncio.to_thread(cli.enroll, url, credential)
-                assert await choices(h) == {}
+                assert await choices(h) == {tags.HOME_ROUTE: "off"}
                 await h.store.put(tags.HOME_ROUTE, "on")
                 assert await asyncio.to_thread(cli.enroll, url, credential) == "enabled"
                 async with asyncio.timeout(3):
@@ -263,7 +262,6 @@ async def test_registered_upgrade_command(tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", ["disabled", "damaged", "stale", "history"])
 async def test_disqualified_first_use_cannot_enroll_later(tmp_path, monkeypatch, case):
     import home_setup
-    monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "on")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "fresh.db")))
     h = _Harness(tmp_path)
@@ -299,7 +297,7 @@ async def test_disqualified_first_use_cannot_enroll_later(tmp_path, monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("installation,protected,saved", [
-    ("new", False, None),
+    ("new", False, None),  # Previous release default
     ("upgrade", False, None),
     ("upgrade", True, None),
     ("upgrade", True, "off"),
@@ -313,6 +311,8 @@ async def test_main_reply_and_manual_thread(tmp_path, monkeypatch, installation,
 
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "primary.db"
+    if installation == "new":
+        monkeypatch.setitem(tags.DEFAULTS, tags.HOME_ROUTE, "off")
     previous = {tags.LEGACY_CUTOFF: "on", tags.PROTECTED_HOME: "on"} if protected else {}
     if saved:
         previous[tags.HOME_ROUTE] = saved
@@ -347,7 +347,7 @@ async def test_main_reply_and_manual_thread(tmp_path, monkeypatch, installation,
             assert bool(flags.get("protected_home_v1")) == protected
             assert await choices(h) == previous
             mode = await h.store.submit(lambda conn: tags.setting(conn, tags.HOME_ROUTE))
-            assert mode == (saved or "off")
+            assert mode == (saved or ("off" if installation == "new" else "on"))
             offered = {key: True for key in ("thread_home_v2", "protected_home_v1") if flags.get(key)}
             sent = await app.rpc("send", stream_id=stream, msg_id="first", message="Hello", **offered)
             assert sent.get("receipt_id"), sent
@@ -366,7 +366,7 @@ async def test_main_reply_and_manual_thread(tmp_path, monkeypatch, installation,
                 if protected:
                     choice = {"tags": [required["first"]]}
                     if mode == "on":
-                        choice["places"] = []
+                        choice = {"places": []}
                     else:
                         refused = await desk("assistant.classify", request_id="no-handover", **args,
                                              inputs={"first": dict(choice, places=[])})

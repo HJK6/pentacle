@@ -795,6 +795,27 @@ async def test_expired_hold_restores_an_early_completion_before_the_hour(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("early", [False, True])
+async def test_a_fresh_answer_keeps_the_thread_open_for_its_own_hour(tmp_path, monkeypatch, early):
+    """The desk's rule needs nothing new: held until an hour after the last answer, the same check comes back."""
+    from test_thread_status import update
+
+    async with live(tmp_path, preview=False) as h:
+        source = await decide(h)
+        said = tags.instant(source.pop("happened_at"))
+        at = said + (timedelta(minutes=2) if early else QUIET)
+        if early:
+            await update(h, "early", [dict(kind="progress", source=source, outcome="Done", done=True)])
+        assert await look(h, monkeypatch, at) == ["done"]
+        assert "less than an hour old, first keep it open until an hour after that answer" in (await asked(h, monkeypatch))[h.thread]
+        until = at + QUIET
+        await reviewed(h, h.desk, keep_open_until=tags.timestamp(until))
+        assert not await look(h, monkeypatch, until - timedelta(seconds=1))
+        await h.store.submit(lambda c: (c.execute("UPDATE v2_thread_reviews SET keep_open_until='2020-01-01T00:00:00Z'"), c.commit()))
+        assert await look(h, monkeypatch, until + timedelta(seconds=1)) == ["done"]
+
+
+@pytest.mark.asyncio
 async def test_early_signal_cannot_finish_over_an_unanswered_message(tmp_path):
     from test_thread_status import update
     from test_thread_rolling import show

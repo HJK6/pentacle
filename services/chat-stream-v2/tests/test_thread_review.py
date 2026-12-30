@@ -15,7 +15,7 @@ from test_thread_points import GOAL, OTHER, SPEC, lookup, numbers, ready, spec, 
 from test_thread_post_wire import daemon
 from test_thread_registry import OPERATOR, command
 from test_thread_status import input_source, read, update
-from test_thread_status_enforcement import desk_input, finish_turn, notice_rows, provider_event
+from test_thread_status_enforcement import desk_input, enable, finish_turn, notice_rows, provider_event
 from thread_items import items
 
 UNSETTLED = "thread_close_unsettled"
@@ -760,16 +760,49 @@ async def test_due_threads_are_read_from_the_record_and_message_times(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_digest_points_to_the_read_and_copies_nothing(tmp_path, monkeypatch):
+async def test_the_digest_and_the_due_list_say_what_a_thread_is_missing(tmp_path, monkeypatch):
     from message_envelopes import match_message_envelope
     from test_assistant_recovery_command import OLD
+    from test_thread_status import public_thread
 
     monkeypatch.setenv("PENTACLE_ASSISTANT_PRIMARY_NAME", "fixture")
     async with daemon(tmp_path) as h:
-        await ready(h)
+        desk = await public_thread(h)
+        await enable(h)
         digest = h.composite.front_desk_digest
         digest.thread_ledger, digest.mode = h.ledger, "on"
-        await digest.ingress(target_stream_id=OLD, body="Routine context", msg={"tell_id": "routine"}, verb="tell")
-        await digest.tick()
-        offer, = digest.offers.values()
-        assert match_message_envelope(offer["body"])["due_threads"] == "agent-orch thread-ledger thread due"
+        title = (await command(h, "show", h.thread))["title"]
+
+        async def said(key):
+            """The due threads of the next digest. The desk's own list says the same about them."""
+            await digest.ingress(target_stream_id=OLD, body="Routine context", msg={"tell_id": key}, verb="tell")
+            await digest.tick()
+            first, *named = match_message_envelope([*digest.offers.values()][-1]["body"])["due_threads"].split("\n")
+            assert first == thread_review.DUE_COMMAND
+            digest.offers.clear()
+            listed = (await command(h, "due", caller=desk))["text"].split("\n")
+            assert [line for line in listed if line.startswith(title)] == named
+            return named
+
+        assert await said("bare") == [
+            f"{title} ({h.thread}): no lane, no objective. Set the lane with: agent-orch thread-ledger thread file "
+            f"{h.thread} --expected-filing 0 --home-lane LANE_ID"]
+        await filed_lane(h, desk)
+        assert await said("filed") == [f"{title} ({h.thread}): no objective."]
+        goal = await input_source(h, "goal", "Build it")
+        await update(h, "objective", [{"kind": "objective", "text": "Goal", "source": goal}])
+        assert await said("complete") == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_threads_without_a_place_are_named(tmp_path, monkeypatch):
+    async with daemon(tmp_path) as h:
+        desk = await ready(h)
+        monkeypatch.setattr(thread_review, "NAMED", 0)
+        more = "1 more without a lane or an objective."
+        assert (await command(h, "due", caller=desk))["text"].split("\n")[0] == more
+        with monkeypatch.context() as private:
+            private.setattr("thread_direct.audience", lambda *_: "operator:private")
+            assert more not in (await command(h, "due", caller=desk))["text"]
+        await h.store.put(tags.STATUS_ENFORCEMENT, "off")
+        assert more not in (await command(h, "due", caller=desk))["text"]

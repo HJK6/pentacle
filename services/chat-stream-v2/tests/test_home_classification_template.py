@@ -13,10 +13,10 @@ from test_thread_home_route import (COMPOSITE_CHAT, SEAT_A, SEAT_B, journey_of, 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 
-async def submit(h, row, inputs, actor=SEAT_A):
+async def submit(h, row, inputs, actor=SEAT_A, request="one attempt"):
     async with seat(h, actor) as desk:
         return await desk("assistant.classify", composite_stream_id=COMPOSITE_CHAT,
-                          dispatch_id=row["dispatch_id"], request_id="one attempt", inputs=inputs)
+                          dispatch_id=row["dispatch_id"], request_id=request, inputs=inputs)
 
 
 async def untouched(h):
@@ -35,22 +35,22 @@ def test_rejected_sequence_then_one_new_chat(tmp_path, monkeypatch):
         row, own = await say(h, client, "stock", text=text)
         tag = "thread:" + own
         async def reject(code, **choice):
-            reply = await submit(h, row, {"stock": {"tags": [tag], **choice}})
+            reply = await submit(h, row, {"stock": choice})
             assert reply["error_code"] == code
             await untouched(h)
             assert pane.created == 0
             assert reply["classification_instructions"] == home_handover.INSTRUCTIONS
-            assert reply["classification_template"] == {"stock": {"tags": [tag], "places": None}}
-            assert reply["classification_example"] == {
-                "stock": {"tags": [tag], "places": [{"new": "Title"}], "ongoing": True}}
-            assert tag in reply["error"] and "stock" in reply["error"]
+            assert reply["classification_template"] == {"stock": {"places": None}}
+            assert reply["classification_example"] == {"stock": {"places": [{"new": "Title"}], "ongoing": True}}
+            assert "stock" in reply["error"] and tag not in reply["error"]
             assert "example)" not in json.dumps(reply)
             assert shlex.split(reply["classify_command"])[-4:] == ["--request-id", "one attempt", "--inputs-json", "-"]
             return reply
         await reject("home_places_required")
         await reject("home_discussion_open_thread_required", places=[own])
         manual = await opened(h, "Demo library stocktake")
-        await reject("assistant_classify_tags_invalid", tags=["thread:" + manual[:8]], places=[manual[:8]])
+        await reject("home_places_invalid", tags=[tag, "general_question"], places=[])
+        await reject("home_places_invalid", places=[manual[:8]])
         retry = await reject("home_discussion_lead_required", places=[manual], ongoing=True)
         decision = retry["classification_example"]
         decision["stock"]["places"][0]["new"] = "Library stocktake"
@@ -73,14 +73,13 @@ def test_pending_unedited_and_partial_decisions(tmp_path, monkeypatch):
         await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
         row, own = await say(h, client, "work")
         await say(h, client, "hello", text="Hello")
-        tag = "thread:" + own
         view = await pending(h, row)
         inputs = view["classification_template"]
-        assert inputs == {key: {"tags": [tag], "places": None} for key in ("work", "hello")}
+        assert inputs == {key: {"places": None} for key in ("work", "hello")}
         blind = await submit(h, row, inputs)
         assert blind["error_code"] == "home_places_invalid" and blind["classification_template"] == inputs
         await untouched(h)
-        inputs["work"] = {"tags": [tag, "idea"], "places": [h.thread], "ongoing": True}
+        inputs["work"] = {"places": [h.thread], "ongoing": True}
         reply = await submit(h, row, inputs)
         assert reply["classification_template"] == inputs
         await untouched(h)
@@ -96,8 +95,7 @@ def test_manual_chat_rejects_entire_batch_without_dispatch(tmp_path, monkeypatch
         row, own = await say(h, client, "a")
         await say(h, client, "b")
         manual = await opened(h, "Library")
-        choices = {"a": {"tags": ["thread:" + own], "places": [{"new": "Colors"}]},
-                   "b": {"tags": ["thread:" + own], "places": [manual]}}
+        choices = {"a": {"places": [{"new": "Colors"}]}, "b": {"places": [manual]}}
         refused = await submit(h, row, choices)
         assert refused.get("error_code") == "home_discussion_lead_required", refused
         await untouched(h)
@@ -124,3 +122,56 @@ def test_explicit_off_still_opens_legacy_discussion(tmp_path, monkeypatch):
         target = (await open_one("original"))["chat"]["stream_id"]
         assert pane.created == h.inputs_at(target) == 1
     home(tmp_path, monkeypatch, journey)
+
+
+def test_the_dispatch_leaves_the_decision_form_to_the_lookup(tmp_path, monkeypatch):
+    async def body(h, client):
+        row, _ = await say(h, client, "one")
+        text = json.loads(row["route_json"])["direct_envelope"]["wire_body"]
+        assert "Follow classification_instructions" in text and "required_thread_tags" not in text
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_the_service_files_the_home_tag_and_keeps_earlier_tags(tmp_path, monkeypatch):
+    """Both blind tests failed on a tag that the desk added. It now names the place only."""
+    async def body(h, client):
+        from test_home_handover import desk_answer
+
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        row, own = await say(h, client, "work")
+        hello, _ = await say(h, client, "hello", text="Hello")
+
+        def mark(conn):
+            with conn:
+                entry = thread_tags.operator_entry(conn.execute(
+                    "SELECT * FROM v2_assistant_composite_routes WHERE input_identity='work'").fetchone())
+                thread_tags.add_tags(conn, entry, [("issue", "")], origin="classify")
+        await h.store.submit(mark)
+        view = await pending(h, row)
+        assert not any(word in view["classification_instructions"] for word in
+                       ("required_thread_tags", "issue", "idea ", "management", "goal", "lane", "inline"))
+        inputs = {"work": {"places": [h.thread], "ongoing": True}, "hello": {"places": [], "ongoing": False}}
+        saved = await submit(h, row, inputs)
+        assert saved["status"] == "committed" and saved["pass"]["classification"] == {
+            "hello": {"places": [], "tags": ["thread:" + own]}}
+        for again in (inputs, {**inputs, "hello": {"places": []}}):
+            replay = await submit(h, row, again)
+            assert replay["status"] == "replayed" and replay["receipt"] == saved["receipt"]
+
+        async def tags(key):
+            return await h.store.read_feature(
+                lambda c: sorted(thread_tags.live_tags(c, ("operator_message", COMPOSITE_CHAT, key))))
+        assert await tags("work") == [("issue", ""), ("thread", own)] and await tags("hello") == [("thread", own)]
+        part, = (await pending(h, row))["home_parts"]
+        assert part["state"] == "queued" and part["tags"] == ["issue", "thread:" + own]
+        await desk_answer(h, hello)
+        await pump(h, expire=True)
+        view = await pending(h, row)
+        assert view["classification_template"] == {"work": {}}
+        refused = await submit(h, row, {"work": {"places": []}}, request="returned")
+        assert refused["error_code"] == "home_places_conflict" and refused["classification_template"] == {"work": {}}
+        reply = await submit(h, row, {"work": {}}, request="returned")
+        assert reply["status"] == "committed", reply
+        assert await tags("work") == [("issue", ""), ("thread", own)]
+        await desk_answer(h, row)
+    journey_of(tmp_path, monkeypatch, body)

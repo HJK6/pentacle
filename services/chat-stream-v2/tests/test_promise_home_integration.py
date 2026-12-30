@@ -287,7 +287,6 @@ def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, m
         await enable(h)
         await cutoff(h)
         await rpc(h, "setting.set", name=thread_tags.PROTECTED_HOME, value="on")
-        await h.store.put(thread_tags.HOME_ROUTE, "on")
         h.composite.dispatch = _landed
         monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
         async with clients(h, tmp_path) as devices, seat(h, SEAT_A) as desk:
@@ -295,7 +294,7 @@ def test_separate_home_post_and_delay_replay_after_the_original_time(tmp_path, m
             origin = await input_row(h, "pending-home")
             home = json.loads(origin["route_json"])["home_thread_id"]
             classified = await desk("assistant.classify", dispatch_id=dispatch, request_id="classify:" + dispatch,
-                                    inputs={"pending-home": {"tags": ["thread:" + home], "places": []}})
+                                    inputs={"pending-home": {"places": []}})
             assert classified.get("status") == "committed", classified
             preview = await desk("assistant.owed.reconcile", home_thread_id=home)
             assert (await desk("assistant.owed.reconcile", home_thread_id=home,

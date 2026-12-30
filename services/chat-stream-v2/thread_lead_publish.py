@@ -155,18 +155,10 @@ def record(conn, *, stream, thread, writer, key, message, dispatch_id=None, mess
     return stored
 
 
-def result_request(args):
-    request = args.get("result_for")
-    return isinstance(request, str) and re.fullmatch(r"home-(?:forward|input)-[0-9a-f]{64}", request)
-
-
 def post(conn, stream, args, auth, *, ledger=None, design=None):
     thread_registry.require_enabled(conn)
     fields = data_fields(args)
-    request = fields.pop("result_for") if result_request(fields) else None
     flags = promises.fields(fields)
-    if request and (flags or fields.get("status") or design is not None or not str(fields.get("message", "")).strip()):
-        raise ValueError("home_result_unavailable")
     direct_action = promises.requested(flags)
     if tags.setting(conn, tags.LEAD_PUBLISH_MODE) not in {"post", "reply"}:
         raise ValueError("thread_lead_publish_off")
@@ -206,6 +198,10 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
             raise ValueError("thread_post_invalid:" + ("attachment_ids" if design[0] is None else "dashboard_link"))
         binding = ledger.composite.owed.binding(conn)
         desk = (binding.get("stream_id"), binding.get("generation")) == (lead["stream_id"], lead["generation"])
+        if desk and not conn.execute("SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key=?",
+                                     (f"thread-post:{identity}:{key}",)).fetchone():
+            import thread_home_route
+            thread_home_route.leave_to_lead(conn, identity)
         if (not thread_leads.may_act(conn, lead["stream_id"], lead["generation"])
                 or (not desk and (thread_leads.current_lead(conn, identity) != lead
                                   or not thread_leads.lead_may_read(conn, lead["stream_id"], lead["generation"], identity)))):
@@ -239,9 +235,6 @@ def post(conn, stream, args, auth, *, ledger=None, design=None):
         if str(exc) == "assistant_publication_idempotency_conflict":
             raise ValueError("thread_post_conflict") from exc
         raise
-    if request:
-        import home_results
-        home_results.link(conn, ledger, identity, lead, request, stored)
     tags.publication_effects(conn, stored, ["thread:" + identity], actor=lead["stream_id"],
                              generation=lead["generation"], is_ack=False, tags_present=True)
     return stored
@@ -264,4 +257,4 @@ async def fanout(composite, stored):
 
 
 def receipt(stored):
-    return {name: stored[name] for name in ("publication_key", "event_id", "duplicate", "home_event_id", *promises.RECEIPT) if name in stored}
+    return {name: stored[name] for name in ("publication_key", "event_id", "duplicate", *promises.RECEIPT) if name in stored}

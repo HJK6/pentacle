@@ -33,6 +33,11 @@ LEAD = (
     "Use a question card for any decision the operator owes. Link the full current plan for approval. "
     "Keep builds, QA and releases in the lane."
 )
+PRIVATE = (
+    "This work is private. The user reads everything you write in this chat, so do not describe the work there, before or after "
+    "it. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have nothing else to "
+    "ask or tell the user, end this turn with just: Nothing new."
+)
 
 
 async def decide(h, key="labels", *, progress=True):
@@ -53,7 +58,7 @@ async def lead_messages(h):
 
 def exact_ping(h, row):
     assert json.loads(row["metadata"])["thread_id"] == h.thread
-    assert row["body"] == ensure_notice_marker(row["notice_id"], LEAD)
+    assert row["body"] == ensure_notice_marker(row["notice_id"], LEAD + "\n\n" + PRIVATE)
 
 
 async def test_cutover_and_restart_use_one_unresolved_change(tmp_path):

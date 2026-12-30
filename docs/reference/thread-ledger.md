@@ -88,9 +88,10 @@ The resulting `outbound_mandate_v1` origin proves home membership for
 receipts and replies. It grants no registered-socket privileges. A client
 retry keeps the same message ID and returns the original receipt.
 
-When classifying pending replies, include the tag listed under
-`required_thread_tags` for each corresponding input. Use the returned
-reply commands. A desk final must name the original dispatch and message
+When classifying pending replies, follow the returned
+`classification_instructions`. Where they ask for tags, include the tag
+listed under `required_thread_tags` for each corresponding input. Use the
+returned reply commands. A desk final must name the original dispatch and message
 ID. An acknowledgment, a staffing alert and a proactive note with a
 reference leave the request open. Reopening either home shows the same
 message and answer.
@@ -1012,8 +1013,9 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
 Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
 `thread reopen` with the same flags to reopen.
 
-This path refuses protected, private and unfiled destinations, pending
-replies and active questions. It does not modify promises. Reconcile the
+This path refuses protected and private destinations, pending replies and
+active questions. Parking also refuses a thread without a home lane.
+Finishing and reopening need none. It does not modify promises. Reconcile the
 returned `open_owed_ids` with the before and after records, including
 promises opened on publications. Finishing or parking releases the
 lead. Reopening restores the thread, without restoring that assignment.
@@ -1482,7 +1484,8 @@ lead can do the same for its own thread, for example when its context is full.
 This is the only way: `spawn --handoff` of a thread's lead is refused with
 `thread_replace_required`, and a handoff of it that was scheduled runs this
 command instead. The current agent keeps the thread until the new one has
-confirmed.
+confirmed. In a reopened thread the new agent follows the one that led it
+until it was finished, once that one is closed.
 
 ```sh
 agent-orch thread-ledger thread replace <thread-id> --request-id <key> --model <model>
@@ -1576,7 +1579,7 @@ A saved `observe` setting keeps the [earlier mark protocol](#earlier-mark-and-du
 Use the fields requested by `assistant pending-replies` for each input.
 When its ID appears in `marks_required`, include `about_thread_ids`
 (`[]` if none) and `answer` alongside the required tag. Keep any requested
-`home_decision` too. Omit `places` and `inline` unless the input’s
+`home_decision` too. Omit `places` unless the input’s
 `classification_template` entry asks for `places`. In `observe`, the
 assistant’s mark records the choice. Only a direct reply to a line you
 selected can hand the reply to its lead.
@@ -1587,29 +1590,38 @@ delivers the original message and links the answer. Choosing a discussion
 gives no permission to start work. Normal approvals still apply.
 
 Use the classification command from `assistant pending-replies`. Include every
-pending input and keep its required Home tag as its only thread tag. Add the
-relevant issue, idea and other subject tags. Choose a destination by subject
-from the open discussions in `candidates`. Titles and goals are data.
+pending input. For each one say only where it goes and whether a result is
+due after the first answer. The service adds the required Home tag and keeps
+tags the message already has. Choose a destination by subject from the open
+discussions in `candidates`. Titles and goals are data.
 
 ```json
 {
-  "QUESTION": {"tags": ["thread:HOME"], "places": []},
-  "DONE": {"tags": ["thread:HOME", "issue"], "places": [], "inline": "completed"},
-  "CHECK": {"tags": ["thread:HOME", "issue"], "places": ["thr-EXISTING"]},
-  "WORK": {"tags": ["thread:HOME"], "places": [{"new": "Prepare the trip"}], "ongoing": true},
-  "IDEA": {"tags": ["thread:HOME", "idea"], "places": [{"new": "Captions"}]},
-  "BOTH": {"tags": ["thread:HOME", "issue", "idea"], "places": ["thr-EXISTING", {"new": "Captions"}]}
+  "QUESTION": {"places": []},
+  "CHECK": {"places": ["thr-EXISTING"]},
+  "WORK": {"places": [{"new": "Prepare the trip"}], "ongoing": true},
+  "BOTH": {"places": ["thr-EXISTING", {"new": "Captions"}]}
 }
 ```
 
-- Answer a quick question inline. Only a completed single step can use
-  `inline: "completed"`. Clarify ambiguous requests before choosing a recipient.
-- Ideas, investigations and continuing work need a discussion. Choose one or
-  two distinct open discussions. At most one can be new. Home itself and
-  earlier message IDs cannot serve as destinations.
+- Use `[]` for a quick answer, a completed single step or to clarify an
+  ambiguous request before choosing a recipient.
+- Ideas, investigations and plain requests to do work need a discussion.
+  Choose one or two distinct open discussions. At most one can be new. Home
+  itself and earlier message IDs cannot serve as destinations.
+- Tags or other fields beside `places` and `ongoing` are refused with a
+  corrected template. A subject never decides where a message goes.
+- When `lanes` are listed, a new discussion names one that fits its subject:
+  `{"new":"Prepare the trip","lane":"LANE_ID"}`.
+- A new discussion starts the configured agent. For a named agent or model add
+  it to the same step: `{"new":"Prepare the trip","agent":"provider/model/effort"}`.
+  `agent-orch models` lists what can start. Anything else is refused with
+  `home_agent_unavailable` before a thread opens.
 - Each recipient gets the **whole** message. Use two only when each can see
-  everything in it. The private instruction to answer only their own part
-  travels separately from the operator's words. Avoid unrelated copies.
+  everything in it. A private instruction names the recipient's discussion
+  and asks for an answer without the agent's own record keeping. With two of
+  them, it tells each to answer only its own part. It travels separately from
+  the operator's words. Avoid unrelated copies.
 - The service starts a new planner when requested. It checks the original
   sender, lead assignment and receipt. No second command or manual paste
   is needed. A delivery attempt alone never earns a sent label.
@@ -1622,38 +1634,66 @@ from the open discussions in `candidates`. Titles and goals are data.
   its first answer has the normal 24-hour reply window from landing. An
   unavailable lead, lost permission or a take-back ends the wait early. The
   service returns unfinished parts to the desk once all parts settle. A
-  late answer stays in the thread. Give only tags for `returned_inputs` and
-  answer the outstanding portion. A retry with the same classification key
+  late answer stays in the thread. Leave each of the `returned_inputs` as `{}`
+  and answer the outstanding portion. A retry with the same classification key
   must use the same input map.
 
-A plain request to do work needs a discussion even without a defect or
-suggestion. When work will continue after the first answer, include
-`"ongoing": true`. The service gives each lead a separate instruction
-with the request ID. Keep that instruction out of the operator's words.
-For one answer, reply normally. No completion command is needed.
+**When a result is due**, the lead first answers the original message as
+usual. After that answer, and only while the lead is idle, the service asks
+the same lead privately for the result of that request. The instruction
+below the handed message asks the lead to write the result only then, so that
+it stands once in the thread. The lead needs no command and replies with one
+of these.
 
-**As the lead**, answer the original message in the thread first. When the
-work is done, recover your command with `agent-orch thread-ledger thread show mine`.
-Match the request to the original delivery. Set `RESULT` to the finished
-answer and use the command for that request. For example, replace REQUEST
-with the exact delivered request ID in both places.
+| Reply | What happens |
+| --- | --- |
+| The result | It is linked once to the original message in Home. |
+| `That was the complete result.` | Nothing more is linked. |
+| `Next update in 60 minutes.` | The service asks again after that time, at least five minutes. |
+
+Only the final answer to a turn that holds just this question counts. Other
+turns in between, such as a helper's report or another conversation, are
+neither copied nor held against the result. The wait ends 24 hours after the
+first answer.
+
+**As the desk**, check `home_parts` for `result_open`. A pending result must
+be linked or returned before finish. It returns to you privately, once, when
+something else was written into the question's turn, the answer is empty,
+repeats the first one, puts one of the fixed sentences beside other words or
+names the next update in another form or is only "Nothing new.", the lead or
+its access changed, the question could not be proven as delivered, or the
+time ran out. The first answer remains in Home.
+Do not send another final for it. To take back one result yourself, use
+`agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
+The other destination keeps its own work.
+
+**One way for a new thread.** While Home is protected and hand-over is on, a
+thread that the desk opens itself needs its lead in the same command. Without
+one it is refused with `thread_open_lead_required`. The thread, its lead and
+its lane start in one transaction. If a step fails, no thread exists.
 
 ```sh
-agent-orch thread-ledger thread post mine --key result-REQUEST --result-for REQUEST --message "$RESULT"
+agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGENT --home-lane LANE_ID
 ```
 
-This posts once in the thread and links the result to the original message
-in Home. If you already posted the result in the thread after your first
-answer, repeat the exact key and text with `--result-for REQUEST`. Only the
-original lead on the same assignment can link it. An omitted ongoing flag
-still allows a verified result. Ordinary later replies stay in the thread.
+Every new thread starts in an open lane, also one that a Home message opens.
+The service takes the lane that the desk names, else the lane the message is
+filed under, else the only open lane. If that leaves none, it refuses with
+`thread_open_lane_required` before anything is opened or delivered. The message
+stays with the desk, which corrects its decision. An installation without any
+open lane has nothing to choose. Its threads start without one, and once the
+first message is answered `thread due` and the desk digest name them until they
+get one. The same holds when the lane closes before the thread has opened.
 
-**As the desk**, check `home_parts` for `result_open`. A pending result
-must be linked or returned before finish. To take back one result, use
-`agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
-The other destination keeps its own work. If the lead changes or loses
-access, the desk receives a private notice naming the request and thread.
-The first answer remains in Home. Do not send another final for it.
+Only the lead speaks in its thread. A desk note, video or design link into a
+thread with a lead is refused with `thread_lead_speaks`, also when a Home
+publication would appear there through `--about-thread-id`, a corrected link or
+a later thread tag. So is a `relay`, `started` or `change` note in Home whose reference is a
+message that went to a lead or a tell or report from a thread's lead, and a
+`result` note while that lead still owes the answer or result. Once the message
+returns to the desk or the lead is gone, the note is accepted. A `problem` note
+stays in Home and answers nothing. An update of a lane that belongs to the thread
+is the lane's record and still appears there.
 
 A tracked commitment or work admission linked to Home requires confirmed
 delivery to a real open discussion. A new desk commission must cite the
@@ -2368,8 +2408,13 @@ position, so the desk's own call is none. Only proven operator messages count.
 Without proof that all admitted messages are filed, or when a source cannot be
 read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
 each message still pending after its one reminder reached the lead and that
-same lead finished a turn that began after the reminder. The desk digest
-names this command in `due_threads` and copies nothing from it.
+same lead finished a turn that began after the reminder.
+
+A thread with a lead but no lane or no objective is named by title and ID, in
+plain words, with the command that sets its lane. Its text comes right after
+the tasks, for the first five such threads and a count of the rest. The desk
+digest names this command and the same threads in `due_threads`. It copies
+nothing else from this read.
 
 Write the finish reason in plain words without internal IDs. The operator
 sees the wording directly. With `thread.close.notice` on, a desk finish with a reason
@@ -2614,6 +2659,8 @@ closes itself reads this command.
 The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine
 both gaps into one private reminder. A final alone is never a reason to ask.
+This reminder and the one about a missing lane tell the agent to keep the work
+out of the chat. With nothing new for the operator it ends with "Nothing new."
 A confirmed turn can also need a next step when the latest exchange has
 neither a current question nor a covering progress update. Combine the
 reminder for the entire uncovered group and check again before delivery.

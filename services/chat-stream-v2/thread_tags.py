@@ -78,7 +78,7 @@ DEFAULTS = {
     LANE_OWNERSHIP: "off",
     START_REQUIRE: "on",
     PLANNER: "claude/claude-fable-5-2/high",
-    LEAD_PUBLISH_MODE: "reply", HOME_ROUTE: "off",
+    LEAD_PUBLISH_MODE: "reply", HOME_ROUTE: "on",
     STATUS_ENFORCEMENT: "on",
     CLOSE_CHECK: "on",
     CLOSE_NOTICE: "on",

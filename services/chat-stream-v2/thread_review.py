@@ -20,6 +20,8 @@ INVALID = "thread_place_invalid"
 UNSETTLED = "thread_close_unsettled"
 UNAUTHORIZED = "thread_ledger_unauthorized"
 NOTHING_DUE = "No threads are due."
+DUE_COMMAND = "agent-orch thread-ledger thread due"
+NAMED = 5
 STREAM = re.compile(r"[^\s:]+:[^\s]+")
 # Seats the release checks spawn. Sends to them are not the operator's attention.
 TEST_CHAT = re.compile(r"[^:]+:(?:v2-)?fleet-smoke-")
@@ -82,6 +84,38 @@ def missing_basics(conn, identity, history, record, seen):
 def reader_missing(conn, ledger, identity, actor, history):
     seen = points.visible(conn, ledger, identity, actor, history, strict=True)
     return missing_basics(conn, identity, history, _record(conn, identity), seen)
+
+
+def without_place(conn, ledger, actor):
+    """One plain line for each of the first threads whose lead works without a lane or an objective."""
+    from thread_organization import filing
+    from thread_review_events import visible
+    from thread_status import SOURCE_ERRORS, _history
+
+    lines, more = {}, 0
+    if not enforcement.enabled(conn):
+        return lines, []
+    for row in conn.execute(registry.CURRENT + " ORDER BY t.rowid", (ledger.composite_stream,)).fetchall():
+        identity = row["thread_id"]
+        try:
+            if not visible(conn, ledger, identity, placement=True):
+                continue
+            history = _history(conn, identity)[0]
+            # Reading the points is only needed when the plain records leave something open.
+            missing = (missing_basics(conn, identity, history, _record(conn, identity), [])
+                       and reader_missing(conn, ledger, identity, actor, history))
+            sequence = filing(conn, identity)["sequence"]
+        except SOURCE_ERRORS:
+            continue
+        if missing and len(lines) == NAMED:
+            more += 1
+        elif missing:
+            lines[identity] = f"{row['title']} ({identity}): " + ", ".join(
+                words for name, words in (("home", "no lane"), ("objective", "no objective")) if name in missing) + "."
+            if "home" in missing:
+                lines[identity] += (f" Set the lane with: agent-orch thread-ledger thread file {identity} "
+                                    f"--expected-filing {sequence} --home-lane LANE_ID")
+    return lines, [*lines.values(), *([f"{more} more without a lane or an objective."] if more else [])]
 
 
 def answered(conn, identity):
@@ -395,9 +429,12 @@ def due(conn, ledger, args, role, actor, now=None):
     # A thread that waits for the desk is due whether or not reviews are on, and it comes first.
     tasks = thread_staffing.due(conn, ledger, actor)
     result = _due(conn, ledger, actor, now or datetime.now(timezone.utc))
-    if tasks:
-        lines = [item["text"] for item in tasks]
-        result["text"] = "\n".join(lines if result["text"] == NOTHING_DUE else [*lines, result["text"]])
+    named, lines = without_place(conn, ledger, actor)
+    lines = [item["text"] for item in tasks] + lines
+    if lines:
+        bare = tuple(f"{identity} unplaced " for identity in named)
+        rest = [line for line in result["text"].split("\n") if line != NOTHING_DUE and not line.startswith(bare)]
+        result["text"] = "\n".join([*lines, *rest])
     return {"tasks": tasks, **result}
 
 

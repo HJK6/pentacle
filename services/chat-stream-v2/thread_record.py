@@ -176,6 +176,9 @@ def publication_target(conn, ledger, stream, targets, prior, dispatch, members):
                     raise ValueError("thread_writer_upgrade_required")
         else:
             _appendable(conn, current, proactive=True)
+            if not protected:
+                import thread_home_route
+                thread_home_route.leave_to_lead(conn, identity)
     return identity
 
 
