@@ -611,9 +611,13 @@ class OutboundNoticeQueue:
             return "retry"
         tracking = kind == "work_item_tracking" or resolved_notice(row, metadata)
         work_notice = False
+        operator_attachment = (kind == "thread_delivery" and isinstance(metadata, dict)
+                               and metadata.get("delivery_path") == "operator_attachment")
         if kind == "thread_delivery":
             # A subsequent filing cannot turn a private home film into files for another lead.
-            if any(item.get("mime") == "video/mp4" for item in metadata.get("attachments") or ()):
+            if isinstance(metadata, dict) and any(
+                isinstance(item, dict) and item.get("mime") == "video/mp4" for item in metadata.get("attachments") or ()
+            ):
                 await self._terminal(row, "attachment_unavailable", "video belongs to the original recipient")
                 return "terminal"
             import thread_work_notice
@@ -783,7 +787,7 @@ class OutboundNoticeQueue:
                     or kind == "thread_delivery" and metadata.get("delivery_path") == "thread_lead"):
                 from thread_reply_duty import check_notice
                 message["_thread_work_check"] = partial(check_notice, self.owner)
-            if kind == "thread_delivery" and metadata.get("delivery_path") == "operator_attachment":
+            if operator_attachment:
                 message["_operator_video_owner"] = self.owner
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
@@ -971,12 +975,12 @@ class OutboundNoticeQueue:
             if refusal:
                 return await self._retry(row, code or "promise_input_pending", "verify current desk and original receipt",
                                          proof_pending=True)
-            if metadata.get("delivery_path") == "operator_attachment" and code in {
+            if operator_attachment and code in {
                 "operator_videos_disabled", "operator_video_receiver_unavailable",
             }:
                 await self._terminal(row, code, "check the receiver installation before resending")
                 return "terminal"
-            if metadata.get("delivery_path") == "operator_attachment" and code == "thread_reply_superseded":
+            if operator_attachment and code == "thread_reply_superseded":
                 await self._terminal(row, code, "attachment recipient is no longer authorized")
                 return "terminal"
             if reminder and code == "assistant_owed_stale":

@@ -85,6 +85,7 @@ from store_assistant_binding import (
 from assistant_lane_rulings import RULING_REQUESTS_DDL, ASSISTANT_LANE_OWNERSHIP_DDL, RULING_AUDIT_DDL
 from voice_answers import VOICE_ANSWER_ACKS_DDL, VOICE_ANSWER_BINDINGS_DDL, VoiceAnswersStoreMixin
 import store_attachments as operator_documents
+from store_attachments import VIDEO_COMMAND
 import store_consent as consent
 from store_qa import QaStoreMixin, SpecInputsUnavailable, spec_binding_source
 from store_exchange import ExchangeStoreMixin
@@ -1747,9 +1748,6 @@ class _ProviderExposure(NamedTuple):
     subject: _MaterializedInputDisplay | None = None
     wires: tuple[str, ...] = ()
     uncertain: bool = False
-
-
-from operator_videos import COMMAND as VIDEO_COMMAND
 
 
 def _materialization_syntax(wire):

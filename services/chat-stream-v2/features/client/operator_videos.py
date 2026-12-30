@@ -13,14 +13,13 @@ from chat_attachment_types import verified_uploader
 from chat_video_place import PlaceAway
 from chat_video_types import is_video_id
 from sessions import VerbError
-from store_attachments import auth_fingerprint
+from store_attachments import VIDEO_COMMAND as COMMAND, auth_fingerprint
 
 DISABLED = "operator_videos_disabled"
 UNVERIFIED = "operator_video_sender_unverified"
 DENIED = "attachment_unavailable"
 CONFLICT = "send_request_conflict"
 PREFIX = "attachment-delivery:"
-COMMAND = "Fetch the attachment with agent-orch fetch-attachments "
 PIECE = 512 * 1024
 DDL = """CREATE TABLE IF NOT EXISTS v2_operator_media (
     locator TEXT PRIMARY KEY, kind TEXT NOT NULL, origin TEXT NOT NULL,

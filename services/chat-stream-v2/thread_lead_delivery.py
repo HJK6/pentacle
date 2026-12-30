@@ -204,7 +204,7 @@ def may_move(conn, notice, metadata, generation, target, target_generation):
     """
     identity = notice["notice_id"]
     if notice["kind"] == "thread_delivery":
-        if metadata.get("delivery_path") == "operator_attachment":
+        if not isinstance(metadata, dict) or metadata.get("delivery_path") == "operator_attachment":
             return False
         from thread_work_notice import owns
         if owns(identity):

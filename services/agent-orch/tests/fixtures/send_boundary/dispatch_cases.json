@@ -1002,6 +1002,16 @@
     "not_applicable": null
   },
   {
+    "command": "fetch-attachments",
+    "argv": [
+      "fetch-attachments",
+      "0123456789abcdef0123456789abcdef"
+    ],
+    "handler": "agent_orch.fetch_attachments.run",
+    "network_entry": "fetch",
+    "not_applicable": null
+  },
+  {
     "command": "send-image",
     "argv": [
       "send-image",
