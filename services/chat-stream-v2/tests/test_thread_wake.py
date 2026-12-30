@@ -323,7 +323,8 @@ def test_message_after_settlement_starts_new_wake_and_keeps_event_trigger(tmp_pa
         ]
         assert not await tick(h, FUTURE)
         await decide(h, other, "finish", "completed", evidence="receipt")
-        await decide(h, other, "reopen", "resume")
+        from test_thread_registry import desk_reopen
+        await desk_reopen(h, other, "resume")
         returned, = await tick(h)
         assert returned["thread_id"] == identity and returned["trigger_sequence"]
         assert not await tick(h)

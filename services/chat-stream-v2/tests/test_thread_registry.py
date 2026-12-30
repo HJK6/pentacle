@@ -26,6 +26,28 @@ async def command(h, action, identity=None, *, caller=OPERATOR, **args):
     return await h.ledger.request("thread." + action, args, caller)
 
 
+async def desk_reopen(h, identity, key, **options):
+    """Resume a finished test discussion through its bound assistant with the exact approved ruling."""
+    from contextlib import closing
+    from _shared.notifications_store import NotificationStore
+    from test_thread_filing import set_stored_answer
+
+    binding = await h.ledger.composite.binding()
+    desk = dict(token_verified=True, stream_id=binding["stream_id"], session_generation=binding["generation"])
+    if not h.ledger.questions_path:
+        h.ledger.questions_path = str(h.ledger.store.path) + ".questions"
+    ruling = "resume-" + key
+    with closing(NotificationStore(h.ledger.questions_path)) as db:
+        args = dict(thread_id=identity, ruling_id=ruling, reason="Resume discussion",
+                    expected_revision=(await command(h, "show", identity))["revision"])
+        args.update(options)
+        proposal = await h.ledger.request("thread.proposal", dict(args, action="thread.reopen"), desk)
+        db.create_agent_question(envelope={**proposal["question"], "producer_stream_id": desk["stream_id"],
+                                           "producer_session_generation": desk["session_generation"]})
+        set_stored_answer(db, ruling, {"actor_class": "direct_operator", "actor_verified": True, "selections": ["approve"]})
+        return await h.ledger.request("thread.reopen", args, desk)
+
+
 async def opened(h, title):
     return (await command(h, "open", title=title))["thread_id"]
 
@@ -117,7 +139,11 @@ def test_state_and_title_follow_sequence_even_at_same_time(tmp_path, monkeypatch
                 args = dict(request_id=f"{action}-{len(before)}", reason="Later", due_at="2099-01-01T00:00:00Z",
                             expected_revision=(await command(h, "show", identity))["revision"])
             finished = finished or action == "finish"
-            result = await command(h, action, identity, **args)
+            async def apply():
+                if action == "reopen" and finished:
+                    return await desk_reopen(h, identity, args["request_id"], **args)
+                return await command(h, action, identity, **args)
+            result = await apply()
             # What a finish left behind is no part of the thread itself.
             result = {key: value for key, value in result.items() if key not in ("agent", "duties", "open_owed_ids")}
             assert (result["thread_id"], result["title"], result["state"]) == (identity, title, state)
@@ -130,7 +156,7 @@ def test_state_and_title_follow_sequence_even_at_same_time(tmp_path, monkeypatch
             assert (listed["thread_id"], listed["title"], listed["state"]) == (identity, title, state)
             other = "parked" if state == "open" else "open"
             assert (await command(h, "list", state=other))["threads"] == []
-            again = await command(h, action, identity, **args)
+            again = await apply()
             assert {key: value for key, value in again.items() if key not in ("agent", "duties", "open_owed_ids")} == result
             assert await timeline(h, identity) == after
             assert (await h.ledger.request("tags", subject, OPERATOR))["episodes"] == episodes["episodes"]

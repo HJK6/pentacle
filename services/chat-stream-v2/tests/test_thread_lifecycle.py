@@ -8,6 +8,9 @@ from test_thread_publish_tags import run
 
 async def decision(h, action, identity, key, **args):
     shown = await command(h, "show", identity)
+    if action == "reopen" and shown["state"] == "finished":
+        from test_thread_registry import desk_reopen
+        return await desk_reopen(h, identity, key, **args)
     return await command(h, action, identity, request_id=key,
                          expected_revision=shown["revision"], reason="Operator decision", **args)
 

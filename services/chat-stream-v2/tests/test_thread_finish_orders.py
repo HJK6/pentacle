@@ -305,8 +305,19 @@ class World:
         elif kind == "lead.set":
             args = dict(thread_id=self.t, stream=SENDER if self.lead() and self.lead()["stream_id"] == SEAT_B else SEAT_B)
         with self.conn.point("registry"):
-            result = registry.request(self.conn, self.stream, "thread." + kind, args, "operator:fixture", None,
-                                      guard=guard)
+            if kind == "reopen":
+                from test_thread_filing import set_stored_answer
+                args["ruling_id"] = "resume-" + args["expected_revision"]
+                proposal = lifecycle.proposal(self.conn, self.stream, "thread.reopen", args)
+                self.questions.create_agent_question(envelope=dict(proposal, producer_stream_id=self.desk[0],
+                                                                   producer_session_generation=self.desk[1]))
+                set_stored_answer(self.questions, args["ruling_id"],
+                                  dict(actor_class="direct_operator", actor_verified=True, selections=["approve"]))
+                result = registry.request(self.conn, self.stream, "thread.reopen", args, *self.desk,
+                                          questions_path=self.l.questions_path, guard=guard)
+            else:
+                result = registry.request(self.conn, self.stream, "thread." + kind, args, "operator:fixture", None,
+                                          guard=guard)
             if kind == "lead.set":
                 chats.register_lead(self.conn, dict(result, stream_id=self.stream))
         return result
@@ -1063,11 +1074,10 @@ async def world(fix, start, monkeypatch):
     conn.execute("UPDATE v2_send_receipt_sequence SET archive_path=''")
     conn.execute("UPDATE v2_tell_deliveries SET created_at=2000000000 WHERE tell_id LIKE 'proof-%'")
     path = str(Path("questions.db").resolve())
-    NotificationStore(path).close()
-    questions = sqlite3.connect(path)
-    questions.row_factory = sqlite3.Row
-    monkeypatch.setattr(tags, "open_questions", lambda path: nullcontext(questions))
+    questions = NotificationStore(path)
+    monkeypatch.setattr(tags, "open_questions", lambda path: nullcontext(questions._conn))
     w = World(fix, conn, other, neighbour, done, letters, path, monkeypatch)
+    w.questions = questions
     for thread in (other, neighbour):  # The one of the surviving thread has ended, the other one waits.
         shown = registry._show(conn, w.stream, thread)
         with pytest.raises(ValueError, match="thread_review_busy"):

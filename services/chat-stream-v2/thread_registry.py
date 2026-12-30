@@ -310,6 +310,9 @@ def request(conn, stream, action, args, actor, generation, *, front_desk=None, q
             return shared_view(current) if owner and owner != actor else current
         if owner and (actor != owner or action in {"thread.rename", "thread.lead.set", "thread.lead.clear"}):
             raise ValueError("thread_direct_unauthorized")
+        # Only the bound assistant can resume a finished discussion. Parked returns are unchanged.
+        if action == "thread.reopen" and current["state"] == "finished" and generation is None:
+            raise ValueError("thread_transition_invalid")
         if (action in lifecycle.ACTIONS or action == lifecycle.PREVIEW
                 or action in lifecycle.LEGACY and lifecycle.governed(conn, identity, action, args)):
             return lifecycle.request(conn, stream, action, args, actor, generation, current,

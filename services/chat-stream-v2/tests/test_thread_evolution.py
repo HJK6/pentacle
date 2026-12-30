@@ -14,6 +14,9 @@ from test_thread_registry import command, configure, opened, tag, timeline
 
 async def decide(h, action, identity, key, **args):
     item = await command(h, "show", identity)
+    if action == "reopen" and item["state"] == "finished":
+        from test_thread_registry import desk_reopen
+        return await desk_reopen(h, identity, key, **args)
     return await command(h, action, identity, expected_revision=item["revision"], reason="Operator decision",
                          request_id=key, **args)
 
