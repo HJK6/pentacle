@@ -9,12 +9,25 @@ import pytest
 from _shared import operator_auth
 from operator_videos import PREFIX
 from sessions import VerbError
+from store import Store
+import test_send_semantics
 from test_assistant_composite_addressing import COMPOSITE_CHAT, SEAT_B, SENDER, _run
 from test_operator_videos import MOBILE, activated_pull, installed, registered_append
 from test_scoped_credential import Peer
 from test_thread_record import enable, opened, prepare, rpc, show
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
+
+
+@pytest.fixture(autouse=True)
+def file_store(tmp_path, monkeypatch):
+    """An in-memory Store runs every read on its writer. The service reads a file with an archive beside it."""
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "video.db")))
+
+
+async def archive_bound(h):
+    return await h.store.read_feature(
+        lambda conn: conn.history_reader and conn.history_archive_path.is_file(), slow=True)
 
 
 def invalidate(videos, change):
@@ -115,6 +128,7 @@ def test_home_worker_to_recipient(tmp_path, monkeypatch, phase, change):
                 assert "agent-orch fetch-attachments " + locator in h.tmux.inputs[0][1]
                 original = h.tmux.inputs[0][1].split("<assistant-original-input-json>\n", 1)[1]
                 assert json.loads(original.split("\n</assistant-original-input-json>", 1)[0])["text"] == "  Cafe\u0301  "
+                assert await archive_bound(h)
                 await activated_pull(h, videos, "home", b"synthetic film")
             else:
                 assert not h.tmux.inputs and await grant(h) == (locator, 0)
@@ -285,6 +299,7 @@ def test_thread_access_never_follows_or_revives(tmp_path, monkeypatch, change):
 
     async def journey(h):
         async with thread_video(h, tmp_path) as (videos, locator):
+            assert await archive_bound(h)
             await activated_pull(h, videos, "thread", b"synthetic film")
             async with reader(h, videos) as pull:
                 await denied(pull(SENDER, "open", locator=locator))

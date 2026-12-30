@@ -449,7 +449,7 @@ class OperatorVideos:
 
         def read(conn):
             return self.authorize(conn, locator, *seat)
-        items = await self.videos.store.read_feature(read)
+        items = await self.videos.store.read_feature(read, slow=True)
         blobs = self.videos.blobs
         if action == "open":
             await self.require_receiver(seat[0])
@@ -489,7 +489,7 @@ class OperatorVideos:
             data = await self.videos._place(row).read(row["place_key"], offset, length)
         else:
             data = await blobs._run(blobs._read_slice, blobs._path_for(item["key"]), offset, length)
-        if len(data) != length or await self.videos.store.read_feature(read) != items:
+        if len(data) != length or await self.videos.store.read_feature(read, slow=True) != items:
             reject()
         return dict(reply, offset=offset, data_b64=base64.b64encode(data).decode("ascii"))
 
