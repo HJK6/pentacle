@@ -37,7 +37,8 @@ LEAD = (
 PRIVATE = (
     "This work is private, but the user reads every word you write in this chat. Write none while you work on it, also not "
     "between two commands. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have "
-    "nothing to ask or tell the user, your only words are this last line: Nothing new."
+    "nothing to ask or tell the user, your only words are this last line: Nothing new. The user does not see that line. For a report "
+    "the user asked for at a set time, always write a full sentence that names its subject instead, for example: No new offers today."
 )
 
 
@@ -60,9 +61,10 @@ async def lead_messages(h):
 def exact_ping(h, row):
     meta = json.loads(row["metadata"])
     assert meta["thread_id"] == h.thread
-    source = {field: meta["items"][-1]["source"][field] for field in SOURCE} if meta["items"] else SOURCE
+    source = meta["items"][-1]["source"] if meta["items"] else list(meta["remaining"].values())[-1]
+    source, key = {field: source[field] for field in SOURCE}, "status-" + row["notice_id"].split(":")[1][:16]
     assert row["body"] == ensure_notice_marker(
-        row["notice_id"], f"{LEAD}\n\nTo save, use exactly this form:\n{form(h.thread, source)}\n\n{PRIVATE}")
+        row["notice_id"], f"{LEAD}\n\nTo save, use exactly this form:\n{form(h.thread, source, key)}\n\n{PRIVATE}")
 
 
 async def test_cutover_and_restart_use_one_unresolved_change(tmp_path):

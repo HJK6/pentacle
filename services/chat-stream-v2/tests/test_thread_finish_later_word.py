@@ -134,7 +134,11 @@ def test_only_the_last_word_of_the_operator_closes_both(tmp_path, monkeypatch, l
         assert await refused(finish(w, SEAT_B, operator_source="close", final="Done.")) == "thread_cleanup_unauthorized"
         assert await is_open(h) and await published(w) == []
         if later == "fresh":
+            monkeypatch.setattr(h.composite, "broadcast", AsyncMock())
             assert (await finish(w, SEAT_B, operator_source="now", final="Done."))["state"] == "finished"
+            # They stand in the thread. The open main chat showed them too, without the thread's name, until a reload.
+            assert len(await published(w)) == 1
+            assert not [frame for frame, in (call.args for call in h.composite.broadcast.await_args_list) if frame["type"] == "chat.event"]
     case(tmp_path, monkeypatch, scenario)
 
 

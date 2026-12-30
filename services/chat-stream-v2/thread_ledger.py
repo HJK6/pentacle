@@ -1559,8 +1559,9 @@ class ThreadLedger:
                                                            words=words if own else None)
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
-        for stored in said:
-            await thread_lead_publish.fanout(self.composite, stored)
+        if said:
+            # Stored under the thread like its other answers, so the main chat does not get these words live either.
+            await self.composite.refresh_activity()
         if "wait_code" in result:
             result["text"] = thread_registry.lifecycle.wait_words(result["wait_code"], result["retry_at"])
         else:

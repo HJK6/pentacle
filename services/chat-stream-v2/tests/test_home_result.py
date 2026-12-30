@@ -129,7 +129,7 @@ def test_the_page_hides_the_same_three_sentences_that_the_service_gives():
     code = (Path(__file__).resolve().parents[3] / "pentacle-chat-core/src/services/privateTurns.ts").read_text(encoding="utf-8")
     line, = re.findall(r"^const FIXED_LAST_LINE = /\^\(\?:(.+)\)\$/;$", code, re.M)
     given = ("Next update in 60 minutes.", home_results.COMPLETE, "Nothing new.")
-    assert given[0] in inspect.getsource(home_results) and PRIVATE_WORK_INSTRUCTION.endswith(given[2])
+    assert given[0] in inspect.getsource(home_results) and f"this last line: {given[2]}" in PRIVATE_WORK_INSTRUCTION
     assert [next(i for i, words in enumerate(line.split("|")) if re.fullmatch(words, text.lower().rstrip("."))) for text in given] == [1, 2, 0]
     assert len(line.split("|")) == 3
 
@@ -148,9 +148,10 @@ def test_the_question_names_an_open_check(tmp_path, monkeypatch, state):
         assert ("save as met every open check" in question["body"]) is (state == "open") and h.inputs_at(SEAT_B) == 2
         if state == "open":
             # The lead can run the command as it stands.
-            assert f"thread update {h.thread} --key NEW_KEY --json <<'END'" in question["body"]
+            key = "result-" + question["notice_id"].split(":")[1][:16]
+            assert f"thread update {h.thread} --key {key} --json <<'END'" in question["body"]
             rows = json.loads(question["body"].split("<<'END'\n")[1].split("\nEND")[0])
-            assert (await rpc(h, "thread.update", h.lead, thread_id=h.thread, key="ticked", changes=rows))["changed"] == 1
+            assert (await rpc(h, "thread.update", h.lead, thread_id=h.thread, key=key, changes=rows))["changed"] == 1
         check, = (await rpc(h, "thread.status", h.lead, thread_id=h.thread))["current"]["checks"]
         assert (check["check_id"], check["state"]) == ("result", "met")
     journey_of(tmp_path, monkeypatch, body)

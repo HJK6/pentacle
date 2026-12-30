@@ -274,7 +274,7 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
                    "Keep open for a reply, decision or requested follow-up here, including a result the operator "
                    "will bring back. Respect requests to wait or preview. "
                    "Finish the thread when the conversation is over. "
-                   "Before the quiet hour, only a clear instruction of the operator to close this thread ends it. Words about a "
+                   "Before the quiet hour, only a clear request of the operator to close it, in the main chat or in the thread, ends it. Words about a "
                    "question do not, such as \"one short answer from each of you please, then it's done\". "
                    "If its last answer is less than an hour old, first keep it open until an hour after that answer "
                    "with thread place --keep-open-until. "

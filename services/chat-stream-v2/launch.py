@@ -149,7 +149,8 @@ THREAD_OUTCOME_INSTRUCTION = (
 PRIVATE_WORK_INSTRUCTION = (
     "This work is private, but the user reads every word you write in this chat. Write none while you work on it, also not "
     "between two commands. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have "
-    "nothing to ask or tell the user, your only words are this last line: Nothing new."
+    "nothing to ask or tell the user, your only words are this last line: Nothing new. The user does not see that line. For a report "
+    "the user asked for at a set time, always write a full sentence that names its subject instead, for example: No new offers today."
 )
 
 # Visible, top-level seats are the operator's durable work surface. The idle

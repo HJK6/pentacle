@@ -94,7 +94,7 @@ def _decision(conn, ledger, key, data, part, first, now):
                "source": {field: check["source"][field] for field in status.SOURCE_FIELDS}}
               for check in status._fold(records)[1].values() if check["state"] == "open" and check["sequence"] in allowed]
     finish = ("\n\nBefore you reply, save as met every open check that this result finishes. Leave out the others.\n"
-              + command(part["thread_id"], checks[-5:]) if checks else "")
+              + command(part["thread_id"], checks[-5:], "result-" + question.removeprefix(RESULT)[:16]) if checks else "")
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
         f"result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "

@@ -819,7 +819,7 @@ async def test_a_fresh_answer_keeps_the_thread_open_for_its_own_hour(tmp_path, m
         assert await look(h, monkeypatch, at) == ["done"]
         text = (await asked(h, monkeypatch))[h.thread]
         assert "less than an hour old, first keep it open until an hour after that answer" in text
-        assert "only a clear instruction of the operator to close this thread ends it" in text and ANSWERS_ONLY in text
+        assert "only a clear request of the operator to close it, in the main chat or in the thread, ends it" in text and ANSWERS_ONLY in text
         until = at + QUIET
         await reviewed(h, h.desk, keep_open_until=tags.timestamp(until))
         assert not await look(h, monkeypatch, until - timedelta(seconds=1))

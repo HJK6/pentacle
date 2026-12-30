@@ -456,8 +456,9 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
     if objective and claimed.get("objective", notice_id) == notice_id:
         metadata["objective"] = True
         message += "\nThis thread has no saved objective yet. Save it and any open checks."
-    source = items[-1]["source"] if items else None
+    source = items[-1]["source"] if items else next(reversed(fresh.values()), None)
     exact = {"source": {field: source[field] for field in status.SOURCE_FIELDS}} if source else {}
+    exact["key"] = "status-" + notice_id.removeprefix(KIND + ":")[:16]
     message += f"\n\nTo save, use exactly this form:\n{form(identity, **exact)}\n\n{PRIVATE_WORK_INSTRUCTION}"
     body = ensure_notice_marker(notice_id, message)
     if existing:

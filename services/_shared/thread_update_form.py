@@ -17,13 +17,13 @@ def mark(source=SOURCE):
     return {"kind": "mark", "classification": "query", "source": source}
 
 
-def command(thread, changes):
+def command(thread, changes, key):
     rows = ",\n ".join(json.dumps(change, ensure_ascii=False) for change in changes)
-    return f"agent-orch thread-ledger thread update {thread} --key NEW_KEY --json <<'END'\n[{rows}]\nEND\n"
+    return f"agent-orch thread-ledger thread update {thread} --key {key} --json <<'END'\n[{rows}]\nEND\n"
 
 
-def form(thread="THREAD_ID", source=SOURCE):
-    return (command(thread, example(source)) +
+def form(thread="THREAD_ID", source=SOURCE, key="KEY"):
+    return (command(thread, example(source), key) +
             "This is the complete form with example words. Send only what changed, with a new key for each save. The first save "
             "needs the objective. To tick a check, send it again with state met. While work remains, progress has result, next "
             "and owner instead of outcome and done. A message that changes nothing gets only\n"
