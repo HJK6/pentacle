@@ -256,10 +256,12 @@ def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, acto
 
 
 def write_lead_return(conn, thread_id, lead, actor, actor_generation):
-    """The record that a change of agent starts from. This agent is gone and gets nothing, so it needs no right to lead."""
+    """The record that a change of agent starts from. This agent is gone and gets nothing, so it needs no right to lead.
+
+    It names itself as the one before, which no other record does, so a timeline shows only the change that follows."""
     from store_work_lanes import sync_accountable_staffing_conn
 
-    sequence = _write(conn, thread_id, "lead_set", lead["stream_id"], lead["generation"], None, actor, actor_generation)
+    sequence = _write(conn, thread_id, "lead_set", lead["stream_id"], lead["generation"], lead, actor, actor_generation)
     sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation)
 
 

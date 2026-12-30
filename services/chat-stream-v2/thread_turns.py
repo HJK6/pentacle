@@ -47,6 +47,27 @@ def initialize(conn):
     conn.execute(mark.format("", "FROM sessions WHERE"))
 
 
+def release_staging(conn, stream, birth, *, shown=True):
+    """A new thread's agent starts hidden and is shown with its first message. That start hides nothing it says there.
+
+    'staged' stays, so this happens once. Whoever hides the run later marks it again."""
+    conn.execute("INSERT OR IGNORE INTO v2_run_marks VALUES (?,?,'staged')", (stream, birth))
+    if shown:
+        conn.execute("DELETE FROM v2_run_marks WHERE stream_id=? AND birth=? AND mark='hidden'", (stream, birth))
+
+
+def _staged_before(conn):
+    """Agents shown with their thread before the start left its mark behind, and whether their last state was visible."""
+    found = []
+    for stream, birth in conn.execute("""SELECT target,birth FROM v2_home_discussions d WHERE thread_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM v2_run_marks WHERE stream_id=d.target AND birth=d.birth AND mark='hidden')
+            AND NOT EXISTS (SELECT 1 FROM v2_run_marks WHERE stream_id=d.target AND birth=d.birth AND mark='staged')
+            """).fetchall():
+        seat, _ = thread_chat.session_row(conn, stream)
+        found.append((stream, birth, bool(seat) and seat["created_at"] == birth and seat["visibility"] in ("default", "visible")))
+    return found
+
+
 def _vetoed(conn, stream, birth):
     """What the operator may not read from this run, whatever became of it or took its name later."""
     marks = {row[0] for row in conn.execute("SELECT mark FROM v2_run_marks WHERE stream_id=? AND birth=?", (stream, birth))}
@@ -184,7 +205,11 @@ async def tick(ledger):
 
     def due(conn):
         return (_periods(conn, parent),
-                [period["assignment_sequence"] for period in _open(conn) if _due(conn, period)])
+                [period["assignment_sequence"] for period in _open(conn) if _due(conn, period)], _staged_before(conn))
+
+    def release(conn):
+        for stream, birth, shown in _staged_before(conn):
+            release_staging(conn, stream, birth, shown=shown)
 
     def register(conn):
         conn.executemany("""INSERT OR IGNORE INTO v2_thread_turn_periods(assignment_sequence,thread_id,stream_id,generation)
@@ -202,10 +227,12 @@ async def tick(ledger):
                 return step(conn, *args)
         return await ledger.write(operation, settle_on_cancel=True)
 
-    fresh, waiting = await ledger.store.read_feature(due)
+    fresh, waiting, staged = await ledger.store.read_feature(due)
+    if staged:
+        await write(release)
     if fresh:
         await write(register)
-        _, waiting = await ledger.store.read_feature(due)
+        _, waiting, _ = await ledger.store.read_feature(due)
     for sequence in waiting:
         # One page of one period at a time, so a long history never holds the writer.
         while await write(page, sequence):

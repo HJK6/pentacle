@@ -538,10 +538,14 @@ proved is not filed, and `audit` counts it. The operator's timeline adds these t
 with the same key, limit and full text. The database marks a run for good
 in the transaction that hides it or gives it a protected role
 (`v2_run_marks`), so nothing of it is read again, also when it is shown again
-or another run takes its name. Runs from before this table are judged by
-their last recorded state. Which roles are protected is the operator's own
-setting, so taking a role out of it shows the turns of its agents. The audit
-gives only totals of filed, withheld and unproven turns, to every caller.
+or another run takes its name. The one exception is the agent of a new thread
+from the main chat. It starts hidden and is shown with its first message, so
+that start hides nothing it says in the thread. Threads from before this rule
+are released once, unless their agent was hidden when the service checked.
+Runs from before this table are judged by their last recorded state. Which
+roles are protected is the operator's own setting, so taking a role out of it
+shows the turns of its agents. The audit gives only totals of filed, withheld
+and unproven turns, to every caller.
 <a id="what-a-lead-reads"></a>The desk and other seats never read a turn. The
 confirmed lead of the thread does. Its timeline has the turns of earlier
 leads, with `unmatched: true` and the note "answer without a certain question"
@@ -1451,7 +1455,9 @@ the lead. A set or clear records one timeline entry and stores its seat and
 previous seat details in `v2_thread_lead_events` by event sequence.
 Repeating the same assignment or clearing an unled thread adds nothing.
 Parking and finishing end the assignment in the state change itself.
-Reopening leaves the thread unled.
+Reopening leaves the thread unled. The next agent takes over from
+the last one, which is recorded again first. A timeline leaves out that
+first record, so one change shows one line.
 
 A handoff or host transfer moves the exact recorded generation to its
 successor in the custody transaction. Closing a seat ends its access. When

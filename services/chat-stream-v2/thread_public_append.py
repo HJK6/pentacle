@@ -749,7 +749,7 @@ def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=Fa
         AND e.source_missing=0""", (stream, key, identity)).fetchone()
     if not message or tags.live_tags(conn, ("direct_message", stream, key)) != [("thread", identity)]:
         return None
-    from thread_native import winning_claim
+    from thread_native import _home_opening, winning_claim
     rows = tags.receipt_rows(conn, key, stream).fetchall()
     claim = winning_claim(conn, rows)
     if (not claim or claim["state"] != "accepted" or claim["delivery"] != "accepted" or claim["actor_trusted"] != 1
@@ -760,7 +760,10 @@ def _plus_input(conn, chat, key, *, answered_in=None, filed_in=None, combined=Fa
         return None
     # The admission stamp names the assignment that took this message. It outlives the session.
     stamp = (_send_metadata(claim) or {}).get("_registered_chat")
-    if (isinstance(stamp, dict) and all(stamp.get(k) == v for k, v in dict(
+    # The message that opened the thread came just before its Chat. Its opening record names the same run.
+    opening = _home_opening(conn, stream, claim)
+    if (opening and (opening["thread_id"], opening["target_generation"], opening["birth"])
+            == (chat["thread_id"], generation, birth) or isinstance(stamp, dict) and all(stamp.get(k) == v for k, v in dict(
             stream_id=stream, generation=generation, thread_id=chat["thread_id"], registration=chat["spawn_key"]).items())
             and conn.execute("""SELECT 1 FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence)
                 WHERE e.thread_id=? AND e.sequence=? AND l.lead_stream_id=? AND l.lead_generation=?""",

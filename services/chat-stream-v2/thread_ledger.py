@@ -360,6 +360,10 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
                 WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
                 AND r.input_identity=e.subject_id AND r.rowid>?)""")
             params.append(limited)
+    # A reopened thread records its last agent before the next takes over (write_lead_return). That is no change.
+    where.append("""NOT (e.subject_kind='thread_event' AND e.detail='lead_set' AND EXISTS (SELECT 1 FROM v2_thread_lead_events
+        WHERE sequence=CAST(e.subject_id AS INTEGER) AND previous_stream_id=lead_stream_id
+          AND previous_generation=lead_generation))""")
     if subjects is not None:
         where.append("""(e.subject_kind,e.subject_stream,e.subject_id) IN (
             SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
