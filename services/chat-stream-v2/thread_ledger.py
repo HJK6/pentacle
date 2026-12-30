@@ -937,20 +937,26 @@ def _list_marker(conn, action, identity):
 
 class ThreadLedger:
     def _open_with_lead(self, conn, opened, args, actor, generation):
-        """A desk's thread gets its lead and lane in the transaction that opens it."""
-        lead = args.get("lead")
+        """A thread that the desk opens, or opens again, gets its lead and lane in the same transaction."""
+        lead, again = args.get("lead"), "thread_id" in args
         if lead is None:
             if args.get("home_lane") is not None or thread_home_route.one_way(conn):
-                raise ValueError("thread_open_lead_required: hand the message over with places, which opens the thread "
+                raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent for it, then "
+                                 "reopen the thread with --lead and the agent's stream" if again else
+                                 "thread_open_lead_required: hand the message over with places, which opens the thread "
                                  "with its lead, or open it with --lead and --home-lane")
             return opened
-        identity, lane = opened["thread_id"], organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
+        identity, filed = opened["thread_id"], organization.filing(conn, opened["thread_id"])
+        # A thread that comes back stays in its lane unless the desk names another one.
+        lane = filed["home_lane"] if again and args.get("home_lane") is None else None
+        lane = lane or organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
                                         actor, generation, front_desk=front_desk_spec(self.composite))
         thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream))
-        if lane is not None:
-            organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1", expected_filing=0,
-                                                         home_lane=lane), actor, generation, role="desk")
+        if lane != filed["home_lane"]:
+            organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1",
+                                                         expected_filing=filed["sequence"], home_lane=lane),
+                                        actor, generation, role="desk")
         return thread_registry.request(conn, self.composite_stream, "thread.show", dict(thread_id=identity), actor, generation)
 
     def __init__(self, store=None, composite=None, server=None, *, shadow=None):
@@ -1843,6 +1849,8 @@ class ThreadLedger:
                 cleanup = None
                 if "ruling_message_id" in args:
                     cleanup = organization.desk_cleanup(conn, self, action, args, role, actor, generation)
+                reopened = "SELECT max(sequence) FROM v2_thread_events WHERE thread_id=? AND operation='reopened'"
+                before = conn.execute(reopened, (identity,)).fetchone()[0] if action == "thread.reopen" else None
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  desk_cleanup=cleanup is not None,
                                                  front_desk=desk,
@@ -1854,6 +1862,9 @@ class ThreadLedger:
                                                  questions_path=self.questions_path, report_error=report_error,
                                                  guard=lambda c, thread, filings=None: thread_review.guard_close(
                                                      c, self, thread, actor, filings=filings))
+                if (action == "thread.reopen" and role == "desk"
+                        and conn.execute(reopened, (identity,)).fetchone()[0] != before):
+                    result = self._open_with_lead(conn, result, args, actor, generation)
                 if action == "thread.lead.set" and role == "desk":
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
@@ -1886,7 +1897,7 @@ class ThreadLedger:
                     thread_staffing.require_task(conn, identity, thread_staffing.LOSS)
                 if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
                     thread_chat.file_replaced(conn, identity)
-                if action == "thread.open" and role != "desk" and (args.get("lead") or args.get("home_lane")):
+                if action in {"thread.open", "thread.reopen"} and role != "desk" and (args.get("lead") or args.get("home_lane")):
                     raise ValueError("thread_open_desk_only: only the desk opens a thread for a lead")
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,

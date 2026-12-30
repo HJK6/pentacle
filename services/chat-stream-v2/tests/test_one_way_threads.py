@@ -81,6 +81,47 @@ def test_the_desk_opens_a_thread_with_its_lead_in_one_step(tmp_path, monkeypatch
     journey_of(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("ended", ["finish", "park"])
+def test_the_desk_reopens_a_thread_only_with_an_agent(tmp_path, monkeypatch, ended):
+    async def body(h, client):
+        await h.store.submit(lanes(LANE, OTHER))
+        await open_seat(h, "fixture:first")
+        lead = await open_seat(h, "fixture:second")
+        thread = (await rpc(h, "thread.open", h.desk, title="By hand", lead="fixture:first", home_lane=LANE))["thread_id"]
+        await say(h, client, "asked")
+
+        async def show():
+            return await rpc(h, "thread.show", h.desk, thread_id=thread)
+
+        async def change(action, key, **fields):
+            """As the desk does it, with the operator's message that asks for it."""
+            return await rpc(h, "thread." + action, h.desk, **dict(dict(
+                thread_id=thread, request_id=key, reason="Asked for", ruling_message_id="asked",
+                expected_revision=(await show())["revision"]), **fields))
+        due = {"due_at": "2099-01-01T00:00:00Z"} if ended == "park" else {}
+        await change(ended, "end", **due)
+        closed = await show()
+        for given in ({}, {"home_lane": OTHER}):
+            with pytest.raises(VerbError, match="thread_reopen_lead_required.*--lead"):
+                await change("reopen", "bare", **given)
+        with pytest.raises(VerbError, match="thread_lead_seat_ineligible"):
+            await change("reopen", "missing", lead="fixture:missing")
+        # Nothing of a refused reopening stays.
+        assert await show() == closed and closed["state"] != "open"
+        again = dict(expected_revision=closed["revision"], lead="fixture:second")
+        for _ in range(2):
+            assert (await change("reopen", "again", **again))["state"] == "open"
+        binding = {"stream_id": "fixture:second", "generation": lead["session_generation"]}
+        assert await filed(h, thread) == (binding, LANE)
+        assert binding in await query(h, f"SELECT stream_id,generation FROM v2_thread_chats WHERE thread_id='{thread}'")
+        # A repeat after the next change is an answer about the past. It brings nobody back.
+        await change(ended, "end again", **due)
+        assert (await change("reopen", "again", **again))["state"] == closed["state"]
+        assert (await change("reopen", "other lane", lead="fixture:first", home_lane=OTHER))["lead"]["stream_id"] == "fixture:first"
+        assert (await filed(h, thread))[1] == OTHER
+    journey_of(tmp_path, monkeypatch, body)
+
+
 @pytest.mark.parametrize("known,closed", [([], []), ([], [OTHER]), ([LANE], [OTHER])])
 def test_the_only_open_lane_needs_no_naming(tmp_path, monkeypatch, known, closed):
     async def body(h, client):

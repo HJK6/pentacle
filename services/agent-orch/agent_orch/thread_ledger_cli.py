@@ -146,6 +146,9 @@ def register(subparsers, handler):
             command.add_argument("--expected-revision", help="Current revision from thread show")
             command.add_argument("--reason", help="Operator's cleanup reason")
             command.add_argument("--ruling-message-id", help="Original operator message authorizing desk cleanup")
+        if action == "reopen":
+            command.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread from now on")
+            command.add_argument("--home-lane", help="Another lane for the thread. Without it the thread stays in its lane")
         if action == "finish":
             command.add_argument("--operator-source", metavar="ID",
                                  help="As its lead: the operator's message telling you to close this thread and yourself")

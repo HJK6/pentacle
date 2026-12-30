@@ -59,6 +59,8 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["thread", "rename", "key", "--title", "New"], "thread.rename", {"thread_id": "key", "title": "New"}),
     (["thread", "park", "key"], "thread.park", {"thread_id": "key"}),
     (["thread", "reopen", "key"], "thread.reopen", {"thread_id": "key"}),
+    (["thread", "reopen", "key", "--lead", "host_b:lead", "--home-lane", "wl-garden"], "thread.reopen",
+     {"thread_id": "key", "lead": "host_b:lead", "home_lane": "wl-garden"}),
     (["thread", "finish", "key"], "thread.finish", {"thread_id": "key"}),
     (["thread", "show", "key"], "thread.show", {"thread_id": "key"}),
     (["thread", "show", "key", "--include-context"], "thread.show",

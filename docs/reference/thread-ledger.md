@@ -1015,7 +1015,7 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
 ```
 
 Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
-`thread reopen` with the same flags to reopen.
+`thread reopen` with the same flags and [`--lead`](#reopen-with-a-lead) to reopen.
 
 This path refuses protected and private destinations, pending replies and
 active questions. Parking also refuses a thread without a home lane.
@@ -1681,6 +1681,14 @@ its lane start in one transaction. If a step fails, no thread exists.
 
 ```sh
 agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGENT --home-lane LANE_ID
+```
+
+<a id="reopen-with-a-lead"></a>Reopening follows the same rule. The desk starts an agent and names it in the
+command, else the thread stays closed with `thread_reopen_lead_required`. The
+thread keeps its lane unless `--home-lane` names another one.
+
+```sh
+agent-orch thread-ledger thread reopen THREAD_ID --lead HOST:AGENT
 ```
 
 Every new thread starts in an open lane, also one that a Home message opens.
