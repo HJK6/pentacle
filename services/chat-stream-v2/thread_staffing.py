@@ -39,9 +39,6 @@ COLUMNS = dict(task_id="TEXT", task_reasons="TEXT", task_due_at="TEXT", task_end
 REMIND_S, RETRY_S = 300, 30
 #: A finish or a replacement on its way is no reason to remind. A finish that still waits after this long is.
 WAITING_S = 3600
-#: What a thread's unfiled answers were at the last look, and until when that stands. Reading a whole thread at
-#: every pass costs too much. A restart only looks again.
-_UNFILED = {}
 
 
 def initialize(conn):
@@ -53,6 +50,12 @@ def initialize(conn):
             conn.execute(f"ALTER TABLE v2_thread_review_jobs ADD COLUMN {name} {kind}")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_task_open ON v2_thread_review_jobs(thread_id)
         WHERE task_id IS NOT NULL AND task_end IS NULL""")
+    # Earlier assessments could keep a discussion open for background work. Recheck once
+    # on upgrade, leaving holds, receipts and the retry time of a pending finish intact.
+    conn.execute("""UPDATE v2_thread_review_jobs SET task_due_at=NULL
+        WHERE finish_intent IS NULL AND task_due_at IS NOT NULL
+        AND (judgment IS NOT NULL OR json_extract(task_end,'$.kind') IN ('ready','reviewed'))
+        AND json_extract(judgment,'$.discussion_only') IS NULL""")
     thread_registry.lifecycle.mark_start(conn)
 
 
@@ -70,11 +73,6 @@ def require_task(conn, thread_id, reason, *, intent=None, **facts):
 
     `intent` is a finish that has to wait. The regular check repeats it at its `retry_at`."""
     task = open_task(conn, thread_id)
-    if not task:
-        # Capture the legacy evidence before unrelated staffing replaces the old receipt.
-        conn.execute("""UPDATE v2_thread_review_jobs SET judgment=json_object('legacy_at',json_extract(task_end,'$.at'))
-            WHERE thread_id=? AND judgment IS NULL AND json_extract(task_end,'$.kind')='ready'
-            AND json_extract(task_end,'$.staffing_only') IS NULL""", (thread_id,))
     causes = _causes(task) if task else {}
     waited = json.loads(task["finish_intent"] or "{}") if task else {}
     if intent and intent["actor"]["role"] == "operator":
@@ -229,13 +227,15 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
         ORDER BY sequence DESC LIMIT 1""", (thread,)).fetchone()[0]
     why = [problem] if problem else ["It has a new agent that has not told you yet that it has read the thread."] * (LOSS in causes)
     assess = DONE in causes and thread_review_events.enabled(conn)
-    if retry and DONE in causes:
-        why.append("The same discussion check is still pending.")
-    elif assess:
-        why.append("Check replies and handoffs. If discussion remains, use thread place with review kind open. "
-                   "Name the pending duty ID in the reason when its resolution should prompt a fresh check.")
-    elif DONE in causes:
-        why.append("Its discussion looks finished. Check the latest words.")
+    if DONE in causes and FILING not in causes:
+        if retry:
+            why.append("The same discussion check is still pending.")
+        why.append("Finish the thread when the conversation is over, even if work continues. "
+                   "Keep the work with its owner and send progress and promised updates in the main chat. "
+                   "Respect requests to wait or preview.")
+        if assess:
+            why.append("If a reply or decision is still due here, use thread place with review kind open. "
+                       "Say who owes what. Include the duty ID if one applies. Otherwise finish now.")
     if DONE in causes:
         why += _unwritten(conn, thread, causes[DONE].get("input")) + thread_remaining.unconfirmed(conn, scan.ledger, thread)
     intent = json.loads(task["finish_intent"] or "{}")
@@ -267,7 +267,7 @@ def _body(scan, task, lead, problem, *, retry=False, told=False):
     if FILING in causes:
         return "\n".join(lines)
     revision = thread_registry.revision(conn, thread, scan.ledger.questions_path)
-    return "\n".join([*lines, "To finish it. What is still open becomes yours:",
+    return "\n".join([*lines, "Finishing transfers any remaining duties to you.",
                       f'{ledger} finish {thread} --expected-revision {revision} --reason "ONE LINE FOR THE OPERATOR"'])
 
 
@@ -569,9 +569,9 @@ class Scan:
         if last is None:
             opened = min(tags.instant(item["at"]).timestamp() for item in _causes(task).values())
             lane = store_work_lanes.open_accountable_lane_conn(conn, thread)
-            told = (moving or lane and not store_work_lanes.lane_executor_conn(conn, lane, retained=True)
+            reported = (moving or lane and not store_work_lanes.lane_executor_conn(conn, lane, retained=True)
                     or self._reported(thread, lead))
-            if told and now - opened < REMIND_S:
+            if reported and now - opened < REMIND_S:
                 return None  # The stuck replacement, the vacant work lane or the service before its update has told the desk.
         else:
             number = int(last["notice_id"].rsplit(":", 1)[1])
@@ -622,19 +622,16 @@ class Scan:
     def _filing(self, thread, task):
         """An operator answer that waits to be filed after the quiet hour. Filing it brings back the regular check."""
         conn, now = self.conn, time()
-        known = _UNFILED.get(key := (self.ledger.questions_path, thread))
-        if not known or not known[0] - REMIND_S <= now < known[0]:
-            try:
-                desk = thread_review_events.binding(conn, self.ledger)
-            except ValueError:
-                return
-            known = _UNFILED[key] = now + REMIND_S, thread_discussion.unfiled(
-                conn, self.ledger, thread, desk[0], datetime.fromtimestamp(now, timezone.utc))
-        ids, cause = known[1], task and _causes(task).get(FILING)
+        try:
+            desk = thread_review_events.binding(conn, self.ledger)
+        except ValueError:
+            return
+        ids = thread_discussion.unfiled(conn, self.ledger, thread, desk[0], datetime.fromtimestamp(now, timezone.utc))
+        cause = task and _causes(task).get(FILING)
         if ids and not (cause and cause["answers"] == ids):
             last = task and self._last(task)  # What the desk was told of this task before these answers were named.
             yield partial(require_task, conn, thread, FILING, answers=ids, after=last["notice_id"] if last else "")
-        elif cause and ids == []:  # None is doubt, which changes nothing. A newer input of the operator restarts the hour.
+        elif cause and ids == []:  # An uncertain read leaves the task alone.
             yield partial(_drop, conn, task, FILING)
 
     def changes(self):
