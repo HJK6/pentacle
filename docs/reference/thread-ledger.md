@@ -274,9 +274,8 @@ the shown `expected_revision` and `expected_lead`, which is the shown
 `{stream_id, generation}` or `null` for a thread without an agent.
 
 The daemon uses the [same finish](#finish-a-thread) as the desk, then closes
-the agent that the page showed. The history stays readable,
-and only the bound desk can use `thread.reopen` to bring the thread back
-without its earlier agent.
+the agent that the page showed. Only the bound desk can use
+`thread.reopen` to bring the thread back without its earlier agent.
 The reply names what happened to the agent in `agent`:
 
 | Value | Meaning |
@@ -715,7 +714,8 @@ alone does not put a parked conversation back in the browser. Omit the
 view for a full inventory, audit or title search. An explicit `state`
 still requests exactly that state. A filtered list cannot establish or
 revoke access to a selected thread. Use an authorized `thread.show`
-and `timeline` by original ID, including for history links. A missing or merged
+and `timeline` by original ID. In Web and mobile, a history link can’t
+open a finished thread. A missing or merged
 selection never redirects automatically. On Web, when A is combined into B,
 keep A selected and its draft separate. Remove its history and composer.
 Only show the name of B and the action to open it after fresh reads of A
@@ -726,9 +726,9 @@ invalidates the action. Undo restores the ordinary view of A.
 ### Closed messages in V2
 
 When the current thread’s authoritative state is `finished`, Web and mobile
-dismiss its view and return to the previous screen. This includes a chat
-selected through **New thread**. Append unsent text once to the main chat
-draft, below any existing text. Never send it automatically.
+close its view automatically, including a chat selected through **New thread**.
+The thread stays unreadable in both apps until the assistant reopens it.
+Unsent text stays with the thread and returns to the message box on reopening.
 
 Only the bound assistant can reopen a finished thread. The service rejects
 a late operator append or an operator’s direct reopen with

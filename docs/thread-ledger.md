@@ -80,11 +80,11 @@ the thread when the conversation is over and sends progress to the main
 chat. It keeps the thread open if a specific reply or decision is still
 due, or if you ask it to wait.
 
-**What happens if I’m still reading?** When the thread closes, Web and
-mobile take you back to the previous screen. Any unsent text appears
-once in the main chat draft, below anything already there. Pentacle
-doesn’t send it automatically. The [finished thread](reference/thread-ledger.md#closed-messages-in-v2)
-rejects new messages until your assistant reopens it.
+**What happens if I’m still reading?** Web and mobile automatically close
+the view of a [finished thread](reference/thread-ledger.md#closed-messages-in-v2).
+You can’t read it or send messages until your assistant reopens it.
+Any unsent text stays with the thread and returns to the message box
+when it reopens.
 
 After an hour of quiet, your assistant checks whether the conversation
 is over. The hour starts with your last message or verified card answer.

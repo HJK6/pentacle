@@ -47,10 +47,12 @@ The update keeps a saved routing choice, including `on`, `off` and
 
 - **Threads.** Check any discussion that was waiting to close. If you still
   want to finish it, ask again or confirm **Delete** on the current thread.
-  A request from before this update can’t close it. When a thread closes,
-  Web and mobile return to the previous screen. Check the main chat draft
-  for unsent text. The thread rejects messages until your assistant
-  reopens it. See [what stays open](docs/thread-ledger.md#finish-a-discussion).
+  A request from before this update can’t close it.
+  When a thread finishes, Web and mobile close its view automatically. You
+  can’t read it or send messages until your assistant reopens it. Your
+  unsent text stays with the thread and returns to the message box when it
+  reopens.
+  See [what stays open](docs/thread-ledger.md#finish-a-discussion).
 - **Assistant.** Review the [service defaults](docs/assistant.md#service-defaults).
   Look in the thread for posts from its lead, even with automatic handover off.
 - **Thread settings.** `thread.status.enforcement.enabled` and `thread.close.notice`
