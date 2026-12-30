@@ -50,6 +50,17 @@ def answers(conn, ledger, identity):
             yield row["question_id"]
 
 
+def _filed_answer(conn, ledger, identity, actor, sources, key):
+    """An answer can stay filed on its original thread after a merge."""
+    from thread_ledger import _entry_out
+
+    row = conn.execute("""SELECT e.* FROM v2_thread_tags t JOIN v2_thread_entries e
+        USING(subject_kind,subject_stream,subject_id)
+        WHERE t.target_kind='thread' AND t.target_id IN (SELECT value FROM json_each(?)) AND t.retired_at IS NULL
+        AND t.subject_kind='answer' AND t.subject_stream='' AND t.subject_id=?""", (sources, key)).fetchone()
+    return row and status._resolve_row(conn, ledger, identity, actor, _entry_out(row), strict=True)
+
+
 def ordered(conn, ledger, identity, actor, *, check_filing=True):
     """One order per physical source. Never use tag arrival or a lexical ID to order ties."""
     from thread_remaining import _activity_rows
@@ -72,7 +83,14 @@ def ordered(conn, ledger, identity, actor, *, check_filing=True):
         key = [*(row[name] for name in status.SOURCE_FIELDS), *place]
         groups.setdefault(place[0], []).append((at, key))
     if admitted:
-        raise ValueError("thread_revision_conflict")
+        from thread_registry import thread_source_ids
+        sources = json.dumps(thread_source_ids(conn, identity))
+        for key in admitted:
+            filed = _filed_answer(conn, ledger, identity, actor, sources, key)
+            if not filed:
+                raise ValueError("thread_revision_conflict")
+            at = tags.instant(filed["happened_at"])
+            groups.setdefault("answers", []).append((at, ["answer", "", key, "answers", tags.timestamp(at)]))
     for group in groups.values():
         group.sort(key=lambda item: item[1][-1], reverse=True)
     return groups
@@ -96,23 +114,19 @@ def clock(conn, ledger, identity, actor):
 
 def unfiled(conn, ledger, identity, actor, now):
     """Verified operator answers the thread has yet to file, once an hour passed after them. None when in doubt."""
-    from thread_ledger import _entry_out
+    from thread_registry import thread_source_ids
 
     # Look up only the card's own filed entry. The preliminary reader may lack
     # archived chat history, which says nothing about whether a card was filed.
     try:
+        sources = json.dumps(thread_source_ids(conn, identity))
         waiting = []
         for card in cards(conn, ledger, identity):
             entry = tags.answer_entry(card)
             if (not entry or entry.author != "operator" or not entry.verified_answer
                     or tags.instant(entry.happened_at) + INTERVAL > now):
                 continue
-            row = conn.execute("""SELECT e.* FROM v2_thread_tags t JOIN v2_thread_entries e
-                USING(subject_kind,subject_stream,subject_id)
-                WHERE t.target_kind='thread' AND t.target_id=? AND t.retired_at IS NULL
-                AND t.subject_kind='answer' AND t.subject_stream='' AND t.subject_id=?""",
-                (identity, card["question_id"])).fetchone()
-            if not row or not status._resolve_row(conn, ledger, identity, actor, _entry_out(row), strict=True):
+            if not _filed_answer(conn, ledger, identity, actor, sources, card["question_id"]):
                 waiting.append(card["question_id"])
         return sorted(waiting)
     except status.SOURCE_ERRORS:

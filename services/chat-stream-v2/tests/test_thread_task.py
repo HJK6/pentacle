@@ -1487,3 +1487,27 @@ async def test_card_check_skips_unrelated_questions(tmp_path, monkeypatch):
             card["question_id"] for card in thread_discussion.cards(c, h.ledger, h.thread)))
         assert ids == ["answered", "both", "consumed", "open", "tagged"]
         assert len(reads) < 100  # Even a single full pass over unrelated cards would exceed this.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_filed_answer_on_either_side_of_a_merge(tmp_path, monkeypatch, reverse):
+    from test_thread_review import merge
+    import thread_discussion
+
+    async with live(tmp_path, preview=False) as h:
+        origin = h.thread
+        other = (await command(h, "open", caller=h.desk, title="Other"))["thread_id"]
+        await consumed(h, "choice")
+        await h.ledger.request("tag.add", {"subject": "answer:choice", "tag": "thread:" + origin}, OPERATOR)
+        for thread in (origin, other):
+            await reviewed(h, h.desk, identity=thread)
+        source, survivor = (other, origin) if reverse else (origin, other)
+        await merge(h, OPERATOR, source, survivor)
+        now = datetime.now(timezone.utc) + 2 * QUIET
+        def check(conn):
+            actor = bound(conn, h.ledger.composite)[0]
+            assert thread_discussion.unfiled(conn, h.ledger, survivor, actor, now) == []
+            _, key = thread_discussion.clock(conn, h.ledger, survivor, actor)
+            assert key[:3] == ["answer", "", "choice"]
+        await h.store.submit(check)
