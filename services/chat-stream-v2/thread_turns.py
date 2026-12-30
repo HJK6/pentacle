@@ -304,7 +304,8 @@ class Turns:
         self.allowed = json.dumps(list(self.runs))
 
     def rows(self, limit, *, before=None, after_key=None, lead=None):
-        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn.
+        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn,
+        and so does a post, which the thread shows by itself.
 
         For a lead the page has only the turns of others and marks them as answers without a certain question."""
         allowed = self.allowed if lead is None else json.dumps([key for key, run in self.runs.items() if run != lead])
@@ -322,6 +323,7 @@ class Turns:
               AND NOT EXISTS (SELECT 1 FROM v2_thread_tags g WHERE g.subject_kind='direct_reply' AND g.target_kind='thread'
                 AND g.subject_stream=t.stream_id AND g.subject_id=CAST(t.event_id AS TEXT))
               AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a WHERE a.reply_event_id=t.event_id)
+              AND NOT EXISTS (SELECT 1 FROM {tags.PUBLICATION_TABLE} p WHERE p.event_id=t.event_id)
             ORDER BY t.happened_at DESC,CAST(t.event_id AS TEXT),t.stream_id LIMIT ?""",
             (allowed, *params, limit))]
 

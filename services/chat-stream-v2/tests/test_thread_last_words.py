@@ -16,7 +16,7 @@ from test_thread_direct import native_event
 from test_thread_evolution import decide
 from test_thread_finish import duties
 from test_thread_overlap import restart
-from test_thread_record import rpc
+from test_thread_record import OPERATOR, rpc
 from test_thread_registry import command, opened
 from test_thread_review import reviewed
 from test_thread_task import SEAT_A, case, close_both, published, waits
@@ -84,6 +84,7 @@ def test_the_open_chat_of_the_thread_shows_the_words_at_once_and_the_main_chat_n
         c.h.composite.thread_ledger = c.ledger
         c.h.ledger.questions_path = str(tmp_path / "notify.db")
         async with services(c.h, tmp_path) as (_, assets):
+            await rpc(c.h, "thread.post", lead(c), thread_id=c.tid, key="note", message="A note.")
             await ask(c, "close")
             monkeypatch.setattr(c.h.server, "broadcast", AsyncMock())
             monkeypatch.setattr(c.h.composite, "broadcast", AsyncMock())
@@ -104,6 +105,14 @@ def test_the_open_chat_of_the_thread_shows_the_words_at_once_and_the_main_chat_n
             stored = await c.h.store.read_feature(lambda conn: [row[0] for row in conn.execute(
                 "SELECT stream_id FROM session_event_tail WHERE json_extract(event_json,'$.message_id') LIKE 'publication:thread-final:%'")])
             assert stored == [c.sid]
+            # The finished thread also files what its agent said. A post stands there already.
+            if busy:
+                intent = await c.h.store.read_feature(lambda conn: lifecycle.waiting(conn, c.tid))
+                assert (await lifecycle.repeat(c.ledger, intent))["state"] == "finished"
+            for _ in range(2):
+                await c.filing.tick()
+            said = [row["opening_words"] for row in (await rpc(c.h, "timeline", OPERATOR, thread=c.tid, full=True))["entries"]]
+            assert [said.count(words) for words in ("I am closing. The report is still unanswered.", "A note.")] == [1, 1]
     journey(tmp_path, monkeypatch, body)
 
 
