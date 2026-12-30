@@ -7,6 +7,7 @@ import time
 import home_handover as handover
 import home_helpers
 import home_results
+import home_service_notices
 import thread_filing as filing
 import thread_native as native
 import thread_remaining
@@ -167,28 +168,34 @@ def advance(conn, ledger, key, data, part, now):
             return
     if now >= _cutoff(state):
         return home_results.give_back(conn, ledger, key, part, "timeout")
+    if "reserved" not in state and not _quiet(conn, part, previous):
+        final = filing.first_native_final(conn, previous, tags.archived_event_table(conn))
+        try:
+            interval = boundary.input_window(conn, binding["stream_id"], previous["session_created_at"], final=final)
+            if interval and len(interval[0]) == 1 and interval[1] and _anchor(interval[1]) == state["previous"]:
+                source, = interval[0]
+                helper = home_helpers.report(conn, part, source)
+                service = None if helper else home_service_notices.proven(conn, binding, source)
+                if helper or service:
+                    if not final:
+                        return
+                    source = _turn(conn, part, previous, final)
+                    if helper:
+                        link, report_id = helper
+                        link.update(report=report_id, source=_anchor(source), final=_anchor(final))
+                    # No paste reservation exists. The old notice now fails
+                    # reserve() and the next check keeps the original due time.
+                    state.pop("notice", None)
+                    state["previous"] = _anchor(final)
+                    return
+        except ValueError:
+            pass
+        return home_results.give_back(conn, ledger, key, part, "unverified")
     if notice:
         outbox = conn.execute("SELECT terminal_at FROM v2_outbound_notices WHERE notice_id=?", (notice,)).fetchone()
         if not outbox or outbox[0]:
             return home_results.give_back(conn, ledger, key, part, "unverified")
         return
-    if not _quiet(conn, part, previous):
-        final = filing.first_native_final(conn, previous, tags.archived_event_table(conn))
-        try:
-            interval = boundary.input_window(conn, binding["stream_id"], previous["session_created_at"], final=final)
-            helper = (interval and len(interval[0]) == 1 and interval[1] and _anchor(interval[1]) == state["previous"]
-                      and home_helpers.report(conn, part, interval[0][0]))
-            if helper and not final:
-                return  # Let this one helper turn end before offering another check.
-            if helper:
-                source = _turn(conn, part, previous, final)
-                link, report_id = helper
-                link.update(report=report_id, source=_anchor(source), final=_anchor(final))
-                state["previous"] = _anchor(final)
-                return
-        except ValueError:
-            pass
-        return home_results.give_back(conn, ledger, key, part, "unverified")
     if now >= state["due"] and not thread_remaining.working(ledger, binding["stream_id"]):
         row = _notice(conn, key, part)
         handover.routing._insert_outbound_notice_conn(conn, **row)

@@ -132,3 +132,15 @@ def test_report_does_not_confer_continuation_rights(tmp_path, monkeypatch, cause
         assert len(await checks(h)) == 1
         assert [e["text"] for e in await replies(client)] == ["Started"]
     journey_of(tmp_path, monkeypatch, body)
+
+
+def test_unresolved_claim_does_not_block_an_ordinary_launch(tmp_path, monkeypatch):
+    import thread_native
+
+    async def body(h, client):
+        await begin(h, client, monkeypatch)
+        monkeypatch.setattr(thread_native, "winning_claim", lambda *_: None)
+        await launch(h, tmp_path, monkeypatch)
+        _, (part,) = await mark(h, "build")
+        assert not part.get("helpers")
+    journey_of(tmp_path, monkeypatch, body)

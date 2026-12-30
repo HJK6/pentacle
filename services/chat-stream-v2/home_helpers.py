@@ -39,6 +39,8 @@ def bind(ledger, parent, generation, msg, conn, child, launch, intent):
         if not proved or proved["event_id"] != source["event_id"] or native.body_hash(proved) != native.body_hash(source):
             return
         claim = native.winning_claim(conn, rows)
+        if not claim:
+            return
         key = claim["optimistic_id"]
         if not handover.active(conn, stream, key) or msg.get("home_message_id", key) != key:
             return
