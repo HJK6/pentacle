@@ -36,7 +36,7 @@ import {
   type PentacleInterpretedEvent,
 } from './pentacleEventInterpreter';
 import { isCursorNotice, isSystemEndOfTurnEvent, serverUserEchoMatchesAttachmentWrapper } from './pentacleStreamReducer';
-import { privateTurnRows } from './privateTurns';
+import { fixedLastLine, privateTurnRows } from './privateTurns';
 import {
   eventsForStream,
   pentacleEventContentVersion,
@@ -2105,6 +2105,8 @@ function buildSessionTranscriptRows(
     // Belt-and-suspenders for the working->idle transition: keep applying the
     // tool-action filter (a tool-kind last_text must not leak when tools hidden).
     (includeTools || !isToolActionRow(fallbackInterpretation)) &&
+    // Before the history arrives nothing tells whether the user asked. The loaded turn shows the line if so.
+    (includeTools || String(fallbackKind || '').toUpperCase() === 'USER' || !fixedLastLine(fallbackText)) &&
     !fallbackAlreadyRendered,
   );
 

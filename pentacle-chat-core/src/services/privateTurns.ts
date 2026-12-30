@@ -13,7 +13,7 @@ function noticeId(item: PentacleInterpretedEvent) {
   return NOTICE_MARKER.exec(String(item.event.text || ''))?.[1] ?? '';
 }
 
-function fixedLastLine(text: string) {
+export function fixedLastLine(text: string) {
   return FIXED_LAST_LINE.test(text.replace(/[*_`>"“”]/g, '').split(/\s+/).join(' ').trim().replace(/[.!]+$/, '').toLowerCase());
 }
 

@@ -139,6 +139,16 @@ test('a page that begins inside the turn hides the line that the service names',
   assert.ok(shown(state([named, worked(56)]), { includeTools: true }).includes('Nothing new.'));
 });
 
+test('an opening chat without its history shows no private line from the session list', () => {
+  for (const last of ['Nothing new.', '**Next update in 60 minutes.**', 'That was the complete result.']) {
+    assert.deepEqual(shown(state([], { last })), []);
+    assert.deepEqual(shown(state([], { last }), { includeTools: true }), [last]);
+  }
+  for (const last of ['Nothing new yet.', ANSWER]) assert.deepEqual(shown(state([], { last })), [last]);
+  const asker = state([], { last: 'Nothing new.' });
+  assert.deepEqual(shown({ ...asker, sessions: asker.sessions.map(session => ({ ...session, last_kind: 'USER' })) }), ['Nothing new.']);
+});
+
 test('older pages, a reload and a saved copy show the same rows', () => {
   const rows = [...asked, notice(REMINDER), says('Nothing new.'), worked(38), user('Thanks'), says('Gladly.'), worked(1)];
   const all = events(rows), expected = [...plain, 'Thanks', 'Gladly.', 'Worked for 1s'];
