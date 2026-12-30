@@ -1500,6 +1500,12 @@ class ThreadLedger:
             raise ValueError(UNAUTHORIZED)
         return role, actor, generation
 
+    async def _show_live(self, stored):
+        """The registered Chat uses ordinary live and replay events. Open pages read a thread's own record again by themselves."""
+        if not stored["stream_id"].startswith("thread:"):
+            event, = await self.store.project_session_events([stored["event"]])
+            await self.server.broadcast({"type": "chat.event", "event": event})
+
     async def _finish(self, args, auth):
         """The desk or the operator finishes a thread, or its lead does when the operator told it to close both."""
         identity, own = args.get("thread_id"), "operator_source" in args
@@ -1563,8 +1569,9 @@ class ThreadLedger:
                                                            words=words if own else None)
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
-        if said:
-            # Stored under the thread like its other answers, so the main chat does not get these words live either.
+        for stored in said:
+            # Also when the finish has to wait. The main chat does not get these words.
+            await self._show_live(stored)
             await self.composite.refresh_activity()
         if "wait_code" in result:
             result["text"] = thread_registry.lifecycle.wait_words(result["wait_code"], result["retry_at"])
@@ -2275,11 +2282,8 @@ class ThreadLedger:
                     # A retry of a historical standalone post must not echo it again.
                     if action == "thread.reply" or not result["duplicate"] or thread_promises.requested(args):
                         await thread_lead_publish.fanout(self.composite, result)
-                elif (action == "thread.post" and not result["duplicate"]
-                      and not result["stream_id"].startswith("thread:")):
-                    # The registered Chat uses ordinary live and replay events.
-                    event, = await self.store.project_session_events([result["event"]])
-                    await self.server.broadcast({"type": "chat.event", "event": event})
+                elif action == "thread.post" and not result["duplicate"]:
+                    await self._show_live(result)
                 return thread_lead_publish.receipt(result)
             if action == "setting.set":
                 await thread_home_route.show_direct_replies(self)
