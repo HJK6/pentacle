@@ -54,16 +54,46 @@ def test_attention_after_transition(tmp_path, action):
         await decision(h, action, tid, "move", **fields)
         seed_question(db, "q-attention")
         await h.ledger.request("tag.add", {"subject": "question:q-attention", "tag": "thread:" + tid}, OPERATOR)
-        assert (await rows(h, **BROWSE))[tid]["waiting"]
+        assert (tid in await rows(h, **BROWSE)) == (action == "park")
+        assert (await rows(h, overview=True, include_context=True))[tid]["waiting"]
         assert (await command(h, "show", tid, include_context=True))["waiting_for_operator"] == ["q-attention"]
         set_stored_answer(db, "q-attention", {"text": "Done"})
         await h.ledger.request("rebuild", {}, OPERATOR)
         assert tid not in await rows(h, **BROWSE)
         await h.route("unanswered")
         await tag(h, "unanswered", tid)
-        pending_only = (await rows(h, **BROWSE))[tid]
+        assert (tid in await rows(h, **BROWSE)) == (action == "park")
+        pending_only = (await rows(h, overview=True, include_context=True))[tid]
         assert pending_only["waiting"] is False
     run_with_questions(tmp_path, body)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("actor", ["operator", "desk"])
+def test_transferred_chat_message_does_not_restore_finished_row(tmp_path, monkeypatch, actor):
+    from test_thread_archive import archive, show
+    from test_thread_credit import ask, journey
+    import thread_duties
+
+    async def body(c):
+        await ask(c, "pending")
+        assert await c.states() == {"pending": "waiting"}
+        assert c.tid in await rows(c.h, **BROWSE)
+        item = await show(c.client, c.tid)
+        if actor == "operator":
+            result = await archive(c.client, item)
+        else:
+            result = await command(c.h, "finish", c.tid, caller=c.desk, request_id="finish",
+                                   expected_revision=item["revision"], reason="Continuing in the main chat")
+        assert result["state"] == "finished"
+        assert await c.h.store.submit(lambda conn: thread_duties.taken(
+            conn, c.ledger.composite_stream, c.tid, "direct_message", "pending", c.sid))
+        assert (await rows(c.h, overview=True, include_context=True))[c.tid]["state"] == "finished"
+        for client in (c.client, c.other):
+            fresh = await client.rpc("thread_ledger.thread.list", **BROWSE)
+            assert c.tid not in {row["thread_id"] for row in fresh["threads"]}
+
+    journey(tmp_path, monkeypatch, body)
 
 
 def test_ordinary_browse_batch_has_constant_query_count(tmp_path):
@@ -99,14 +129,16 @@ def test_open_card_is_visible_before_the_tagging_pass(tmp_path):
         seed_question(db, "q-origin")
         with db._conn:
             db._conn.execute("UPDATE agent_questions SET origin_thread_id=? WHERE question_id='q-origin'", (tid,))
-        before = (await rows(h, **BROWSE))[tid]
+        assert tid not in await rows(h, **BROWSE)
+        before = (await rows(h, overview=True, include_context=True))[tid]
         detail = await command(h, "show", tid, include_context=True)
         assert before["waiting"] is True and before["state"] == "finished"
         assert before["last_visible_at"]
         assert detail["thread_id"] == detail["canonical_thread_id"] == tid
         assert detail["waiting_for_operator"] == []
         await h.ledger.request("tag.add", {"subject": "question:q-origin", "tag": "thread:" + tid}, OPERATOR)
-        assert (await rows(h, **BROWSE))[tid]["waiting"] is True
+        assert tid not in await rows(h, **BROWSE)
+        assert (await rows(h, overview=True, include_context=True))[tid]["waiting"] is True
         linked = await command(h, "show", tid, include_context=True)
         assert linked["waiting_for_operator"] == ["q-origin"]
         assert linked["revision"] != detail["revision"]

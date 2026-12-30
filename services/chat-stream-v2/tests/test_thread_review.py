@@ -744,7 +744,8 @@ async def test_due_threads_are_read_from_the_record_and_message_times(tmp_path):
         assert (await reasons(2))[h.thread] == "next_check"
         await reviewed(h, desk, keep_open=True)
         await update(h, "more", [{"kind": "decision", "choice": "Newer", "source": source}])
-        assert h.thread not in await reasons(100)
+        assert h.thread not in await reasons(0)
+        assert (await reasons(100))[h.thread] == "changed"
 
         # Without proven coverage the state is unknown, never quiet.
         await reviewed(h, desk, keep_open=False)
