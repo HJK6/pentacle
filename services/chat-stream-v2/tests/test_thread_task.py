@@ -1455,3 +1455,35 @@ async def test_filing_notice_does_not_need_chat_history(tmp_path, monkeypatch):
         causes, notices_sent = await delivered(h, monkeypatch, said + 2 * QUIET)
         assert causes == ["filing"]
         assert len(notices_sent) == 1 and "waiting" in notices_sent[0]["body"]
+
+
+@pytest.mark.asyncio
+async def test_card_check_skips_unrelated_questions(tmp_path, monkeypatch):
+    from contextlib import closing, contextmanager
+    import sqlite3
+    import thread_discussion
+
+    async with live(tmp_path, preview=False) as h:
+        await consumed(h, "both")
+        await consumed(h, "tagged")
+        with closing(sqlite3.connect(h.ledger.questions_path)) as db, db:
+            db.execute("UPDATE agent_questions SET origin_thread_id=NULL WHERE question_id='tagged'")
+            db.executemany("""INSERT INTO agent_questions(question_id,schema_version,state,envelope,origin_thread_id)
+                VALUES (?,1,?,'{}','unrelated')""",
+                ((str(i), ("open", "answered", "consumed")[i % 3]) for i in range(10000)))
+            db.executemany("""INSERT INTO agent_questions(question_id,schema_version,state,envelope,origin_thread_id)
+                VALUES (?,1,?,'{}',?)""", [(state, state, h.thread) for state in ("open", "answered", "consumed")])
+        reads = []
+        original = tags.open_questions
+
+        @contextmanager
+        def measured(path):
+            with original(path) as reader:
+                reader.set_progress_handler(lambda: reads.append(1), 100)
+                yield reader
+
+        monkeypatch.setattr(tags, "open_questions", measured)
+        ids = await h.store.submit(lambda c: sorted(
+            card["question_id"] for card in thread_discussion.cards(c, h.ledger, h.thread)))
+        assert ids == ["answered", "both", "consumed", "open", "tagged"]
+        assert len(reads) < 100  # Even a single full pass over unrelated cards would exceed this.

@@ -26,9 +26,17 @@ def cards(conn, ledger, identity):
         AND target_kind='thread' AND target_id IN (SELECT value FROM json_each(?)) AND retired_at IS NULL""",
         (json.dumps(list(sources)),))}
     with tags.open_questions(ledger.questions_path) as db:
-        for row in db.execute("""SELECT * FROM agent_questions
-                WHERE origin_thread_id IN (SELECT value FROM json_each(?))
-                OR question_id IN (SELECT value FROM json_each(?))""", (json.dumps(list(origins)), json.dumps(list(tagged)))):
+        # Match the two partial origin indexes. A card may also be tagged here,
+        # so return it once even when both lookups find it.
+        for row in db.execute("""SELECT * FROM agent_questions INDEXED BY idx_pending_thread_questions
+                WHERE state IN ('open','answered') AND origin_thread_id IS NOT NULL
+                AND origin_thread_id IN (SELECT value FROM json_each(:origins))
+                UNION SELECT * FROM agent_questions INDEXED BY idx_consumed_report_card
+                WHERE state='consumed' AND origin_thread_id IS NOT NULL
+                AND origin_thread_id IN (SELECT value FROM json_each(:origins))
+                UNION SELECT * FROM agent_questions
+                WHERE question_id IN (SELECT value FROM json_each(:tagged))""",
+                {"origins": json.dumps(list(origins)), "tagged": json.dumps(list(tagged))}):
             origin, key = row["origin_thread_id"], row["question_id"]
             if origin and mapping.get((origin, "question:" + key), origin) not in sources:
                 continue
