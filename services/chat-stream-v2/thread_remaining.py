@@ -198,7 +198,9 @@ def settled(conn, ledger, identity, actor, now, row):
             return None, again
         early = row and row["early_input"] and json.loads(row["early_input"]) == key
         if not early and thread_discussion.judged(row, key):
-            return None, now + thread_discussion.INTERVAL
+            expires = tags.instant(json.loads(row["judgment"])["at"]) + timedelta(hours=6)
+            if now < expires:
+                return None, min(now + thread_discussion.INTERVAL, expires)
         if not early and said + thread_discussion.INTERVAL > now:
             return None, said + thread_discussion.INTERVAL
         # A busy worker can continue after finish. Only outstanding conversation

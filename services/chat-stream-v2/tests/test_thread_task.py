@@ -609,6 +609,50 @@ async def test_a_hold_ends_the_question_and_only_puts_it_off(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last_look", [timedelta(hours=4), timedelta(hours=6) - timedelta(seconds=1)])
+async def test_open_decision_returns_for_review_six_hours_after_the_answer(tmp_path, monkeypatch, last_look):
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        causes, [first] = await delivered(h, monkeypatch, said + QUIET)
+        assert causes == ["done"]
+        answered = said + QUIET + timedelta(minutes=2)
+        with monkeypatch.context() as clock:
+            stamp = tags.timestamp
+            clock.setattr(tags, "timestamp", lambda value=None: stamp(value or answered))
+            await reviewed(h, h.desk, review={"kind": "open", "reason": "A progress update is due."})
+
+        due = answered + timedelta(hours=6)
+        for at in (answered, answered + last_look):
+            causes, sent = await delivered(h, monkeypatch, at)
+            assert not causes and not sent
+            deadline = await h.store.submit(lambda c: events.job(c, h.thread)["task_due_at"])
+            assert tags.instant(deadline) == min(at + QUIET, due)
+        causes, [second] = await delivered(h, monkeypatch, due, due)
+        assert causes == ["done"] and first["notice_id"] != second["notice_id"]
+        assert "Finish the thread when the conversation is over" in second["body"]
+        seen = await command(h, "show", h.thread)
+        assert seen["state"] == "open"
+        result = await command(h, "finish", h.thread, caller=h.desk, request_id="finish",
+                               expected_revision=seen["revision"], reason="Decision made")
+        assert result["state"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_operator_keep_open_still_prevents_review_after_six_hours(tmp_path, monkeypatch):
+    from test_thread_rolling import suggest, send, state, tap
+
+    monkeypatch.setattr(staffing.thread_subscription, "_desk_recipient", bound)
+    async with live(tmp_path) as h:
+        card = await suggest(h)
+        assert (await send(h, tap(card, "keep_open")))["outcome"] == "held"
+        later = datetime.now(timezone.utc) + timedelta(hours=7)
+        causes, sent = await delivered(h, monkeypatch, later, later + QUIET)
+        assert not causes and not sent
+        assert (await state(h))["hold"]["until"] is None
+
+
+@pytest.mark.asyncio
 async def test_new_words_end_the_conclusion_and_the_desk_is_asked_once(tmp_path, monkeypatch) -> None:
     async with live(tmp_path, preview=False) as h:
         said = tags.instant((await decide(h))["happened_at"])
@@ -616,7 +660,7 @@ async def test_new_words_end_the_conclusion_and_the_desk_is_asked_once(tmp_path,
         assert await look(h, monkeypatch, late) == ["done"] and await look(h, monkeypatch, late) == ["done"]
         # A current discussion decision, unlike a legacy staffing receipt, settles these words.
         await reviewed(h, h.desk, review={"kind": "open", "reason": "The operator is comparing the layouts."})
-        for hours in (4, 8, 24):
+        for hours in (2, 4, 5):
             assert not await look(h, monkeypatch, said + timedelta(hours=hours))
         # The agent says that the discussion is over, and then the operator writes again.
         await h.store.submit(lambda conn: (staffing.require_task(conn, h.thread, staffing.DONE), conn.commit()))
@@ -652,10 +696,12 @@ async def test_desk_can_record_one_open_discussion_until_the_next_input(tmp_path
         final = await provider_event(h, "ASSIST_TEXT", "The comparison is ready.")
         await h.ledger.request("tag.add", {"subject": f"direct_reply:{final}", "tag": "thread:" + h.thread}, OPERATOR)
         await update(h, "late", [dict(kind="progress", result="Done", owner="Studio", next="Wait for feedback")])
-        for hours in (7, 11, 15):
+        for hours in (2, 3, 4):
             assert not await look(h, monkeypatch, said + timedelta(hours=hours))
         await decide(h, key="new")
-        assert await look(h, monkeypatch, said + timedelta(hours=19)) == ["done"]
+        assert await look(h, monkeypatch, said + timedelta(hours=5)) == ["done"]
+        task = await h.store.submit(lambda c: staffing.open_task(c, h.thread))
+        assert staffing._causes(task)["done"]["input"][2] == "new"
 
 
 @pytest.mark.asyncio
