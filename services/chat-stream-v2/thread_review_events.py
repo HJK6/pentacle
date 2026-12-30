@@ -322,7 +322,7 @@ def clear_question(conn, identity):
         WHERE thread_id=?""", (identity,))
 
 
-def obligations(conn, ledger, identity, actor):
+def obligations(conn, ledger, identity, actor, *, marks=()):
     import thread_points
     import thread_reply_duty
     import thread_work
@@ -335,6 +335,9 @@ def obligations(conn, ledger, identity, actor):
     records, _ = status._history(conn, identity)
     seen = thread_points.visible(conn, ledger, identity, actor, records, strict=True)
     pending = coverage.pending(conn, ledger, identity, actor, records, limit=None, strict=True)
+    if marks:
+        # The same stale Chat receipt may also be waiting for classification.
+        pending = [item for item in pending if tuple(item["source"][k] for k in status.SOURCE_FIELDS) not in marks]
     sources = registry.thread_source_ids(conn, identity)
     held = sum(len(thread_reply_duty.show(conn, ledger.composite_stream, key)[0]["held"]) for key in sources)
     from thread_organization import waiting

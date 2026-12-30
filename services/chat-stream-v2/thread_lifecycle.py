@@ -162,16 +162,17 @@ def check_pending(conn, stream, thread_id, *, preserve_owed=False, replacing=Fal
         raise ValueError("thread_commitment_pending")
 
 
-def check_close(conn, thread_id, questions_path, report_error, *, return_delegations=False):
+def check_close(conn, thread_id, questions_path, report_error, *, return_delegations=False, marks=()):
     """Additional work that follows the thread through reassignment and deferral."""
     from thread_registry import thread_source_ids
 
     sources = thread_source_ids(conn, thread_id)
     from thread_organization import unanswered
     stream = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (thread_id,)).fetchone()
-    # Unmanaged finish returns the composite duty to the desk. Saved and native
-    # inputs have no such return path and still guard closure.
-    if stream and unanswered(conn, None if return_delegations else stream[0], None).intersection(sources):
+    # Only the desk's quiet review can weigh filed Chat waiting marks itself.
+    # Unfiled sends and outstanding public routes still guard the decision.
+    if stream and unanswered(conn, None if return_delegations else stream[0], None,
+                             marks=marks).intersection(sources):
         raise ValueError("thread_pending_reply")
     if questions_path:
         with tags.open_questions(questions_path) as db:
@@ -809,9 +810,8 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
     if actor["role"] == "desk":
         task = thread_staffing.open_task(conn, identity)
         if task and thread_staffing.DONE in thread_staffing._causes(task):
-            if thread_staffing.Scan(conn, ledger)._talked(task):
+            if thread_staffing.Scan(conn, ledger)._talked(task, check_close=True):
                 raise ValueError("thread_revision_conflict")
-            check_close(conn, identity, ledger.questions_path, None)
     if not stored:
         _accept(conn, args, actor)
     try:
