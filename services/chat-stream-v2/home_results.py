@@ -1,24 +1,30 @@
-"""A lead can explicitly link one thread post after its verified first answer."""
+"""Ask the same idle lead privately for a due result. Link the one answer whose turn holds only that question."""
+import hashlib
 import json
+import re
 import time
 
-from retention import RetentionError
-
 import home_handover as handover
+import thread_filing as filing
 import thread_home_route as routes
 import thread_native as native
+import thread_registry as registry
+import thread_remaining
 import thread_reply_duty as duty
+import thread_subscription as subscriptions
 import thread_tags as tags
+import thread_turn_boundary as boundary
+from thread_work_notice import RESULT
 
 UNAVAILABLE = "home_result_unavailable"
-
-
-def available(part):
-    return part["state"] == "answered" and not part.get("result") and not part.get("result_return")
+LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?\b", re.IGNORECASE)
+COMPLETE = "That was the complete result."
+MINIMUM_MINUTES = 5
 
 
 def pending(part):
-    return part.get("ongoing") and available(part)
+    return (part.get("ongoing") and part["state"] == "answered"
+            and not part.get("result") and not part.get("result_return"))
 
 
 def public(part):
@@ -39,105 +45,129 @@ def guard_close(conn, stream, thread):
         raise ValueError("home_result_pending")
 
 
-def show(conn, stream, identity, assignment):
-    """The lead can recover the delivery key even after a process restart."""
-    if not assignment or not routes.native_mode(conn):
-        return []
-    rows = conn.execute("""SELECT p.value FROM v2_home_route_marks m, json_each(m.handover_json,'$.parts') p
-        WHERE m.stream_id=? AND json_extract(p.value,'$.thread_id')=?
-        AND json_extract(p.value,'$.state')='answered' ORDER BY m.rowid DESC""", (stream, identity))
-    results = []
-    for row in rows:
-        part = json.loads(row[0])
-        if available(part) and all(part["binding"].get(k) == v for k, v in assignment.items()):
-            request = part["request_id"]
-            results.append(dict(request_id=request, pending=bool(pending(part)), command=handover.command(request)))
-    return results
+def _text(event):
+    return json.loads(event["event_json"]).get("text", "")
 
 
-def _proof(conn, ledger, key, data, part):
-    """Recheck the actual opening, live audience, assignment and sole native answer."""
+def _stamp(event):
+    return tags.instant(event["event_ts"]).timestamp()
+
+
+def _first(conn, ledger, key, data, part):
+    """The proved first answer, while its request, lead and access still hold."""
     try:
         checked = part.copy()
-        answer = handover._landed(conn, ledger, key, data, checked)
-        if answer and checked["receipt_id"] == part["receipt_id"]:
-            return answer[0]
+        answer = routes.native_mode(conn) and handover._landed(conn, ledger, key, data, checked)
     except ValueError:
-        pass
-    return None
+        return None
+    return tags.bound_event(conn, answer[0]) if answer and checked["receipt_id"] == part["receipt_id"] else None
 
 
-def _awaiting_first(conn, ledger, key, data, part, lead):
-    """Only a live, proven recipient can get the private continuation commands."""
-    from thread_filing import REPLY_WINDOW
-
-    if (not part["binding"] or any(part["binding"].get(k) != v for k, v in lead.items())
-            or not handover.active(conn, ledger.composite_stream, key)):
-        return False
-    # _landed can return None for either missing proof or no final yet.
-    checked = dict(part, receipt_id=None)
-    try:
-        answer = handover._landed(conn, ledger, key, data, checked)
-    except (ValueError, RetentionError):
-        return False
-    return (answer is None and checked["receipt_id"] == part["receipt_id"]
-            and time.time() < (tags.instant(checked["landed_at"]) + REPLY_WINDOW).timestamp())
+def _idle(conn, ledger, first):
+    """The lead's last turn has ended. The notice queue sends one input at a time, so the next one sees the last."""
+    stream = first["stream_id"]
+    last, = boundary.events(conn, stream, first["session_created_at"], f"{boundary.INPUT} OR {boundary.FINAL}", 1)
+    return tags.is_turn_final(json.loads(last["event_json"])) and not thread_remaining.working(ledger, stream)
 
 
-def link(conn, ledger, identity, lead, request, stored):
-    """The post and its link share a transaction, including repair of a missed link."""
-    stream = ledger.composite_stream
-    claim = native.winning_claim(conn, tags.receipt_rows(conn, request, lead["stream_id"]).fetchall())
-    key = claim and claim["optimistic_id"]
-    mark = key and routes.saved(conn, stream, key)
-    if not mark or not mark["handover_json"] or not routes.native_mode(conn):
-        raise ValueError(UNAVAILABLE)
+def _decision(conn, ledger, key, data, part, first, now):
+    """The only question that may reach this lead now, both when it is due and right before its input."""
+    ask, binding = part["ask"], part["binding"]
+    question = RESULT + hashlib.sha256(json.dumps([part["request_id"], ask["number"]]).encode()).hexdigest()
+    if not ask["due"] <= now < _stamp(first) + filing.REPLY_WINDOW.total_seconds() or not _idle(conn, ledger, first):
+        return None
+    _, _, (request, _, _) = handover.discussion.source(conn, ledger.composite_stream, key)
+    title = conn.execute(registry.CURRENT + " AND t.thread_id=?",
+                         (ledger.composite_stream, part["thread_id"])).fetchone()["title"]
+    subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
+    return question, (binding["stream_id"], binding["generation"]), (
+        f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
+        "result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "
+        f"already gave the whole result, reply only \"{COMPLETE}\" If you need more time, reply only \"Next update in 60 minutes.\" with the "
+        f"number of whole minutes you need, at least {MINIMUM_MINUTES}.")
+
+
+def due_question(conn, ledger, key, question):
+    """Recheck a queued question at the input fence of the notice queue."""
+    mark = routes.saved(conn, ledger.composite_stream, key)
     data = json.loads(mark["handover_json"])
-    part = next((p for p in data["parts"] if p["request_id"] == request and p["thread_id"] == identity), None)
-    if not part or part.get("result_return") or part.get("receipt_id") != claim["receipt_id"]:
-        raise ValueError(UNAVAILABLE)
-    if part["state"] != "answered":
-        if part["state"] == "landed" and _awaiting_first(conn, ledger, key, data, part, lead):
-            raise ValueError(f"{UNAVAILABLE}: {handover.result_steps(request).strip()}")
-        raise ValueError(UNAVAILABLE)
-    native_final = _proof(conn, ledger, key, data, part)
-    if not native_final:
-        raise ValueError(UNAVAILABLE)
-    event = stored["event_id"]
-    if part.get("result"):
-        if part["result"]["post"] != event:
-            raise ValueError("thread_post_conflict")
-        stored["home_event_id"] = part["result"]["event_id"]
-        return
-    # A local post can precede the deferred copy to Home.
-    if event <= native_final or stored["stream_id"] != lead["stream_id"]:
-        raise ValueError(UNAVAILABLE)
-    if stored["duplicate"] and conn.execute("""SELECT 1 FROM v2_home_route_marks m,
-            json_each(m.handover_json,'$.parts') p WHERE m.stream_id=?
-            AND json_extract(p.value,'$.result.post')=? LIMIT 1""", (stream, event)).fetchone():
-        raise ValueError("thread_post_conflict")
-    linked = handover._publish(conn, ledger, key, data, part, stored["event"]["text"], post=event)
-    handover._save(conn, stream, key, data, mark["state"])
-    stored.update(home_event_id=linked["event_id"], home_result=linked)
+    for part in data["parts"]:
+        if pending(part) and part.get("ask", {}).get("question") == question:
+            first = _first(conn, ledger, key, data, part)
+            return first and _decision(conn, ledger, key, data, part, first, time.time())
+
+
+def _reply(conn, part, first, source):
+    """The final of the turn whose only input is our question. None while that turn still runs."""
+    event = tags.bound_event(conn, source)
+    final = filing.first_native_final(conn, event, tags.archived_event_table(conn))
+    turn = boundary.input_window(conn, event["stream_id"], event["session_created_at"], final=final)
+    if (not turn or [row["event_id"] for row in turn[0]] != [source]
+            or final and not native._complete(conn, part["binding"], event["session_created_at"], turn[1], final, {})):
+        raise ValueError("home_answer_shared")
+    if final and _text(final).strip() in ("", _text(first).strip()):
+        raise ValueError("home_answer_unverified")
+    return final
+
+
+def _ask(conn, ledger, key, data, part, now):
+    """One step for one due result. Returns what it linked."""
+    from thread_status_reminders import _tell_event
+
+    first = _first(conn, ledger, key, data, part)
+    if not first:
+        return give_back(conn, ledger, key, part, "unverified")
+    end = _stamp(first) + filing.REPLY_WINDOW.total_seconds()
+    ask, binding = part.setdefault("ask", {"due": _stamp(first), "number": 1}), part["binding"]
+    if question := ask.get("question"):
+        source = _tell_event(conn, question, binding["stream_id"], binding["generation"])
+        if source:
+            try:
+                final = _reply(conn, part, first, source)
+            except ValueError:
+                return give_back(conn, ledger, key, part, "unverified")
+            if final and _stamp(final) <= end:
+                text = _text(final)
+                if later := LATER.match(text.strip()):
+                    part["ask"] = {"due": _stamp(final) + max(MINIMUM_MINUTES, int(later[1])) * 60, "number": ask["number"] + 1}
+                elif text.strip().rstrip(".").casefold() == COMPLETE.rstrip(".").casefold():
+                    part["result"] = {"complete": True}
+                else:
+                    return handover._publish(conn, ledger, key, data, part, text, post=final["event_id"])
+                return
+        else:
+            notice = conn.execute("""SELECT terminal_at,json_extract(metadata,'$.thread_work_prepared') AS prepared
+                FROM v2_outbound_notices WHERE notice_id=?""", (question,)).fetchone()
+            if notice["terminal_at"] and notice["prepared"]:
+                return give_back(conn, ledger, key, part, "unverified")
+            if notice["terminal_at"]:
+                # Nothing reached the lead, who was busy again. A new question waits for the end of that turn.
+                part["ask"] = ask = {"due": ask["due"], "number": ask["number"] + 1}
+    if now >= end:
+        return give_back(conn, ledger, key, part, "timeout")
+    if "question" not in ask and (decision := _decision(conn, ledger, key, data, part, first, now)):
+        ask["question"], recipient, body = decision
+        subscriptions.notify(conn, ask["question"], ("operator_message", ledger.composite_stream, key), recipient, body,
+                             kind="thread_delivery", event=("notice", "home_result"), path="home_result")
 
 
 def give_back(conn, ledger, key, part, reason):
     """A result notice never opens another final on the already answered input."""
     part["result_return"] = reason
-    if part.get("ongoing"):
-        route = routes.follow_desk(conn, ledger, routes._route(conn, ledger.composite_stream, key))
-        if not route:
-            return
+    route = routes.follow_desk(conn, ledger, routes._route(conn, ledger.composite_stream, key))
+    if route:
         duty._notify(conn, route, part, reason, False, result=part["request_id"])
         part["notified"] = True
 
 
-def check(conn, ledger, key, data):
+def check(conn, ledger, key, data, now):
+    linked = []
     for part in data["parts"]:
-        if pending(part) and (not routes.native_mode(conn) or not _proof(conn, ledger, key, data, part)):
-            give_back(conn, ledger, key, part, "unverified")
+        if pending(part):
+            linked.append(_ask(conn, ledger, key, data, part, now))
         elif part.get("ongoing") and part.get("result_return") and not part.get("notified"):
             give_back(conn, ledger, key, part, part["result_return"])
+    return [stored for stored in linked if stored]
 
 
 def take_back(conn, ledger, key, identity, reason):
@@ -147,7 +177,7 @@ def take_back(conn, ledger, key, identity, reason):
         raise ValueError(UNAVAILABLE)
     data = json.loads(mark["handover_json"])
     part = next((p for p in data["parts"] if p["thread_id"] == identity), None)
-    if not part or not available(part):
+    if not part or not pending(part):
         if part and part.get("result_return") == reason:
             return
         raise ValueError(UNAVAILABLE)

@@ -30,8 +30,7 @@ def test_whole_message_and_native_answer(tmp_path, monkeypatch, two):
             await rpc(h, "thread.lead.set", h.desk, thread_id=other, stream=SENDER)
             leads[other] = SENDER
         row, own = await say(h, client, "whole", text=WORDS)
-        mark = dict(places=list(leads), tags=["thread:" + own, "issue", "idea"])
-        saved = await classify(h, row, own, mark)
+        saved = await classify(h, row, own, dict(places=list(leads)))
         assert saved["pass"]["members"] == []
         await desk_answer(h, row, error="thread_lead_holds_reply")
         await pump(h)
@@ -97,10 +96,9 @@ def test_home_destination_requires_open_discussion(tmp_path, monkeypatch):
         for choice, why in [([own], "home_discussion_open_thread_required"),
                             (["message:source"], "home_places_invalid"),
                             (["thread:" + own], "home_places_invalid"),
-                            ([h.thread, h.thread], "home_places_invalid"),
-                            ([], "home_work_requires_thread")]:
-            await classify(h, row, own, {"places": choice, "tags": ["thread:" + own, "idea"]}, error=why)
-        choice = {"places": [h.thread], "tags": ["thread:" + own, "idea"]}
+                            ([h.thread, h.thread], "home_places_invalid")]:
+            await classify(h, row, own, {"places": choice}, error=why)
+        choice = {"places": [h.thread]}
         await classify(h, row, own, choice, error="home_discussion_lead_required")
         await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
         await classify(h, row, own, choice)
@@ -132,10 +130,9 @@ def test_prior_home_reference_never_stands_for_a_discussion(tmp_path, monkeypatc
         await classify(h, row, own, dict(tags=["thread:" + own, "management"], about_thread_ids=[],
             answer="leads", home_decision={"kind": "continue", "reference": "message:earlier"}),
             error="home_places_required")
-        await classify(h, row, own, dict(tags=["thread:" + own, "issue"], places=[]), error="home_work_requires_thread")
-        await classify(h, row, own, dict(tags=["thread:" + own, "idea"], places=[], inline="completed"),
-                       error="home_work_requires_thread")
-        await classify(h, row, own, dict(tags=["thread:" + own, "issue"], places=[], inline="completed"))
+        for extra in (dict(tags=["thread:" + own]), dict(inline="completed"), dict(ongoing=True), dict(ongoing="yes")):
+            await classify(h, row, own, dict(places=[], **extra), error="home_places_invalid")
+        await classify(h, row, own, dict(places=[], ongoing=False))
         await desk_answer(h, row)
     journey_of(tmp_path, monkeypatch, body)
 
@@ -262,7 +259,7 @@ def test_single_provider_and_upgrade(tmp_path, monkeypatch, primary, both_instal
                 SimpleNamespace(is_local=True, claude_bin=launcher, codex_bin="only-codex")])
             scope.setattr(shutil, "which", lambda name, *a, **kw:
                           "/mock/" + name if name in {"only-codex", "installed-claude"} else binary(name, *a, **kw))
-            choice = {"tags": ["thread:" + own, "idea"], "places": [{"new": "Panels"}]}
+            choice = {"places": [{"new": "Panels"}]}
             await classify(h, row, own, choice)
             await pump(h)
             await pump(h)

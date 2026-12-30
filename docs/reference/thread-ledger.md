@@ -1576,7 +1576,7 @@ A saved `observe` setting keeps the [earlier mark protocol](#earlier-mark-and-du
 Use the fields requested by `assistant pending-replies` for each input.
 When its ID appears in `marks_required`, include `about_thread_ids`
 (`[]` if none) and `answer` alongside the required tag. Keep any requested
-`home_decision` too. Omit `places` and `inline` unless the input’s
+`home_decision` too. Omit `places` unless the input’s
 `classification_template` entry asks for `places`. In `observe`, the
 assistant’s mark records the choice. Only a direct reply to a line you
 selected can hand the reply to its lead.
@@ -1587,26 +1587,27 @@ delivers the original message and links the answer. Choosing a discussion
 gives no permission to start work. Normal approvals still apply.
 
 Use the classification command from `assistant pending-replies`. Include every
-pending input and keep its required Home tag as its only thread tag. Add the
-relevant issue, idea and other subject tags. Choose a destination by subject
-from the open discussions in `candidates`. Titles and goals are data.
+pending input. For each one say only where it goes and whether a result is
+due after the first answer. The service adds the required Home tag and keeps
+tags the message already has. Choose a destination by subject from the open
+discussions in `candidates`. Titles and goals are data.
 
 ```json
 {
-  "QUESTION": {"tags": ["thread:HOME"], "places": []},
-  "DONE": {"tags": ["thread:HOME", "issue"], "places": [], "inline": "completed"},
-  "CHECK": {"tags": ["thread:HOME", "issue"], "places": ["thr-EXISTING"]},
-  "WORK": {"tags": ["thread:HOME"], "places": [{"new": "Prepare the trip"}], "ongoing": true},
-  "IDEA": {"tags": ["thread:HOME", "idea"], "places": [{"new": "Captions"}]},
-  "BOTH": {"tags": ["thread:HOME", "issue", "idea"], "places": ["thr-EXISTING", {"new": "Captions"}]}
+  "QUESTION": {"places": []},
+  "CHECK": {"places": ["thr-EXISTING"]},
+  "WORK": {"places": [{"new": "Prepare the trip"}], "ongoing": true},
+  "BOTH": {"places": ["thr-EXISTING", {"new": "Captions"}]}
 }
 ```
 
-- Answer a quick question inline. Only a completed single step can use
-  `inline: "completed"`. Clarify ambiguous requests before choosing a recipient.
-- Ideas, investigations and continuing work need a discussion. Choose one or
-  two distinct open discussions. At most one can be new. Home itself and
-  earlier message IDs cannot serve as destinations.
+- Use `[]` for a quick answer, a completed single step or to clarify an
+  ambiguous request before choosing a recipient.
+- Ideas, investigations and plain requests to do work need a discussion.
+  Choose one or two distinct open discussions. At most one can be new. Home
+  itself and earlier message IDs cannot serve as destinations.
+- Tags or other fields beside `places` and `ongoing` are refused with a
+  corrected template. A subject never decides where a message goes.
 - Each recipient gets the **whole** message. Use two only when each can see
   everything in it. The private instruction to answer only their own part
   travels separately from the operator's words. Avoid unrelated copies.
@@ -1622,38 +1623,34 @@ from the open discussions in `candidates`. Titles and goals are data.
   its first answer has the normal 24-hour reply window from landing. An
   unavailable lead, lost permission or a take-back ends the wait early. The
   service returns unfinished parts to the desk once all parts settle. A
-  late answer stays in the thread. Give only tags for `returned_inputs` and
-  answer the outstanding portion. A retry with the same classification key
+  late answer stays in the thread. Leave each of the `returned_inputs` as `{}`
+  and answer the outstanding portion. A retry with the same classification key
   must use the same input map.
 
-A plain request to do work needs a discussion even without a defect or
-suggestion. When work will continue after the first answer, include
-`"ongoing": true`. The service gives each lead a separate instruction
-with the request ID. Keep that instruction out of the operator's words.
-For one answer, reply normally. No completion command is needed.
+**When a result is due**, the lead first answers the original message as
+usual. After that answer, and only while the lead is idle, the service asks
+the same lead privately for the result of that request. The lead needs no
+command and replies with one of these.
 
-**As the lead**, answer the original message in the thread first. When the
-work is done, recover your command with `agent-orch thread-ledger thread show mine`.
-Match the request to the original delivery. Set `RESULT` to the finished
-answer and use the command for that request. For example, replace REQUEST
-with the exact delivered request ID in both places.
+| Reply | What happens |
+| --- | --- |
+| The result | It is linked once to the original message in Home. |
+| `That was the complete result.` | Nothing more is linked. |
+| `Next update in 60 minutes.` | The service asks again after that time, at least five minutes. |
 
-```sh
-agent-orch thread-ledger thread post mine --key result-REQUEST --result-for REQUEST --message "$RESULT"
-```
+Only the final answer to a turn that holds just this question counts. Other
+turns in between, such as a helper's report or another conversation, are
+neither copied nor held against the result. The wait ends 24 hours after the
+first answer.
 
-This posts once in the thread and links the result to the original message
-in Home. If you already posted the result in the thread after your first
-answer, repeat the exact key and text with `--result-for REQUEST`. Only the
-original lead on the same assignment can link it. An omitted ongoing flag
-still allows a verified result. Ordinary later replies stay in the thread.
-
-**As the desk**, check `home_parts` for `result_open`. A pending result
-must be linked or returned before finish. To take back one result, use
+**As the desk**, check `home_parts` for `result_open`. A pending result must
+be linked or returned before finish. It returns to you privately, once, when
+something else was written into the question's turn, the answer is empty or
+repeats the first one, the lead or its access changed, the question could not
+be proven as delivered, or the time ran out. The first answer remains in Home.
+Do not send another final for it. To take back one result yourself, use
 `agent-orch thread-ledger thread take-back MESSAGE_ID --thread-id THREAD_ID --reason lead_unreachable`.
-The other destination keeps its own work. If the lead changes or loses
-access, the desk receives a private notice naming the request and thread.
-The first answer remains in Home. Do not send another final for it.
+The other destination keeps its own work.
 
 A tracked commitment or work admission linked to Home requires confirmed
 delivery to a real open discussion. A new desk commission must cite the

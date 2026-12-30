@@ -1640,7 +1640,6 @@ class ThreadLedger:
 
         import thread_promises
         promise_intent = (action in {thread_answer.ANSWER, "thread.reply", "thread.post"}
-                          and not (action == "thread.post" and thread_lead_publish.result_request(args))
                           and thread_promises.enabled() and thread_promises.requested(args))
         design = (await thread_lead_publish.prepare_design(self, args, auth)
                   if action == "thread.post" and "dashboard_link" in args
@@ -1839,13 +1838,6 @@ class ThreadLedger:
                     else:
                         read_promises = True
                 if action in {"thread.show", "thread.lead.set"} and thread_direct.audience(conn, identity) is None:
-                    if action == "thread.show" and role == "seat" and not retained:
-                        import home_results
-                        assignment = thread_leads.current_assignment(conn, identity)
-                        entries = home_results.show(conn, self.composite_stream, identity, assignment)
-                        if entries:
-                            result["home_results"] = entries
-                            result["text"] += "".join("\n" + entry["command"] for entry in entries)
                     # A scheduled deferral hides the lead in the ordinary show result.
                     assigned = (thread_leads.retained_lead(conn, identity)
                                 if action == "thread.lead.set" and role == "desk" else None)
@@ -2259,9 +2251,6 @@ class ThreadLedger:
                     # The registered Chat uses ordinary live and replay events.
                     event, = await self.store.project_session_events([result["event"]])
                     await self.server.broadcast({"type": "chat.event", "event": event})
-                if linked := result.get("home_result"):
-                    await thread_lead_publish.fanout(self.composite, linked)
-                    await self._notify_origins([linked["event_id"]])
                 return thread_lead_publish.receipt(result)
             if action == "setting.set":
                 await thread_home_route.show_direct_replies(self)

@@ -137,9 +137,8 @@ async def test_first_registered_app(tmp_path, monkeypatch, device):
                     own = pending["required_thread_tags"]["first"]
                     decision = await desk("assistant.classify", request_id="try-work", **args,
                         inputs={"first": {"tags": [own, "issue"], "places": []}})
-                    assert decision.get("error_code") == "home_work_requires_thread", decision
-                    choice = ({"tags": [own], "places": []} if device else
-                              {"tags": [own, "issue"], "places": [{"new": "Blue"}]})
+                    assert decision.get("error_code") == "home_places_invalid", decision
+                    choice = {"places": [] if device else [{"new": "Blue"}]}
                     decision = await desk("assistant.classify", request_id="new", **args, inputs={"first": choice})
                     assert decision.get("status") == "committed", decision
                     if device:
@@ -366,7 +365,7 @@ async def test_main_reply_and_manual_thread(tmp_path, monkeypatch, installation,
                 if protected:
                     choice = {"tags": [required["first"]]}
                     if mode == "on":
-                        choice["places"] = []
+                        choice = {"places": []}
                     else:
                         refused = await desk("assistant.classify", request_id="no-handover", **args,
                                              inputs={"first": dict(choice, places=[])})

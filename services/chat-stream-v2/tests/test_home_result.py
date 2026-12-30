@@ -1,9 +1,18 @@
-"""A continuing Home request keeps its first answer and one explicit completion."""
+"""A continuing Home request keeps its first answer. The service asks the same lead for the result once it is due."""
+from datetime import datetime, timezone
+import json
+import time
+from types import SimpleNamespace
+
 import pytest
 
+import home_handover as handover
+import home_results
+import thread_remaining
+from outbound_notices import OutboundNoticeQueue
 from test_home_handover import WORDS, pump
 from test_thread_direct import install_transcript, native_event
-from test_thread_home_route import SEAT_B, classify, history, journey_of, pending, query, rpc, say
+from test_thread_home_route import SEAT_B, classify, history, journey_of, opened, pending, query, rpc, say, switch
 from thread_filing import ThreadLedgerFiling
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -13,7 +22,7 @@ async def deliver(h, client, monkeypatch, ongoing=True):
     await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
     install_transcript(h, monkeypatch)
     row, own = await say(h, client, "build", text=WORDS)
-    await classify(h, row, own, {"places": [h.thread], **({"ongoing": True} if ongoing else {})})
+    await classify(h, row, own, {"places": [h.thread], "ongoing": ongoing})
     await pump(h)
     part, = (await pending(h, row))["home_parts"]
     return row, part["request_id"]
@@ -25,111 +34,265 @@ async def first(h):
     await pump(h)
 
 
-def result(request):
-    return dict(thread_id="mine", key="done", message="Finished", result_for=request)
+async def ask(h, monkeypatch, at=None):
+    """One duty tick and one pass of the notice queue, as the service runs them."""
+    if at is not None:
+        monkeypatch.setattr(home_results, "time", SimpleNamespace(time=lambda: at))
+    monkeypatch.setattr(h.comms, "_ingest_reads", lambda stream: True)
+    await handover.drain(h.ledger, now=at)
+    queue = OutboundNoticeQueue(h.store, h.comms)
+    queue.thread_ledger = h.ledger
+    await queue.drain_once(force=True)
 
 
-@pytest.mark.parametrize("promises", ["0", "1"])
-@pytest.mark.parametrize("ongoing", [False, True])
-def test_result_after_restart(tmp_path, monkeypatch, promises, ongoing):
+async def answer(h, text, identity, moment, stream=SEAT_B):
+    """A final of this lead at an exact time."""
+    from claude_jsonl_norm import normalize_claude_jsonl_record
+    host, name = stream.split(":", 1)
+    event, = normalize_claude_jsonl_record({
+        "type": "assistant", "sessionId": "native-" + name, "uuid": identity,
+        "timestamp": handover.tags.timestamp(datetime.fromtimestamp(moment, timezone.utc)),
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"},
+    }, host=host, session_name=name)
+    await h.store.append_session_event(stream, event, identity=identity, limit=100)
+
+
+async def linked(client, key="build"):
+    return [e["text"] for e in await history(client, include_thread_origins=True) if e.get("reply_to_message_id") == key]
+
+
+async def questions(h):
+    return await query(h, "SELECT * FROM v2_outbound_notices WHERE notice_id LIKE 'home-question:%' ORDER BY created_at")
+
+
+async def returns(h):
+    return await query(h, "SELECT body FROM v2_outbound_notices WHERE kind='thread_lead_return'")
+
+
+async def restarted(h):
+    from test_thread_overlap import restart
+    h.composite.thread_ledger, _ = await restart(h, h.ledger)
+    h.ledger = h.composite.thread_ledger
+
+
+@pytest.fixture
+def durable(tmp_path, monkeypatch):
     from store import Store
     import test_send_semantics
-    from test_thread_overlap import restart
-
-    monkeypatch.setenv("PENTACLE_THREAD_PROMISES_ENABLED", promises)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "store.db")))
 
+
+def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_path, monkeypatch, durable):
+    """The second timed job. The lead asked for an hour, its helper finished two minutes later in private."""
     async def body(h, client):
-        row, request = await deliver(h, client, monkeypatch, ongoing)
-        wire, = [text for name, text in h.tmux.inputs if name == SEAT_B.split(":")[1]]
-        assert ("--result-for " + request in wire) == ongoing
-        source, = [e for e in await h.store.fetch_session_event_tail(SEAT_B, limit=10) if e["kind"] == "USER"]
-        assert source["text"] == WORDS
-        args = result(request)
-        with pytest.raises(ValueError, match="home_result_unavailable"):
-            await h.ledger.request("thread.post", args, h.lead)
+        row, request = await deliver(h, client, monkeypatch)
         await first(h)
-        h.composite.thread_ledger, _ = await restart(h, h.ledger)
-        shown = await rpc(h, "thread.show", h.lead, thread_id="mine")
-        entry, = shown["home_results"]
-        assert entry["pending"] is ongoing and entry["request_id"] == request
-        assert "--result-for " + request in entry["command"]
-        if ongoing:
-            assert entry["command"] in wire
-            assert (await pending(h, row))["home_parts"][0]["state"] == "result_open"
-            with pytest.raises(ValueError, match="home_result_pending"):
-                await h.ledger.request("thread.finish", dict(thread_id=h.thread), h.desk)
-        posted = await rpc(h, "thread.post", h.lead, **args)
-        h.composite.thread_ledger, _ = await restart(h, h.ledger)
-        retry = await rpc(h, "thread.post", h.lead, **{**args, "thread_id": h.thread})
-        assert retry["duplicate"] and retry["home_event_id"] == posted["home_event_id"]
-        assert retry["event_id"] == posted["event_id"]
-        for changes in (dict(key="other"), dict(message="Changed")):
-            with pytest.raises(ValueError, match="thread_post_conflict"):
-                await h.ledger.request("thread.post", {**args, **changes}, h.lead)
-        await pump(h)
+        await restarted(h)
+        await ask(h, monkeypatch)
+        question, = await questions(h)
+        assert question["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 2
+        assert "Blue 🌊 is missing." in question["body"] and request not in question["body"]
+        now = time.time()
+        await answer(h, "Next update in 60 minutes. The helper is still reading.", "later", now)
+        await ask(h, monkeypatch, now + 1)
+        assert (await pending(h, row))["home_parts"][0]["state"] == "result_open"
+        # A helper report, a wake or another conversation between two questions changes nothing.
+        await native_event(h, SEAT_B, "Private helper report", "user", "helper")
+        await native_event(h, SEAT_B, "Private note", "assistant", "noted")
+        await restarted(h)
+        await ask(h, monkeypatch, now + 3500)
+        assert h.inputs_at(SEAT_B) == 2 and not await returns(h)
+        await ask(h, monkeypatch, now + 3601)
+        assert h.inputs_at(SEAT_B) == 3 and len(await questions(h)) == 2
+        await restarted(h)
+        await answer(h, "The train leaves on Friday", "result", now + 3700)
+        await answer(h, "Unrelated later words", "extra", now + 3710)
+        for _ in range(2):
+            await restarted(h)
+            await ask(h, monkeypatch, now + 3720)
+        assert await linked(client) == ["Started", "The train leaves on Friday"]
+        assert h.inputs_at(SEAT_B) == 3 and not await returns(h)
         assert (await pending(h, row))["home_parts"][0]["state"] == "answered"
-        events = await history(client, include_thread_origins=True)
-        replies = [e for e in events if e.get("reply_to_message_id") == "build"]
-        assert [e["text"] for e in replies] == ["Started", "Finished"]
-        for e in replies:
-            origin = e["raw"]["thread_origin"]
-            assert origin["thread_id"] == h.thread and origin["handover"]
-            assert origin["parent"]["message_id"] == "build"
-        assert not await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")
-        assert h.inputs_at(SEAT_B) == 1
+        assert "Private" not in json.dumps(await history(client, include_thread_origins=True))
+        await rpc(h, "thread.finish", h.desk, thread_id=h.thread)
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("early", [False, True])
-def test_repair_unlinked_post(tmp_path, monkeypatch, early):
+@pytest.mark.parametrize("text, copied", [("  Finished\n", True), ("that was the COMPLETE result", False),
+                                          ("That was the complete result.", False)])
+def test_the_answer_settles_the_result(tmp_path, monkeypatch, text, copied):
     async def body(h, client):
-        _, request = await deliver(h, client, monkeypatch, False)
-        if not early:
-            await first(h)
-        prior = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key="done", message="Finished")
-        if early:
-            await first(h)
-            with pytest.raises(ValueError, match="home_result_unavailable"):
-                await h.ledger.request("thread.post", result(request), h.lead)
-            return
-        new = await rpc(h, "thread.post", h.lead, **result(request))
-        assert new["event_id"] == prior["event_id"] and new["home_event_id"]
-        assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'thread-post:%:done'")) == 1
-        assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'home-result-%'")) == 1
+        row, _ = await deliver(h, client, monkeypatch)
+        await first(h)
+        with pytest.raises(ValueError, match="home_result_pending"):
+            await h.ledger.request("thread.finish", dict(thread_id=h.thread), h.desk)
+        await ask(h, monkeypatch)
+        await native_event(h, SEAT_B, text, "assistant", "second")
+        for _ in range(2):
+            await ask(h, monkeypatch)
+        assert await linked(client) == ["Started", *([text] if copied else [])]
+        assert h.inputs_at(SEAT_B) == 2 and not await returns(h)
+        assert (await pending(h, row))["home_parts"][0]["state"] == "answered"
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("cause", ["take-back", "lead", "off"])
-def test_result_return_is_visible_and_final(tmp_path, monkeypatch, cause):
-    import thread_tags
+def test_a_single_answer_is_never_asked_again(tmp_path, monkeypatch):
+    async def body(h, client):
+        await deliver(h, client, monkeypatch, ongoing=False)
+        await first(h)
+        await ask(h, monkeypatch, time.time() + 90000)
+        assert not await questions(h) and not await returns(h)
+        with pytest.raises(ValueError, match="home_result_unavailable"):
+            await h.ledger.request("thread.take-back", dict(message_id="build", thread_id=h.thread,
+                                                            reason="lead_unreachable"), h.desk)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("cause", ["mixed", "repeated", "empty", "lead", "take-back", "off", "access", "late", "silent"])
+def test_an_unclear_result_returns_to_the_desk_once(tmp_path, monkeypatch, durable, cause):
+    import home_discussion
 
     async def body(h, client):
         row, request = await deliver(h, client, monkeypatch)
         await first(h)
-        if cause == "take-back":
-            await rpc(h, "thread.take-back", h.desk, message_id="build", reason="lead_unreachable")
-        elif cause == "off":
-            await rpc(h, "setting.set", h.desk, name=thread_tags.HOME_ROUTE, value="off")
-            await rpc(h, "setting.set", h.desk, name=thread_tags.HOME_ROUTE, value="on", ruling_message_id="build")
-        else:
+        await ask(h, monkeypatch)
+        now, text = time.time(), "Finished"
+        if cause == "mixed":
+            await native_event(h, SEAT_B, "And check Tuesday", "user", "other")
+        elif cause == "lead":
             await rpc(h, "thread.lead.clear", h.desk, thread_id=h.thread)
-        await pump(h)
-        await pump(h)
-        if cause == "lead":
             await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
-        with pytest.raises(ValueError, match="home_result_unavailable"):
-            await h.ledger.request("thread.post", result(request), h.lead)
-        assert (await pending(h, row))["home_parts"][0]["state"] == "result_returned"
-        note, = await query(h, "SELECT body FROM v2_outbound_notices WHERE kind='thread_lead_return'")
-        assert "build" in note["body"] and "result" in note["body"]
-        from test_thread_home_route import Fenced, OutboundNoticeQueue, SEAT_A
-        transport = Fenced(h.store)
-        queue = OutboundNoticeQueue(h.store, transport)
-        await queue.drain_once(force=True)
-        await queue.drain_once(force=True)
-        assert [to for to, text in transport.pasted if request in text and h.thread in text] == [SEAT_A]
-        assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id='build'")) == 1
+        elif cause == "take-back":
+            for _ in range(2):
+                await rpc(h, "thread.take-back", h.desk, message_id="build", thread_id=h.thread, reason="lead_unreachable")
+        elif cause == "off":
+            await switch(h, "off")
+            await pump(h)
+            await switch(h, "on")
+        elif cause == "access":
+            principal = await h.store.read_feature(
+                lambda c: home_discussion.source(c, h.ledger.composite_stream, "build")[1])
+            h.server.operator_credential_registry.revoke(principal.removeprefix("operator:"))
+        elif cause in ("repeated", "empty"):
+            text = {"repeated": " Started ", "empty": " "}[cause]
+        if cause != "silent":
+            await answer(h, text, "second", now + (90000 if cause == "late" else 1))
+        for step in range(3):
+            await restarted(h)
+            await ask(h, monkeypatch, now + (90001 if cause in ("late", "silent") else 2) + step)
+        note, = await returns(h)
+        assert "build" in note["body"] and request in note["body"] and h.thread in note["body"]
+        if cause != "access":
+            assert await linked(client) == ["Started"]
+            assert (await pending(h, row))["home_parts"][0]["state"] == "result_returned"
+        assert h.inputs_at(SEAT_B) == 2
+        await rpc(h, "thread.finish", h.desk, thread_id=h.thread)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("race", ["busy", "input", "take-back", "off", "lead", "lost"])
+def test_the_last_check_before_the_question(tmp_path, monkeypatch, race):
+    async def body(h, client):
+        await deliver(h, client, monkeypatch)
+        await first(h)
+        busy, paste = False, h.tmux.paste
+
+        async def staged(name, text, **options):
+            nonlocal busy
+            if race == "busy":
+                busy = True
+            elif race == "input":
+                await native_event(h, SEAT_B, "Other question", "user", "other")
+            elif race == "take-back":
+                await rpc(h, "thread.take-back", h.desk, message_id="build", thread_id=h.thread, reason="lead_unreachable")
+            elif race == "off":
+                await switch(h, "off")
+            elif race == "lead":
+                await rpc(h, "thread.lead.clear", h.desk, thread_id=h.thread)
+            elif race == "lost":
+                await options["before_body"]()
+                raise RuntimeError("possible input")
+            await paste(name, text, **options)
+
+        monkeypatch.setattr(thread_remaining, "working", lambda *args: busy)
+        monkeypatch.setattr(h.tmux, "paste", staged)
+        await ask(h, monkeypatch)
+        assert h.inputs_at(SEAT_B) == 1
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        await ask(h, monkeypatch)
+        assert h.inputs_at(SEAT_B) == 1
+        busy = False
+        if race == "input":
+            await native_event(h, SEAT_B, "Other answer", "assistant", "other-final")
+        for _ in range(2):
+            await ask(h, monkeypatch)
+        again = race in ("busy", "input")
+        assert h.inputs_at(SEAT_B) == 1 + again
+        if again:
+            await native_event(h, SEAT_B, "Finished", "assistant", "second")
+        await pump(h, expire=True)
+        assert await linked(client) == ["Started", *(["Finished"] if again else [])]
+        assert len(await returns(h)) == int(not again)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_two_results_of_one_lead_are_asked_one_after_the_other(tmp_path, monkeypatch):
+    async def body(h, client):
+        await deliver(h, client, monkeypatch)
+        await first(h)
+        row, own = await say(h, client, "two", text="Now the return trip")
+        await classify(h, row, own, {"places": [h.thread], "ongoing": True})
+        await pump(h)
+        await native_event(h, SEAT_B, "Also started", "assistant", "second-first")
+        await ThreadLedgerFiling(h.ledger).tick()
+        await pump(h)
+        await ask(h, monkeypatch)
+        assert h.inputs_at(SEAT_B) == 3
+        await native_event(h, SEAT_B, "First result", "assistant", "result-one")
+        await ask(h, monkeypatch)
+        await ask(h, monkeypatch)
+        assert h.inputs_at(SEAT_B) == 4
+        await native_event(h, SEAT_B, "Second result", "assistant", "result-two")
+        await ask(h, monkeypatch)
+        assert await linked(client) == ["Started", "First result"]
+        assert await linked(client, "two") == ["Also started", "Second result"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("take", [False, True])
+def test_two_places_are_independent(tmp_path, monkeypatch, take):
+    from test_assistant_composite_addressing import SENDER
+
+    async def body(h, client):
+        install_transcript(h, monkeypatch)
+        leads = {h.thread: SEAT_B, await opened(h, "Second"): SENDER}
+        for thread, target in leads.items():
+            await rpc(h, "thread.lead.set", h.desk, thread_id=thread, stream=target)
+        row, own = await say(h, client, "both", text=WORDS)
+        await classify(h, row, own, {"places": list(leads), "ongoing": True})
+        await pump(h)
+        for target in leads.values():
+            wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
+            assert "only your part" in wire and "agent-orch" not in wire
+            await native_event(h, target, "First " + target, "assistant", "first-" + target)
+        await ThreadLedgerFiling(h.ledger).tick()
+        await pump(h)
+        if take:
+            action = dict(message_id="both", reason="lead_unreachable")
+            for invalid in ("", None, "thr-" + "0" * 32):
+                with pytest.raises(ValueError, match="home_result_unavailable"):
+                    await h.ledger.request("thread.take-back", {**action, "thread_id": invalid}, h.desk)
+            taken = await rpc(h, "thread.take-back", h.desk, **action, thread_id=h.thread)
+            assert taken["thread_id"] == h.thread and "result" in taken["text"]
+        await ask(h, monkeypatch)
+        assert h.inputs_at(SEAT_B) == 2 - take and h.inputs_at(SENDER) == 2
+        for target in leads.values():
+            await native_event(h, target, "Result " + target, "assistant", "result-" + target)
+        for _ in range(2):
+            await ask(h, monkeypatch)
+        assert await linked(client, "both") == ["First " + t for t in leads.values()] + [
+            "Result " + t for t in leads.values() if not (take and t == SEAT_B)]
+        assert len(await returns(h)) == int(take)
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -144,290 +307,76 @@ def test_joint_answer_to_two_home_inputs_stays_private(tmp_path, monkeypatch):
         for row in (one, two):
             part, = (await pending(h, row))["home_parts"]
             assert part["state"] == "returned" and part["reason"] == "unverified"
-            with pytest.raises(ValueError, match="home_result_unavailable"):
-                await h.ledger.request("thread.post", result(part["request_id"]), h.lead)
-        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id IN ('build','update')")
-        assert len(await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")) == 2
+        assert not await linked(client) and not await linked(client, "update")
+        assert len(await returns(h)) == 2 and not await questions(h)
         assert h.inputs_at(SEAT_B) == 2
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_new_planner_knows_request_before_registration(tmp_path, monkeypatch):
-    from test_home_idea_chat import CODEX, planner
-
-    async def body(h, client):
-        import thread_tags
-        h.planner_provider = "codex"
-        await rpc(h, "setting.set", name=thread_tags.PLANNER, value=CODEX)
-        planner(h, tmp_path, monkeypatch)
-        row, own = await say(h, client, "new", text="Prepare an itinerary")
-        await classify(h, row, own, {"places": [{"new": "Travel"}], "ongoing": True})
-        await pump(h)
-        item, = await query(h, "SELECT * FROM v2_home_discussions WHERE input_id='new'")
-        target = item["target"]
-        wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
-        assert "--result-for " + item["send_key"] in wire
-        original, = [e for e in await h.store.fetch_session_event_tail(target, limit=10) if e["kind"] == "USER"]
-        assert original["text"] == "Prepare an itinerary"
-        part, = (await pending(h, row))["home_parts"]
-        filing, = await query(h, "SELECT happened_at FROM v2_thread_filing_state WHERE source='reply' AND subject_id=?", item["send_key"])
-        import home_handover
-        saved = await h.store.read_feature(lambda c: home_handover.read(c, h.ledger.composite_stream, "new"))
-        assert saved["parts"][0]["landed_at"] == filing["happened_at"]
-        await native_event(h, target, "Starting that", "assistant", "planner-answer")
-        await ThreadLedgerFiling(h.ledger).tick()
-        await pump(h)
-        lead = h.peer(stream_id=target, session_generation=item["target_generation"])
-        entry, = (await rpc(h, "thread.show", lead, thread_id="mine"))["home_results"]
-        assert entry["command"] in wire
-        assert (await rpc(h, "thread.post", lead, **result(part["request_id"])))["home_event_id"]
-    journey_of(tmp_path, monkeypatch, body)
-
-
-@pytest.mark.parametrize("take", [False, True])
-def test_two_places_are_independent(tmp_path, monkeypatch, take):
-    from test_assistant_composite_addressing import SENDER
-    from test_thread_home_route import opened
-
-    async def body(h, client):
-        install_transcript(h, monkeypatch)
-        leads = {h.thread: SEAT_B, await opened(h, "Second"): SENDER}
-        for thread, target in leads.items():
-            await rpc(h, "thread.lead.set", h.desk, thread_id=thread, stream=target)
-        row, own = await say(h, client, "both", text=WORDS)
-        await classify(h, row, own, {"places": list(leads), "ongoing": True})
-        await pump(h)
-        parts = (await pending(h, row))["home_parts"]
-        for part in parts:
-            target = leads[part["thread_id"]]
-            wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
-            assert "only your part" in wire and "--result-for " + part["request_id"] in wire
-            assert sum(p["request_id"] in wire for p in parts) == 1
-            await native_event(h, target, "First " + target, "assistant", "first-" + target)
-            await ThreadLedgerFiling(h.ledger).tick()
-            await pump(h)
-        if take:
-            action = dict(message_id="both", reason="lead_unreachable")
-            for invalid in ("", None, "thr-" + "0" * 32):
-                with pytest.raises(ValueError, match="home_result_unavailable"):
-                    await h.ledger.request("thread.take-back", {**action, "thread_id": invalid}, h.desk)
-            for _ in range(2):
-                taken = await rpc(h, "thread.take-back", h.desk, **action, thread_id=h.thread)
-                assert taken.get("thread_id") == h.thread and taken["message_id"] == "both"
-                assert h.thread in taken["text"] and "result" in taken["text"]
-        for part in parts:
-            target = leads[part["thread_id"]]
-            actor = h.peer(stream_id=target, session_generation=h.gen[target])
-            args = result(part["request_id"])
-            if target == SEAT_B and take:
-                with pytest.raises(ValueError, match="home_result_unavailable"):
-                    await h.ledger.request("thread.post", args, actor)
-            else:
-                assert (await rpc(h, "thread.post", actor, **args))["home_event_id"]
-        await pump(h)
-        assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id='both'")) == 4 - take
-        assert len(await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")) == int(take)
-    journey_of(tmp_path, monkeypatch, body)
-
-
-def test_post_cannot_link_two_originals(tmp_path, monkeypatch):
-    async def body(h, client):
-        _, a = await deliver(h, client, monkeypatch)
-        await first(h)
-        row, own = await say(h, client, "two", text="Now the return trip")
-        await classify(h, row, own, {"places": [h.thread], "ongoing": True})
-        await pump(h)
-        b = (await pending(h, row))["home_parts"][0]["request_id"]
-        await native_event(h, SEAT_B, "Also started", "assistant", "second-first")
-        await ThreadLedgerFiling(h.ledger).tick()
-        await pump(h)
-        await rpc(h, "thread.post", h.lead, **result(a))
-        with pytest.raises(ValueError, match="thread_post_conflict"):
-            await h.ledger.request("thread.post", result(b), h.lead)
-        assert (await pending(h, row))["home_parts"][0]["state"] == "result_open"
-        await rpc(h, "thread.post", h.lead, **{**result(b), "key": "two"})
-        with pytest.raises(ValueError, match="home_result_unavailable"):
-            await h.ledger.request("thread.take-back", dict(message_id="two", thread_id=h.thread,
-                                                           reason="lead_unreachable"), h.desk)
-    journey_of(tmp_path, monkeypatch, body)
-
-
-def test_proof_is_checked_before_a_result_can_be_written(tmp_path, monkeypatch):
-    import home_discussion
-
-    async def body(h, client):
-        _, request = await deliver(h, client, monkeypatch)
-        await first(h)
-        bad = "home-input-" + "1" * 64
-        with pytest.raises(ValueError, match="home_result_unavailable"):
-            await h.ledger.request("thread.post", result(bad), h.lead)
-        with pytest.raises(ValueError, match="thread_lead_unverified"):
-            await h.ledger.request("thread.post", {**result(request), "thread_id": h.thread}, h.desk)
-        principal = await h.store.read_feature(lambda c: home_discussion.source(c, h.ledger.composite_stream, "build")[1])
-        h.server.operator_credential_registry.revoke(principal.removeprefix("operator:"))
-        with pytest.raises(ValueError, match="home_result_unavailable"):
-            await h.ledger.request("thread.post", result(request), h.lead)
-        await pump(h)
-        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'thread-post:%'")
-        assert len(await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")) == 1
-    journey_of(tmp_path, monkeypatch, body)
-
-
-def test_planner_wakes_after_commentary_and_links_one_result(tmp_path, monkeypatch, capsys):
-    import asyncio
-    import json
-    import shlex
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_a_new_planner_is_asked_in_its_own_chat(tmp_path, monkeypatch, durable, provider):
     import machines
-    import thread_tags
-    from agent_orch.cli import main
     from test_codex_setup_opening import normalize
     from test_home_idea_chat import planner
-    from test_thread_home_route import OutboundNoticeQueue
-    from watch_wake import WatchWake
+    import test_thread_direct
+
+    monkeypatch.setattr(machines, "load_machines", lambda: [SimpleNamespace(
+        is_local=True, codex_bin="/bin/echo" if provider == "codex" else "/absent",
+        claude_bin="/bin/echo" if provider == "claude" else "/absent")])
 
     async def body(h, client):
-        h.planner_provider = "codex"
-        pane = planner(h, tmp_path, monkeypatch)
-        monkeypatch.setattr(machines, "load_machines", lambda: [
-            SimpleNamespace(is_local=True, codex_bin="/bin/echo", claude_bin="/absent")])
-        row, own = await say(h, client, "plan", text="Prepare an itinerary")
+        async def event(h, stream, text, role, identity):
+            if provider == "claude":
+                return await native_event(h, stream, text, role, identity)
+            record = normalize({"type": "response_item", "timestamp": handover.tags.timestamp(), "payload": {
+                "type": "message", "id": identity, "role": role,
+                **({"phase": "final_answer"} if role == "assistant" else {}),
+                "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]}}, stream)
+            record = await h.store.stamp_event_with_send_receipt(record)
+            return await h.store.append_session_event(stream, record, identity=identity, limit=100)
+
+        h.planner_provider = provider
+        planner(h, tmp_path, monkeypatch)
+        monkeypatch.setattr(test_thread_direct, "native_event", event)
+        row, own = await say(h, client, "build", text="Prepare an itinerary")
         await classify(h, row, own, {"places": [{"new": "Travel"}], "ongoing": True})
         await pump(h)
-        item, = await query(h, "SELECT * FROM v2_home_discussions WHERE input_id='plan'")
-        target, request = item["target"], item["send_key"]
-        wire, = [text for name, text in h.tmux.inputs if name == target.split(":")[1]]
-        original, = [e for e in await h.store.fetch_session_event_tail(target, limit=10) if e["kind"] == "USER"]
-        assert original["text"] == "Prepare an itinerary"
-        assert "agent-orch" not in str(original)
-
-        async def answer(phase, text):
-            event = normalize({"type": "response_item", "timestamp": thread_tags.timestamp(), "payload": {
-                "type": "message", "id": phase, "role": "assistant", "phase": phase,
-                "content": [{"type": "output_text", "text": text}]}}, target)
-            await h.store.append_session_event(target, event, identity=phase, limit=100)
-            await ThreadLedgerFiling(h.ledger).tick()
-            await pump(h)
-
-        # Use the normal planner launch identity and its own staged file, with
-        # no second grant, injected peer, operator credential or configured wake.
-        token_path, = pane.stages
-        monkeypatch.setenv("HOME", str(tmp_path))
-        monkeypatch.setenv("AGENT_ORCH_WS_URL", f"ws://127.0.0.1:{h.server.port}")
-        monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN_FILE", str(token_path))
-        monkeypatch.setenv("PENTACLE_STREAM_ID", target)
-        monkeypatch.setenv("AGENT_ORCH_STREAM_ID", target)
-
-        async def run(command, expected=0):
-            program, *args = shlex.split(command)
-            assert program == "agent-orch"
-            capsys.readouterr()
-            code = await asyncio.to_thread(main, ["Finished" if a == "$RESULT" else a for a in args])
-            assert code == expected
-            return json.loads(capsys.readouterr().out)
-
-        await answer("commentary", "Checking the dates.")
-        post = (f'agent-orch thread-ledger thread post mine --key result-{request} '
-                f'--result-for {request} --message "$RESULT"')
-        refused = await run(post, expected=1)
-        assert refused["error_code"] == "home_result_unavailable"
-        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE "
-                               "publication_key LIKE 'thread-post:%' OR reply_to_message_id='plan'")
-        assert not await query(h, "SELECT 1 FROM v2_watch_wake WHERE kind='wake' AND owner=?", target)
-        assert "agent-orch wake " in refused["error"]
-        guidance = refused["error"].split(": ", 1)[1]
-        assert guidance in wire and post in guidance and "progress notes do not count" in guidance
-        wake = guidance.split("`")[1]
-        alarm = (await run(wake))["wake"]
-        assert alarm["owner_generation"] == item["target_generation"]
-        # The first alarm arrives while this turn is still busy. Use the real
-        # notice queue and delivery proof, then rearm just before ending it.
-        monkeypatch.setattr(h.comms, "_ingest_reads", lambda stream: stream == target)
-        queue = OutboundNoticeQueue(h.store, h.comms)
-        watcher = WatchWake(h.store, h.sessions, queue, clock=lambda: alarm["due_at"])
-
-        async def fire(expected):
-            await watcher.wake_tick()
-            await queue.drain_once(force=True)
-            await watcher.wake_tick()
-            await queue.drain_once(force=True)
-            assert sum(alarm["note"] in text for _, text in h.tmux.inputs[1:]) == expected
-            await ThreadLedgerFiling(h.ledger).tick()
-            await pump(h)
-
-        await fire(1)
-        assert not (await run("agent-orch thread-ledger thread show mine --json")).get("home_results")
-        previous = alarm
-        alarm = (await run(wake))["wake"]
-        assert alarm["state"] == "active" and alarm["id"] != previous["id"]
-        assert alarm["due_at"] - alarm["registered_at"] == 60
-        assert "thread show mine" in alarm["note"] and "another wake" in alarm["note"]
-        assert guidance.index("prepare your first final answer") < guidance.index("last action") < guidance.index(wake)
-        assert "--request-id" not in wake and 'run `' + post + '` once' in guidance
-        await answer("final_answer", "I will prepare the itinerary.")
-        await fire(2)
-        shown = await run("agent-orch thread-ledger thread show mine --json")
-        entry, = shown["home_results"]
-        assert entry["pending"] and entry["command"] == post
-        linked = await run(entry["command"])
-        replay = await run(entry["command"])
-        assert replay["duplicate"] and replay["home_event_id"] == linked["home_event_id"]
-        assert replay["event_id"] == linked["event_id"]
-        events = await history(client, include_thread_origins=True)
-        assert [e["text"] for e in events if e.get("reply_to_message_id") == "plan"] == [
-            "I will prepare the itinerary.", "Finished"]
-        # The operator can also read the native stream, including notice rows.
+        item, = await query(h, "SELECT * FROM v2_home_discussions WHERE input_id='build'")
+        target = item["target"]
+        filing, = await query(h, "SELECT happened_at FROM v2_thread_filing_state WHERE source='reply' AND subject_id=?",
+                              item["send_key"])
+        saved = await h.store.read_feature(lambda c: handover.read(c, h.ledger.composite_stream, "build"))
+        assert saved["parts"][0]["landed_at"] == filing["happened_at"]
+        await event(h, target, "Checking the dates", "assistant", "first")
+        await ThreadLedgerFiling(h.ledger).tick()
+        await pump(h)
+        await restarted(h)
+        await ask(h, monkeypatch)
+        assert h.inputs_at(target) == 2
+        await event(h, target, "The train leaves on Friday", "assistant", "second")
+        for _ in range(2):
+            await restarted(h)
+            await ask(h, monkeypatch)
+        assert h.inputs_at(target) == 2 and not await returns(h)
+        assert await linked(client) == ["Checking the dates", "The train leaves on Friday"]
         stream = await history(client, stream_id=target)
-        wakes = [e["text"] for e in stream if "Timed wake:" in e.get("text", "")]
-        assert len(wakes) == 2 and all(alarm["note"] in text and request not in text for text in wakes)
-        timeline = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
-        page = await client.rpc("thread_ledger.thread.show", thread_id=item["thread_id"])
-        assert timeline["entries"] and page["type"] == "thread_ledger.thread.show.ok"
-        public = json.dumps([events, stream, timeline, page])
-        for private in ("agent-orch wake", "agent-orch thread-ledger", "--result-for", "home_result_unavailable"):
-            assert private not in public
+        assert [e["text"] for e in stream if e["kind"] == "USER"][0] == "Prepare an itinerary"
+        page = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
+        assert page["entries"] and "agent-orch" not in json.dumps([stream, page])
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_early_guidance_requires_live_exact_delivery(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    import home_discussion
-    import home_results
-
-    async def body(h, client):
-        _, request = await deliver(h, client, monkeypatch)
-        with pytest.raises(ValueError, match="^home_result_unavailable$"):
-            await h.ledger.request("thread.post", result("home-forward-" + "f" * 64), h.lead)
-        with pytest.raises(ValueError, match="^thread_lead_unverified$"):
-            await h.ledger.request("thread.post", {**result(request), "thread_id": h.thread}, h.desk)
-        with pytest.raises(ValueError, match="agent-orch wake") as error:
-            await h.ledger.request("thread.post", result(request), h.lead)
-        assert "--result-for " + request in str(error.value)
-        with monkeypatch.context() as scope:
-            scope.setattr(home_results.native, "_proof", lambda *args, **kwargs: ([], None))
-            with pytest.raises(ValueError, match="^home_result_unavailable$"):
-                await h.ledger.request("thread.post", result(request), h.lead)
-        with monkeypatch.context() as scope:
-            scope.setattr(home_results, "time", SimpleNamespace(time=lambda: float("inf")))
-            with pytest.raises(ValueError, match="^home_result_unavailable$"):
-                await h.ledger.request("thread.post", result(request), h.lead)
-        principal = await h.store.read_feature(lambda c: home_discussion.source(c, h.ledger.composite_stream, "build")[1])
-        h.server.operator_credential_registry.revoke(principal.removeprefix("operator:"))
-        with pytest.raises(ValueError, match="^home_result_unavailable$"):
-            await h.ledger.request("thread.post", result(request), h.lead)
-        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'thread-post:%'")
-    journey_of(tmp_path, monkeypatch, body)
-
-
-def test_result_hints_are_private():
-    from message_envelopes import has_home_hint
+def test_the_private_hint_is_hidden_and_has_no_command(tmp_path, monkeypatch):
+    from message_envelopes import HOME_WAKE_HINT, has_home_hint
     from store import _private_provider_spans
 
-    for hint in ("\n[Service: after your first answer, set RESULT to your finished work and run ",
-                 "\n[Service: first set a wake to continue ",
-                 "\n[Service: prepare your first final answer. "):
-        note = hint + "example.]"
-        assert has_home_hint("User words" + note)
-        assert note.strip() in _private_provider_spans(["User words" + note])
+    async def body(h, client):
+        await deliver(h, client, monkeypatch)
+        wire, = [text for name, text in h.tmux.inputs if name == SEAT_B.split(":")[1]]
+        assert HOME_WAKE_HINT in wire and "agent-orch" not in wire
+        shown, = [e for e in await history(client, stream_id=SEAT_B) if e["kind"] == "USER"]
+        assert shown["text"] == WORDS
+    journey_of(tmp_path, monkeypatch, body)
+    note = HOME_WAKE_HINT + "example.]"
+    assert has_home_hint("User words" + note)
+    assert note.strip() in _private_provider_spans(["User words" + note])

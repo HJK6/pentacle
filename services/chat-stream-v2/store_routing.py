@@ -1086,12 +1086,13 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     invalid member so a classify request validates atomically. A correction passes the
     saved entries as ``previous`` so a tag-only edit keeps its Home decision."""
     import home_discussion
+    import home_handover
     import thread_home_route
     import thread_tags
     from thread_status_enforcement import enabled
     fields = {"tags", "none_reason"}
     if not correction:
-        fields.update(("about_thread_ids", "answer", "answer_reason", "places", "inline", "ongoing"))
+        fields.update(("about_thread_ids", "answer", "answer_reason"))
     if replay or enabled(conn):
         fields.add("status_by_thread")
     discussions = not replay and home_discussion.enabled(conn)
@@ -1106,12 +1107,12 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
     for input_id, spec in sorted(inputs.items()):
         native = (not correction and input_id in required and not unavailable
                   and thread_home_route.native_mode(conn))
-        if native and isinstance(spec, dict):
-            if thread_reply_duty.returned(conn, stream, input_id):
-                if set(spec) - {"tags"}:
-                    raise ValueError("home_places_conflict")
-            elif "places" not in spec:
-                raise ValueError("home_places_required")
+        if native or replay and (spec == {} or isinstance(spec, dict) and "places" in spec):
+            classification[input_id] = home_handover.choice(
+                spec, returned=thread_reply_duty.returned(conn, stream, input_id) if native else not spec)
+            continue
+        if isinstance(spec, dict) and "places" in spec:
+            raise ValueError("home_places_invalid")
         if (not isinstance(spec, dict) or set(spec) - fields
                 or not isinstance(spec.get("tags"), list) or not spec["tags"]):
             raise ValueError("assistant_classify_tags_invalid")
@@ -1162,29 +1163,11 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         if correction and prior and "places" in prior:
             # Tag edits keep the admitted decision. A new discussion cannot
             # be created by a correction or inferred from an about-link.
-            entry.update({k: prior[k] for k in ("places", "ongoing", "inline") if k in prior})
-        elif "places" in spec:
-            import home_handover
-            if (set(spec) - {"tags", "places", "inline", "ongoing"} or not replay and
-                    not native):
-                raise ValueError("home_places_invalid")
-            entry["places"] = home_handover.places(spec["places"])
-            if "ongoing" in spec:
-                if not entry["places"] or spec["ongoing"] is not True:
-                    raise ValueError("home_places_invalid")
-                entry["ongoing"] = True
-            if "inline" in spec:
-                if entry["places"] or spec["inline"] != "completed":
-                    raise ValueError("home_places_invalid")
-                entry["inline"] = "completed"
-        if "places" in entry:
-            if not entry["places"] and ("idea" in entry["tags"] or
-                    "issue" in entry["tags"] and "inline" not in entry):
+            entry.update({k: prior[k] for k in ("places", "ongoing") if k in prior})
+            if not entry["places"] and {"idea", "issue"}.intersection(entry["tags"]):
                 raise ValueError("home_work_requires_thread")
             classification[input_id] = entry
             continue
-        if "inline" in spec or "ongoing" in spec:
-            raise ValueError("home_places_invalid")
         if "about_thread_ids" in spec:
             entry["about_thread_ids"] = about_ids(spec["about_thread_ids"])
         if "answer" in spec or "answer_reason" in spec:
@@ -1194,7 +1177,7 @@ def _validate_classification_inputs(conn: sqlite3.Connection, inputs: dict, *, u
         if replay:
             if "home_decision" in spec:
                 entry["home_decision"] = spec["home_decision"]
-        elif input_id in required and not native and (discussions or prior):
+        elif input_id in required and (discussions or prior):
             # Off still keeps a saved decision and its idea tag on a tag-only edit.
             home_discussion.validate(conn, stream, input_id, entry, spec, prior if previous is not None else None)
         elif "home_decision" in spec:
@@ -1215,7 +1198,9 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
         return {"status": "coverage_mismatch", "pending": sorted(pending_ids),
                 "missing": sorted(pending_ids - submitted_ids),
                 "stale": sorted(submitted_ids - pending_ids)}
-    classification = _without_about(classification)
+    decided = _without_about(classification)
+    import home_handover
+    classification = home_handover.with_tags(conn, stream_id, decided)
     if deferred is None:
         file_tags(classification)
     import thread_home_route
@@ -1237,7 +1222,7 @@ def _record_classification_pass_conn(conn: sqlite3.Connection, *, stream_id: str
     committed = _classification_pass_conn(conn, stream_id, owner_stream_id, owner_generation, request_id)
     return {"status": "committed", **({"delegated": delegated} if delegated else {}),
             "receipt": {"request_id": request_id, "revision": 1,
-            "members": members, "classification": _intent(classification)}, "pass": _pass_view(conn, stream_id, committed)}
+            "members": members, "classification": _intent(decided)}, "pass": _pass_view(conn, stream_id, committed)}
 
 
 def _classify_conn(conn: sqlite3.Connection, *, stream_id: str, dispatch_id: str, request_id: str,

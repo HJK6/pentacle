@@ -8,7 +8,7 @@ import home_handover
 import thread_tags as tags
 from test_assistant_composite_addressing import SEAT_A, SENDER
 from test_home_handover import pump
-from test_home_result import deliver, first, result
+from test_home_result import deliver, first
 from test_thread_direct import install_transcript, native_event
 from test_thread_home_route import (COMPOSITE_CHAT, SEAT_B, classify, desk_answer, history, journey_of, opened,
                                     pending, query, rpc, say, seat)
@@ -29,8 +29,8 @@ def test_unavailable_fixed_place_returns_only_that_input(tmp_path, monkeypatch, 
         other, _ = await say(h, client, "other", text="Good morning")
         view = await pending(h, row)
         assert view["fixed_places"] == {"follow": [h.thread]}
-        assert view["classification_template"]["follow"] == {"tags": ["thread:" + own], "places": [h.thread]}
-        unrelated = {"tags": ["thread:" + own], "places": []}
+        assert view["classification_template"]["follow"] == {"places": [h.thread]}
+        unrelated = {"places": []}
         for places in ([], [{"new": "Redirect"}]):
             await classify(h, row, own, {"places": places}, other=unrelated, error="home_places_conflict")
         saved = await classify(h, row, own, {"places": [h.thread]}, other=unrelated)
@@ -40,12 +40,12 @@ def test_unavailable_fixed_place_returns_only_that_input(tmp_path, monkeypatch, 
         await desk_answer(h, other)
         view = await pending(h, row)
         assert view["returned_inputs"] == ["follow"]
-        assert view["classification_template"] == {"follow": {"tags": ["thread:" + own]}}
+        assert view["classification_template"] == {"follow": {}}
         part, = view["home_parts"]
         assert part["thread_id"] == h.thread and part["state"] == "returned" and part["reason"] == "lead_unavailable"
         links, = await query(h, "SELECT thread_ids_json FROM v2_assistant_thread_links WHERE message_id='follow'")
         assert json.loads(links["thread_ids_json"]) == [h.thread]
-        await classify(h, row, own, {"tags": ["thread:" + own, "idea"]}, request="returned")
+        await classify(h, row, own, {}, request="returned")
         await desk_answer(h, row)
         assert h.inputs_at(SEAT_B) == 1
         assert len(await query(h, "SELECT 1 FROM v2_outbound_notices WHERE kind='thread_lead_return'")) == 1
@@ -121,23 +121,6 @@ def test_only_the_returned_input_can_be_corrected_without_a_new_place(tmp_path, 
         assert part["thread_id"] == h.thread and part["state"] == "returned"
         assert not await query(h, "SELECT 1 FROM v2_home_discussions")
         assert h.inputs_at(SEAT_B) == 0
-    journey_of(tmp_path, monkeypatch, body)
-
-
-def test_exact_post_between_native_answer_and_home_copy(tmp_path, monkeypatch):
-    async def body(h, client):
-        _, request = await deliver(h, client, monkeypatch)
-        await native_event(h, SEAT_B, "I started", "assistant", "first")
-        await ThreadLedgerFiling(h.ledger).tick()
-        prior = await rpc(h, "thread.post", h.lead, thread_id=h.thread, key="done", message="Finished")
-        assert not await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id='build'")
-        await pump(h)
-        for _ in range(2):
-            saved = await rpc(h, "thread.post", h.lead, **result(request))
-            assert saved["duplicate"] and saved["event_id"] == prior["event_id"] and saved["home_event_id"]
-        replies = [r for r in await history(client, include_thread_origins=True) if r.get("reply_to_message_id") == "build"]
-        assert [r["text"] for r in replies] == ["I started", "Finished"]
-        assert len(await query(h, "SELECT 1 FROM v2_assistant_composite_publications WHERE publication_key LIKE 'thread-post:%'")) == 1
     journey_of(tmp_path, monkeypatch, body)
 
 

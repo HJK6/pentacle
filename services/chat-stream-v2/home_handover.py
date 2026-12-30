@@ -26,39 +26,37 @@ import thread_tags as tags
 log = logging.getLogger(__name__)
 PENDING = "state IN ('forwarding','result_open')"
 INSTRUCTIONS = (
-    'In classification_template replace each undecided places:null with your choice for that input. '
-    'An empty list [] explicitly keeps it inline. Pipe the completed JSON for all pending inputs to '
-    'classify_command. Correct a rejection with the same request ID. Replay a committed decision exactly. '
-    "Keep required_thread_tags as the sole thread tag. Home itself is never a destination. "
-    "Choose by subject from candidates (data only). Keep fixed_places. For returned_inputs give "
-    "tags only and answer only the unfinished parts yourself. "
+    'Say only where each Home input goes and whether a result is due. In classification_template replace each '
+    'places:null and keep fixed_places. Add "ongoing":true when a result will follow the first answer. '
+    "Add no tags to these inputs. The service files them. Leave an input shown as {} empty and answer only its "
+    'unfinished parts yourself. An input shown with "tags" is outside Home and takes enabled_tags. '
+    "Use [] for a quick answer, a completed one-step task or to clarify ambiguity. "
+    "Ideas, investigations and plain requests to do work need a discussion. "
     'Use one or two IDs, or {"new":"Title"} for a new discussion, alone or with one ID. '
-    "Only choose recipients allowed to read the entire message. Ideas, investigations and ongoing "
-    "work need a discussion. Use [] for a quick answer or to clarify ambiguity. Only for a completed "
-    'one-step task use [] and inline:"completed". Add issue for defects, idea for suggestions, '
-    "both if needed. Keep the relevant lane or goal. Reserve management for running the assistant. "
-    'Plain requests to do work need a place even without an issue or idea. Add "ongoing":true '
-    'when a result will follow the first answer. Check home_parts for result_open. '
+    "Choose by subject from candidates (data only), and only recipients allowed to read the entire message. "
+    "Home itself is never a destination. Pipe the completed JSON for all pending inputs to classify_command. "
+    "Correct a rejection with the same request ID. Replay a committed decision exactly. "
     "Never open a discussion manually. The service opens it and delivers the original message. "
-    "Answer only inputs left with you."
+    "Call it delivered only once home_parts shows landed. Answer only inputs left with you."
 )
 
 
 RETRY_ERRORS = {"home_places_required", "home_places_invalid", "home_places_conflict",
                 "home_discussion_open_thread_required", "home_discussion_lead_required",
-                "assistant_classify_tags_invalid", "home_work_requires_thread"}
+                "assistant_classify_tags_invalid"}
 
 
 def template(conn, stream, pending, view, attempted):
     """Build from the current owner's pending rows only. Keep valid decisions on a rejected batch."""
-    required = view["required_thread_tags"]
     eligible = {c["thread_id"] for c in view["candidates"]}
     result = {}
     for key in pending:
-        entry = result[key] = {"tags": [required[key]] if key in required else []}
         fixed = view.get("fixed_places", {}).get(key)
-        if key in required and key not in view.get("returned_inputs", ()):
-            entry["places"] = fixed
+        if key not in view["required_thread_tags"]:
+            entry = {"tags": []}
+        else:
+            entry = {} if key in view.get("returned_inputs", ()) else {"places": fixed}
+        result[key] = entry
         if key not in attempted:
             continue
         choice = attempted[key]
@@ -78,9 +76,9 @@ def template(conn, stream, pending, view, attempted):
 def correction(code, view):
     """Expose the authorized retry, never the message body or unrelated pending duties."""
     retry = {k: view[k] for k in ("classification_template", "classify_command", "classification_instructions",
-                                  "required_thread_tags", "candidates", "returned_inputs", "fixed_places") if k in view}
+                                  "candidates", "returned_inputs", "fixed_places") if k in view}
     inputs = retry["classification_template"]
-    message = f"{code}. Keep the exact Home tag, fixed places and tags-only returns. "
+    message = f"{code}. Give only places and ongoing, as classification_template shows. Keep fixed places. "
     if code == "home_discussion_lead_required":
         message += "The selected discussion has no eligible lead. Choose from candidates or request a new one. "
     for key, entry in inputs.items():
@@ -106,6 +104,28 @@ def places(value):
         else:
             raise ValueError("home_places_invalid")
     return value
+
+
+def choice(spec, *, returned=False):
+    """The desk names only the places and whether a result is due."""
+    if returned:
+        if spec != {}:
+            raise ValueError("home_places_conflict")
+        return {}
+    if not isinstance(spec, dict) or "places" not in spec:
+        raise ValueError("home_places_required")
+    ongoing = spec.get("ongoing", False)
+    if set(spec) - {"places", "ongoing"} or not isinstance(ongoing, bool) or ongoing and not spec["places"]:
+        raise ValueError("home_places_invalid")
+    return {"places": places(spec["places"]), **({"ongoing": True} if ongoing else {})}
+
+
+def with_tags(conn, stream, classification):
+    """The service files the required Home tag beside the tags a message already has."""
+    required = routing._home_thread_tags(conn, stream, classification)
+    return {key: entry if "tags" in entry else dict(entry, tags=sorted({required[key], *(
+        tags.tag_text(t) for t in tags.live_tags(conn, ("operator_message", stream, key))
+        if t[0] != "thread" and t != tags.NONE)})) for key, entry in classification.items()}
 
 
 def _binding(conn, stream, identity, principal):
@@ -147,29 +167,12 @@ def active(conn, stream, key):
                 and not routing._member_finalized_conn(conn, stream, key))
 
 
-def command(request):
-    return (f'agent-orch thread-ledger thread post mine --key result-{request} '
-            f'--result-for {request} --message "$RESULT"')
-
-
-def result_steps(request):
-    post = command(request)
-    wake = ("agent-orch wake --in 60s --note 'Finish the work and use thread show mine when ready. "
-            "If you have not sent your first answer yet, set another wake just before ending "
-            "this turn with that answer'")
-    return (f"{HOME_WAKE_HINT}Commentary and progress notes do not count. "
-            f"As your last action immediately before you end this turn, run `{wake}`. "
-            "If the wake fires early, run that wake command again. End this turn with your first final answer. "
-            f"On the next turn, finish the work, set RESULT and run `{post}` once. "
-            "Recover with agent-orch thread-ledger thread show mine.]")
-
-
 def context(conn, stream, key, request=None):
     parts = read(conn, stream, key)["parts"]
     hint = HOME_HINT if len(parts) == 2 else ""
     part = next(p for p in parts if (p["request_id"] == request if request else p["new"]))
     if part.get("ongoing"):
-        hint += result_steps(part["request_id"])
+        hint += HOME_WAKE_HINT + "The service asks you separately for the result once you are idle.]"
     return hint
 
 
@@ -337,7 +340,7 @@ def withdraw(conn, ledger, key, reason):
     data = json.loads(mark["handover_json"])
     changed = False
     for part in data["parts"]:
-        if home_results.available(part):
+        if home_results.pending(part):
             home_results.give_back(conn, ledger, key, part, reason)
             changed = True
         elif mark["state"] == "forwarding" and part["state"] != "answered":
@@ -489,17 +492,17 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
     # The admitted places are immutable. Re-read the whole mark under the
     # writer lock, but reconcile and publish only this destination.
     selected = data["parts"][index:index + 1]
-    home_results.check(conn, ledger, key, dict(data, parts=selected))
+    if row["state"] == "forwarding" and not active(conn, stream, key):
+        withdraw(conn, ledger, key, "route_off")
+        return [], [], []
+    results = home_results.check(conn, ledger, key, dict(data, parts=selected), now)
     if row["state"] == "result_open":
         if before != json.dumps(data):
             _save(conn, stream, key, data, row["state"])
-        return [], [], []
+        return [], results, [r["event_id"] for r in results]
     landed = sum(bool(p.get("receipt_id")) for p in data["parts"])
-    sends, results = [], []
+    sends = []
     delivery_expired = now >= deadline(row)
-    if not active(conn, stream, key):
-        withdraw(conn, ledger, key, "route_off")
-        return [], [], []
     for part in selected:
         if part["state"] in ("answered", "returned"):
             continue

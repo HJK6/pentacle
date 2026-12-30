@@ -7410,14 +7410,12 @@ def build_parser() -> argparse.ArgumentParser:
     classify_parser.add_argument(
         "--inputs-json",
         help='Read a JSON map keyed by input ID from this argument or stdin. '
-             'Keep the required Home tag and any subject tags. '
-             'If classification_template includes places for this input, fill it in. '
-             'Otherwise omit places and inline and keep only the tags. '
-             'When the template asks for places, use [] for a quick answer. '
-             'Add "inline":"completed" only for a finished one-step task. '
+             'Fill in classification_template when it is given. '
+             'If it includes places for this input, give only places and ongoing. The service adds the tags. '
+             'Use [] for a quick answer. '
              'For ideas, investigations and ongoing work give one or two open thread IDs in places. '
-             'One entry can be {"new":"Title"}. '
-             'Outside Home use the requested tags and give none_reason with none. '
+             'One entry can be {"new":"Title"}. Add "ongoing":true when a result will follow the first answer. '
+             'Otherwise omit places and use the requested tags, with none_reason for none. '
              'With --correct-about use only about_thread_ids and the answer.')
     correction_modes = classify_parser.add_mutually_exclusive_group()
     correction_modes.add_argument(
