@@ -385,6 +385,43 @@ def test_a_reopened_thread_gets_a_new_agent_after_its_last_one(tmp_path, monkeyp
     journey(tmp_path, monkeypatch, body, accounts=accounts)
 
 
+@pytest.mark.parametrize("since", ["leads another thread", "handed its other work on"])
+def test_a_last_agent_that_went_on_elsewhere_is_not_followed(tmp_path, monkeypatch, since):
+    async def body(h, client, pane, filing, tid, lead):
+        import thread_archive
+        import thread_staffing
+        desk = seat(h, SEAT_A)
+
+        async def other_work(*_):
+            return thread_archive.OTHER_WORK
+
+        monkeypatch.setattr(thread_archive, "hold", other_work)  # It keeps running after the finish.
+        revision = (await show(client, tid))["revision"]
+        await rpc(h, "thread.finish", desk, request_id="finish", thread_id=tid, expected_revision=revision, reason="Asked for")
+        other = (await command(h, "open", title="Other thread", caller=desk))["thread_id"]
+        if since == "leads another thread":
+            await command(h, "lead.set", other, stream=lead["stream_id"], caller=desk)
+        else:
+            await h.store.submit(lambda c: (c.execute("""INSERT INTO v2_handoff_successors
+                (source_stream_id,source_generation,host,session_name,successor_generation,request_id,idempotency_key,claimed_at)
+                VALUES (?,?,?,'elsewhere','other','handed','handed',1.0)""",
+                (lead["stream_id"], lead["generation"], HOST)), c.commit()))
+        await die(h, pane, lead)
+        await desk_reopen(h, tid, "again")
+        note = await h.store.submit(lambda conn: thread_staffing._new_agent(
+            thread_staffing.Scan(conn, h.ledger), dict(thread_id=tid, task_id="task")))
+        assert "thread replace" not in "\n".join(note) and f"lead set {tid}" in note[-1]
+        with pytest.raises(VerbError, match="thread_revision_conflict"):
+            await rpc(h, replace.REPLACE, desk, request_id="desk-1", thread_id=tid, target={})
+        leads = await h.store.read_feature(lambda c: [thread_leads.current_lead(c, thread) for thread in (tid, other)])
+        assert leads == [None, lead if since == "leads another thread" else None]
+        # The thread itself can still be given to an agent that is free.
+        await command(h, "lead.set", tid, stream=SEAT_B, caller=desk)
+        assert (await show(client, tid))["lead"]["stream_id"] == SEAT_B
+
+    journey(tmp_path, monkeypatch, body)
+
+
 async def as_lead(h, tid, agent, key="own-1", **fields):
     fields.setdefault("target", {})
     return await rpc(h, replace.REPLACE, seat(h, agent["stream_id"]), request_id=key, thread_id=tid, **fields)
