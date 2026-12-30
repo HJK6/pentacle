@@ -176,6 +176,7 @@ choice for one of these features takes precedence.
   are met, unless you saved a different choice.
 - Your assistant [closes a thread](thread-ledger.md#finish-a-discussion)
   when the conversation ends and sends further progress to the main chat.
+  Only your assistant can reopen a finished thread.
   It keeps the thread open for a specific reply or decision, or when you
   ask it to wait. After an hour of quiet, it can review even a chat you’ve
   never used. If a verified card answer remains unfiled for an hour,
