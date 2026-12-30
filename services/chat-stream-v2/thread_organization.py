@@ -586,7 +586,8 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     reference = args["ruling_message_id"]
     if (set(args) - allowed or not isinstance(reference, str) or not reference.strip()
             or not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity)
-            or not filing(conn, identity)["home_lane"]):
+            # A finished thread cannot be filed any more, so a lane is no condition for bringing it back.
+            or action != "thread.reopen" and not filing(conn, identity)["home_lane"]):
         raise ValueError("thread_cleanup_unauthorized")
     sources = thread_public_append.desk_cleanup_sources(conn, ledger, identity)
     # The first transition can close the ruling's own thread. Only a stored

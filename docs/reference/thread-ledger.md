@@ -1013,8 +1013,9 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
 Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
 `thread reopen` with the same flags to reopen.
 
-This path refuses protected, private and unfiled destinations, pending
-replies and active questions. It does not modify promises. Reconcile the
+This path refuses protected and private destinations, pending replies and
+active questions. Parking also refuses a thread without a home lane.
+Finishing and reopening need none. It does not modify promises. Reconcile the
 returned `open_owed_ids` with the before and after records, including
 promises opened on publications. Finishing or parking releases the
 lead. Reopening restores the thread, without restoring that assignment.

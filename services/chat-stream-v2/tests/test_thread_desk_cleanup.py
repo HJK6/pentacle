@@ -76,6 +76,33 @@ def test_off_desk_cleanup_requires_exact_scope(tmp_path):
     run(tmp_path, body)
 
 
+def test_the_desk_reopens_a_finished_thread_without_a_home_lane(tmp_path):
+    async def body(h):
+        await setup(h)
+        desk = auth(h)
+        tid = (await command(h, "open", caller=desk, title="Unfiled"))["thread_id"]
+        await command(h, "finish", tid, caller=desk, **await request(h, tid))
+        args = await request(h, tid, "reopen")
+        before = await timeline(h, tid)
+        for who, action, updates in [
+            (desk, "reopen", dict(ruling_message_id="unknown")), (desk, "reopen", dict(ruling_message_id="")),
+            (desk, "reopen", dict(expected_revision="old")), (OPERATOR, "reopen", {}),
+            (desk, "park", dict(due_at="2099-01-01T00:00:00Z")),
+        ]:
+            with pytest.raises(ValueError):
+                await command(h, action, tid, caller=who, **(args | updates))
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, "reopen", tid, caller=desk, **{k: v for k, v in args.items() if k != "ruling_message_id"})
+        assert await timeline(h, tid) == before
+        reopened = await command(h, "reopen", tid, caller=desk, **args)
+        assert reopened["state"] == "open"
+        assert (await command(h, "reopen", tid, caller=desk, **args))["revision"] == reopened["revision"]
+        # Parking still needs the lane that the thread returns to.
+        with pytest.raises(ValueError, match="thread_cleanup_unauthorized"):
+            await command(h, "park", tid, caller=desk, due_at="2099-01-01T00:00:00Z", **await request(h, tid, "park"))
+    run(tmp_path, body)
+
+
 @pytest.mark.parametrize("blocker", ["open_card", "unanswered"])
 def test_off_desk_cleanup_protects_work(tmp_path, blocker):
     async def body(h, db):
