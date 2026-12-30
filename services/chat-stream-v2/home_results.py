@@ -90,15 +90,16 @@ def _decision(conn, ledger, key, data, part, first, now):
     subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
     records, _ = status._history(conn, part["thread_id"])
     allowed = status.shown(conn, ledger, part["thread_id"], binding["stream_id"], records)
-    checks = [{**{field: check[field] for field in ("kind", "check_id", "text", "state")},
-               "source": {field: check["source"][field] for field in status.SOURCE_FIELDS}}
+    checks = [json.dumps({**{field: check[field] for field in ("kind", "check_id", "text")}, "state": "met",
+                          "source": {field: check["source"][field] for field in status.SOURCE_FIELDS}}, ensure_ascii=False)
               for check in status._fold(records)[1].values() if check["state"] == "open" and check["sequence"] in allowed]
-    # Copied as it stands the command ticks nothing. A wrong tick is worse than an open check.
-    finish = ("\n\nBefore you reply, tick the checks that this result finishes: change open to met in their lines and run "
-              "this. Leave the other lines as they are.\n"
-              + command(part["thread_id"], checks[-5:], "result-" + question.removeprefix(RESULT)[:16]) if checks else "")
+    # The command starts empty. A wrong tick is worse than an open check, and a check sent back as open could undo a tick.
+    finish = ("\n\nBefore you reply, tick the open checks that this result finishes, and no others. If it finishes none, skip "
+              "this command. Put only their lines from below between the brackets, with commas, and run\n"
+              + command(part["thread_id"], [], "result-" + question.removeprefix(RESULT)[:16])
+              + "\n".join(checks[-5:]) if checks else "")
     if more := len(checks[:-5]):
-        finish += (f"{more} more {'is' if more == 1 else 'are'} open. See all with agent-orch thread-ledger thread status "
+        finish += (f"\n{more} more {'is' if more == 1 else 'are'} open. See all with agent-orch thread-ledger thread status "
                    f"{part['thread_id']} --json")
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "

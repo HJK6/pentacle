@@ -15,6 +15,7 @@ import thread_remaining
 import thread_tags
 import thread_turns
 from outbound_notices import OutboundNoticeQueue
+from sessions import VerbError
 from test_home_handover import WORDS, pump
 from test_thread_direct import install_transcript, native_event
 from test_thread_home_route import SEAT_B, classify, history, journey_of, opened, pending, query, rpc, say, switch
@@ -151,7 +152,8 @@ async def checked(h, client, monkeypatch, *checks, state="open"):
     question, = await questions(h)
     key, body = "result-" + question["notice_id"].split(":")[1][:16], question["body"]
     assert (f"thread update {h.thread} --key {key} --json <<'END'" in body) is (state == "open") and h.inputs_at(SEAT_B) == 2
-    return body, key, json.loads(body.split("<<'END'\n")[1].split("\nEND")[0]) if state == "open" else []
+    assert ("<<'END'\n[]\nEND\n{" in body) is (state == "open")
+    return body, key, [json.loads(line) for line in body.splitlines() if line.startswith("{")]
 
 
 async def states(h):
@@ -159,22 +161,36 @@ async def states(h):
             (await rpc(h, "thread.status", h.lead, thread_id=h.thread))["current"]["checks"]}
 
 
-@pytest.mark.parametrize("finished", [["result"], [], None])
+@pytest.mark.parametrize("state", ["open", "met"])
 @pytest.mark.parametrize("others", [[], [("permission", "Obtain approval for the shipment")]])
-def test_the_command_of_the_question_ticks_only_what_the_lead_chooses(tmp_path, monkeypatch, finished, others):
+def test_the_command_of_the_question_ticks_only_what_the_lead_chooses(tmp_path, monkeypatch, state, others):
     async def body(h, client):
-        text, key, rows = await checked(h, client, monkeypatch, ("result", "Deliver the finished count"), *others,
-                                        state="open" if finished is not None else "met")
-        assert ("change open to met" in text) is (finished is not None)
-        if finished is not None:
-            assert [(row["check_id"], row["state"]) for row in rows] == [(name, "open") for name in ("result", *dict(others))]
-            for row in rows:
-                if row["check_id"] in finished:
-                    row["state"] = "met"
-            # Copied as it stands the command runs and ticks nothing.
-            await rpc(h, "thread.update", h.lead, thread_id=h.thread, key=key, changes=rows)
-        done = finished if finished is not None else ["result", *dict(others)]
-        assert await states(h) == {name: "met" if name in done else "open" for name in ("result", *dict(others))}
+        names = ["result", *dict(others)]
+
+        async def save(key, changes):
+            await rpc(h, "thread.update", h.lead, thread_id=h.thread, key=key, changes=changes)
+        text, key, rows = await checked(h, client, monkeypatch, ("result", "Deliver the finished count"), *others, state=state)
+        assert ("tick the open checks" in text and "If it finishes none, skip" in text) is (state == "open")
+        assert [(row["check_id"], row["state"]) for row in rows] == [(name, "met") for name in names if state == "open"]
+        if state == "open":
+            # Copied as it stands the command saves nothing.
+            with pytest.raises(VerbError):
+                await save(key, [])
+            assert await states(h) == dict.fromkeys(names, "open")
+            # What was ticked while the question waited stays ticked, because the lead sends only its own lines.
+            await save("meanwhile", rows[1:]) if others else None
+            await save(key, rows[:1])
+        assert await states(h) == dict.fromkeys(names, "met")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("chosen", ["result", "permission"])
+def test_an_unfinished_check_stays_open(tmp_path, monkeypatch, chosen):
+    async def body(h, client):
+        _, key, rows = await checked(h, client, monkeypatch, ("result", "Deliver the finished count"),
+                                     ("permission", "Obtain approval for the shipment"))
+        await rpc(h, "thread.update", h.lead, thread_id=h.thread, key=key, changes=[r for r in rows if r["check_id"] == chosen])
+        assert await states(h) == {name: "met" if name == chosen else "open" for name in ("result", "permission")}
     journey_of(tmp_path, monkeypatch, body)
 
 
