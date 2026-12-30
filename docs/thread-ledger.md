@@ -103,7 +103,8 @@ message, an open question, feedback that needs attention or an unclear
 message order. If a verified card answer remains unfiled for an hour,
 your assistant gets a reminder. The check resumes after filing.
 
-A decision to keep the thread open stands until the exchange changes.
+A decision to keep the thread open stands until the exchange changes,
+for at most six hours. Then your assistant is asked again.
 Work in progress or a promise your assistant can take over won’t delay
 the check.
 

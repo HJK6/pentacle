@@ -1375,8 +1375,9 @@ The fallback checks after an hour from the latest accepted operator
 message or verified card answer. If there is none, count from opening
 or reopening. Lead replies and work updates never move the deadline.
 After an upgrade, the desk reconsiders pre-upgrade decisions once.
-New decisions stand until the exchange changes. A new operator input
-supersedes an older assessment even at the same timestamp.
+A decision to keep the thread open stands until the exchange changes,
+for at most six hours. Then the assistant is asked again. A new operator
+input supersedes an older assessment even at the same timestamp.
 A timer cannot close a thread.
 
 Only after that hour can a message still marked as waiting in the agent’s
