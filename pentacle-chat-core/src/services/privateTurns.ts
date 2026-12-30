@@ -5,7 +5,7 @@ import { isSystemEndOfTurnEvent } from './pentacleStreamReducer';
 const PRIVATE_NOTICE = /^(?:thread_status_reminder:|plus-lane-|plus-title-|home-question:)/;
 const NOTICE_MARKER = /^\[pentacle-notice:([^\]\s]+)\]/;
 // With these words alone the lead says that the user needs nothing from this turn.
-const NOTHING_FOR_USER = /^(?:nothing new|next update in \d{1,5} minutes?)$/;
+const NOTHING_FOR_USER = /^(?:nothing new|that was the complete result|next update in \d{1,5} minutes?)$/;
 // A note between two steps is hidden only when it is clearly about the thread's record. In doubt, and in every other
 // language, it is shown: a hidden request is far worse than a visible note.
 const RECORD_KEEPING = /\bledger\b|\bclassif|\b(?:change|update|json) format\b|\bclosing list\b|\bobjective\b|\blanes?\b|\bidentity fields\b|\bthread(?:['\u2019]s)? (?:current )?(?:state|status|record)\b/i;

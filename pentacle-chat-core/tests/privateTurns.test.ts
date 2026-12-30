@@ -57,6 +57,13 @@ test('the wait for a separate result is hidden and the result itself stands', ()
   assert.deepEqual(shown(state(rows)), [...plain, result, 'Worked for 1s']);
 });
 
+test('the walk-through thread shows only the questions and answers', () => {
+  const plan = 'Mid-May is the safe date for tender plants.';
+  const rows = [...asked, notice('home-question:f068'), says('That was the complete result.'), worked(2),
+    user('I live in Chicago.'), says(plan), worked(20), notice(REMINDER), says('Nothing new.'), worked(56)];
+  assert.deepEqual(shown(state(rows)), [...plain, 'I live in Chicago.', plan, 'Worked for 20s']);
+});
+
 test('a lead that its own timer woke is hidden only by its own words', () => {
   const woken: Row = ['SYSTEM', '<task-notification>\n<task-id>t1</task-id>\n</task-notification>', { raw: { subtype: 'synthetic-user' } }];
   assert.deepEqual(shown(state([...asked, woken, says('Nothing new.'), worked(1)])), plain);
