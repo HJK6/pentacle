@@ -1042,7 +1042,7 @@ def _send_user_stamp_row(conn, target, digest, event, *, reserved=()):
             # That confirmed occurrence still owns its USER. It must not make
             # a second identical, newly admitted input ambiguous.
             consumed = any(record["submission_confirmed"] and (proof := bound_input_proof(record, *live))
-                           and _bound_send_user_is_valid(conn, record, proof) for record in physical)
+                           and _bound_send_user_is_valid(conn, physical[0], proof) for record in physical)
             if not consumed and source not in reserved:
                 candidates.append((physical[0]["receipt_rowid"], row))
     if len(candidates) == 1:
