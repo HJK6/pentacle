@@ -206,6 +206,26 @@ def test_after_a_lost_connection_the_same_request_goes_on(tmp_path, monkeypatch)
     assert receipt['backend_stream_id'] == service.sessions[0]['stream_id']
 
 
+@pytest.mark.parametrize('name', ['assistant.env', 'assistant-config.json', 'assistant-receipt.json', 'assistant-client.cjs'])
+def test_a_file_that_cannot_be_written_never_blocks_the_next_run(tmp_path, monkeypatch, name):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    write = bootstrap.private_new
+
+    def full(path, *rest, **options):
+        if path.name == name:
+            raise OSError(28, 'No space left on device')
+        write(path, *rest, **options)
+    with monkeypatch.context() as disk:
+        disk.setattr(bootstrap, 'private_new', full)
+        with pytest.raises(OSError, match='No space left'):
+            bootstrap.bootstrap(arguments)
+    assert service.new_threads is None
+    receipt = bootstrap.bootstrap(arguments)
+    assert all(Path(path).is_file() for path in receipt['output_paths'])
+    assert receipt['new_threads'] == service.new_threads == 'codex/gpt-6-sol/medium' and len(service.sessions) == 1
+
+
 def test_another_running_assistant_is_never_touched(tmp_path, monkeypatch):
     service = Service(monkeypatch, sessions=[{'stream_id': 'local:healthy', 'host': 'local', 'session_name': 'healthy',
                                               'role': 'assistant', 'status': 'open', 'bootstrap_state': 'ready'}])

@@ -347,8 +347,9 @@ def publish(args, plan, credential, instructions, paths, stream_id, generation, 
         'instructions_file': str(instructions), 'activation': 'owner_restart_required'}
     private_new(paths[0], ''.join(f'export {key}={shlex.quote(value)}\n' for key, value in environment.items()), replace=True)
     private_new(paths[1], json.dumps({'daemon_environment': environment, 'client': client}, indent=2) + '\n', replace=True)
-    private_new(paths[2], json.dumps(receipt, indent=2) + '\n', replace=True)
     private_new(paths[3], 'module.exports = ' + json.dumps(client, indent=2) + ';\n', replace=True)
+    # Comes last. With a receipt the setup counts as done and is never repeated.
+    private_new(paths[2], json.dumps(receipt, indent=2) + '\n', replace=True)
     return receipt
 
 
