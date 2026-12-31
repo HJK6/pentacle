@@ -761,3 +761,47 @@ def test_late_copy_of_a_failed_message_does_not_send_again(tmp_path, monkeypatch
             store.stop()
 
     _run(go())
+
+
+def test_retry_after_two_copies_share_a_definite_refusal(tmp_path):
+    from sessions import VerbError
+
+    async def go():
+        checking, release = asyncio.Event(), asyncio.Event()
+
+        class RefuseFirst(FakeTmux):
+            async def paste(self, name, text):
+                if not checking.is_set():
+                    checking.set()
+                    await asyncio.wait_for(release.wait(), 5)
+                    raise VerbError("choice_list_open", "test refusal", phase="not_started")
+                await super().paste(name, text)
+
+        tmux = RefuseFirst()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        message = dict(stream_id=STREAM, text=BODY, _auth_context=AUTH, optimistic_id="shared-message")
+
+        async def retry(request):
+            return await comms.send(dict(message, request_id=request))
+
+        try:
+            await _open_claude(sessions)
+            first = asyncio.create_task(retry("retry-first"))
+            try:
+                await asyncio.wait_for(checking.wait(), 2)
+                other = await asyncio.wait_for(retry("retry-copy"), 2)
+                assert other["coalesced"] and not other["submission_confirmed"]
+            finally:
+                release.set()
+                refused = await first
+            assert refused["delivery"] == "not_landed" and not tmux.pastes
+            recovered = await retry("retry-new")
+            assert tmux.pastes == [BODY]
+            assert recovered["submission_confirmed"]
+            again = await retry("retry-later")
+            assert again["coalesced"] and again["receipt_id"] == recovered["receipt_id"]
+            assert tmux.pastes == [BODY]
+        finally:
+            store.stop()
+
+    _run(go())

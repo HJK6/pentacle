@@ -10151,7 +10151,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if current is None or current["reason"] in POOL_ERRORS:
                         continue
                     if "not_landed" in (current["state"], current["delivery"]):
-                        if _send_is_alias(match):
+                        if _send_is_alias(match) and not operator_chat:
                             return {"coalesced": True, "winner": _coalesced_winner(conn, match)}
                         if prior_delivery is None:
                             prior_delivery = current
