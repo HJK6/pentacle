@@ -291,9 +291,10 @@ never run elsewhere. Other filename similarities do not establish gaps.
 
 Keep the existing test module, node names and shared fixtures. A text send uses
 real `Comms.send` → `Store.claim_or_coalesce_send` → fake paste → durable receipt.
-An optimistic ID participates in rotated-key admission within the recency
-window. Each alias records a direct link to the physical request and receipt
-IDs. Exact replays observe that link without writing a new row.
+An authenticated operator chat retry reuses the message number across request
+IDs without a time limit in the same recipient session. Other sends keep the
+recency window. Each alias links to the physical request and receipt IDs.
+Exact replays observe that link without writing a new row.
 [`test_send_replay_identity.py`](../services/chat-stream-v2/tests/test_send_replay_identity.py)
 exercises actor, lifecycle, recency, and persisted USER proof ownership.
 Read-only contract sources:
@@ -301,15 +302,15 @@ Read-only contract sources:
 `_coalesced_send_result`) and [`store.py`](../services/chat-stream-v2/store.py)
 (`claim_or_coalesce_send`, `get_send_receipt`).
 
-The following existing nodes in `test_send_idempotency_dedupe.py` retain all
-prior assertions. Only the first two gain assertions/interleaving control.
+The following checks in `test_send_idempotency_dedupe.py` cover replay and new input.
 
 | Existing node | Failure protection retained; reference increment |
 | --- | --- |
 | `test_rotated_request_id_retry_collapses_to_one_delivery` | Four rotated request IDs: one paste, initial confirmation and every receipt exists. Added: each receipt's own request/target/optimistic identity, landed state/delivery and confirmation; each retry returns coalesced/do-not-resubmit. |
 | `test_concurrent_overlapping_retries_coalesce` | One paste for overlapping retries. A local fake-transport subclass now holds winning paste with bounded events; retry must finish coalesced/accepted/unconfirmed while winner is held. Release/join tasks in `finally`; after release, assert one paste and both correlated receipts. No guessed sleep or requirement that replay updates to landed. |
 | `test_new_optimistic_id_same_text_is_delivered` | Fresh optimistic identity preserves two intentional identical sends. |
-| `test_post_restart_same_text_after_window_is_delivered` | Expired recency permits a new landed send, without coalescing. |
+| `test_post_restart_same_text_after_window_is_delivered` | A receipt from before the recipient session cannot suppress a new send. |
+| `test_late_copy_of_a_failed_message_does_not_send_again` | Two copies retry 61 seconds apart after a limit refusal or uncertain paste. Only one paste occurs. |
 | `test_prior_not_landed_does_not_block_retry` | A genuinely failed attempt remains retryable with a fresh paste. |
 | `test_committed_pending_proof_prior_replays_not_resubmit` | An in-flight committed send is replayed, with no paste and a correlated replay reason. |
 | `test_failed_preclaim_superseded_by_not_landed_allows_retry` | Latest failure supersedes a stale accepted claim; both store claims remain noncoalesced. |

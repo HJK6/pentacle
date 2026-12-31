@@ -141,18 +141,8 @@ SUBMISSION_EVIDENCE_POLL_S = 0.25
 TRANSCRIPT_PROOF_BOUND_S = 0.8
 #: A slow claim still gets this much time for proof after the paste's Enter.
 TRANSCRIPT_PROOF_POST_ENTER_FLOOR_S = 0.5
-#: Recency horizon for collapsing a logical send's retries into one delivery.
-#: Sized to the desktop client's own optimistic-reconcile horizon
-#: (OPTIMISTIC_RECONCILE_WINDOW_MS = 60_000 in the packaged renderer): the span
-#: within which the client treats an optimistic send as the same in-flight
-#: delivery to reconcile against one server echo. Rotated-request_id retries and
-#: prompt reconnect replays of ONE logical send fall inside it; beyond it the
-#: client has settled the send, so a later identical-text message — including one
-#: after a client restart that reset its optimistic counter to _1 — is a NEW
-#: logical send and is delivered. The old client sends no client-generation token
-#: on the wire (only stream/text/request_id/optimistic_id; actor is the stable
-#: operator principal), so this recency bound is the only available discriminator
-#: between a retry and a post-restart identical send.
+#: Fallback for sends outside operator chat. Web and phone keep their message
+#: number on Retry, so the store matches their receipts without a time limit.
 SEND_DEDUPE_WINDOW_S = 60.0
 
 
@@ -3190,9 +3180,7 @@ class Comms:
 
     @staticmethod
     def _send_dedupe_window_floor() -> str:
-        """The lower ISO-UTC bound (inclusive) of the send-idempotency recency
-        window: receipts older than this no longer collapse a same-identity send,
-        so a post-restart identical message is delivered."""
+        """Inclusive lower bound for callers without a durable client message identity."""
         floor = time.time() - SEND_DEDUPE_WINDOW_S
         return datetime.fromtimestamp(floor, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 

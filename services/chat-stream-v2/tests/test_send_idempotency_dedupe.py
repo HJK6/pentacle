@@ -6,12 +6,9 @@ path keeps the optimistic_id STABLE and rotates only the request_id, while the
 daemon send lane keyed idempotency on request_id alone and "deliberately adds no
 dedupe". A retry (rotated request_id) therefore landed a fresh delivery each time.
 
-The fix collapses sends that share the client's logical-message identity
-(to_stream_id + actor + optimistic_id + display_text + canonical attachments) within a short recency
-window, and coalesces any re-submission of the same physical request_id at any
-age. Intentional identical messages get a fresh optimistic_id (the client counter
-increments) and remain deliverable; a post-restart identical send (counter reset
-to _1) outside the window is a NEW logical message and is delivered.
+An operator retry reuses its logical message number in the same recipient
+session. The stored sender, text and attachments must also match. A deliberate
+second send gets its own number even when the words have not changed.
 
 These are in-process component tests with real Comms/Store/Sessions/SpawnCtl
 and fake transport, hosts and blobs. See docs/TEST_COVERAGE.md for the separate
@@ -164,14 +161,13 @@ def test_new_optimistic_id_same_text_is_delivered(tmp_path: Path) -> None:
 
 
 def test_post_restart_same_text_after_window_is_delivered(tmp_path: Path) -> None:
-    """A client restart resets the optimistic counter to _1; an identical-text
-    message OUTSIDE the recency window is a NEW logical send and is delivered."""
+    """A legacy receipt predating this recipient cannot claim its new session."""
     async def go() -> None:
         tmux = FakeTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
         try:
             await _open_claude(sessions)
-            # A landed receipt from the pre-restart session, long outside the window.
+            # This receipt has no lifecycle marker and predates session birth.
             await _preinsert_receipt(
                 store, optimistic_id="optimistic_assistant_v2-d33b331d_1",
                 request_id="retry-old", state="landed", delivery="landed",
@@ -704,6 +700,63 @@ def test_chained_coalesced_replays_of_provider_queued_send_stay_queued(tmp_path:
                 rec = await store.get_send_receipt(STREAM, request_id)
                 assert rec is not None and rec["reason"].endswith(";provider_queued"), (request_id, rec)
             assert len(tmux.pastes) == 0
+        finally:
+            store.stop()
+
+    _run(go())
+
+
+@pytest.mark.parametrize("outcome", ["pool", "uncertain"])
+def test_late_copy_of_a_failed_message_does_not_send_again(tmp_path, monkeypatch, outcome):
+    """Two tabs keep the same message but issue separate requests when Retry is pressed."""
+    from datetime import datetime, timedelta, timezone
+    from sessions import VerbError
+    import store as receipts
+
+    async def go():
+        tmux = FakeTmux(fail_phase="body_maybe_pasted" if outcome == "uncertain" else None)
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        try:
+            await _open_claude(sessions)
+            start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+            elapsed = 0
+
+            def timestamp(offset=0):
+                return (start + timedelta(seconds=elapsed + offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            monkeypatch.setattr(receipts, "iso_now", timestamp)
+            monkeypatch.setattr(comms, "_send_dedupe_window_floor", lambda: timestamp(-60))
+            message = dict(stream_id=STREAM, text=BODY, _auth_context=AUTH,
+                           optimistic_id="optimistic_agent_51ac66fd856d44d68800f672eb611668")
+            first_tab, restored_tab = dict(message), dict(message)
+
+            async def at_limit(target, msg):
+                raise VerbError("pool_at_cap", "test limit", phase="not_started")
+
+            with monkeypatch.context() as cap:
+                if outcome == "pool":
+                    cap.setattr(comms, "_pool_ingress", at_limit)
+                original = await comms.send(dict(message, request_id="send-original"))
+                if outcome == "pool":
+                    assert original["error_code"] == "pool_at_cap" and not tmux.pastes
+                    replay = await comms.send(dict(message, request_id="send-original"))
+                    assert replay["error_code"] == "pool_at_cap" and not tmux.pastes
+                else:
+                    assert len(tmux.pastes) == 1 and not original["submission_confirmed"]
+            tmux.fail_phase = None
+            elapsed = 1
+            first = await comms.send(dict(first_tab, request_id="retry-first"))
+            assert len(tmux.pastes) == 1
+            if outcome == "pool":
+                assert first["submission_confirmed"] and first["receipt_id"] != original["receipt_id"]
+            else:
+                assert first["coalesced"]
+            elapsed += 61
+            second = await comms.send(dict(restored_tab, request_id="retry-second"))
+            assert len(tmux.pastes) == 1, f"{len(tmux.pastes)} inputs for one message"
+            assert second["coalesced"] and second["do_not_resubmit"]
+            assert second["receipt_id"] == first["receipt_id"]
+            assert (await store.get_send_receipt(STREAM, "retry-second"))["optimistic_id"] == message["optimistic_id"]
         finally:
             store.stop()
 

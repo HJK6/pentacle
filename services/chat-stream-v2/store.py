@@ -10069,7 +10069,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             meta = _send_metadata({"meta_json": meta_json}) or {}
             chat = meta.get("_registered_chat")
             payload_digest = _send_payload_digest({"meta_json": meta_json, "wire_digest": wire_digest})
-            if thread_public_claim is None and actor_trusted and str(actor).startswith("operator:"):
+            operator_chat = thread_public_claim is None and actor_trusted and str(actor).startswith("operator:")
+            if operator_chat:
                 if self.registered_chat is not None:
                     self.registered_chat.verify_binding(conn, target, chat, actor)
                 elif chat:
@@ -10117,11 +10118,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
             meta["_send_lifecycle"] = list(scope)
             if opt:
+                # As in assistant chat, the operator's message ID survives a new request ID.
+                # Keep the existing receipt, payload and session checks regardless of age.
+                floor = "" if operator_chat else window_floor
                 matches = history_query(conn,
                     "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
                     "AND optimistic_id=? AND display_text=? AND attachments_json=? AND actor_stream_id IS ? "
                     "AND actor_trusted=? AND created_at>=? ORDER BY rowid DESC",
-                    (target, opt, str(display_text or ""), encoded_attachments, actor, bool(actor_trusted), window_floor),
+                    (target, opt, str(display_text or ""), encoded_attachments, actor, bool(actor_trusted), floor),
                     receipt_stream=target,
                 )
                 visited = set()

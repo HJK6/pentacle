@@ -123,7 +123,7 @@ def test_rotated_key_admission_respects_logical_identity(tmp_path, monkeypatch, 
                 await sessions.open(HOST, NAME, provider="claude", session_generation="replacement-generation")
             next_reply = await comms.send(fresh)
             assert first["submission_confirmed"] and next_reply["submission_confirmed"]
-            compatible = change == "compatible"
+            compatible = change in ("compatible", "expiry")
             assert bool(next_reply.get("coalesced")) is compatible, next_reply
             assert (next_reply["receipt_id"] == first["receipt_id"]) is compatible
             assert len(tmux.pastes) == (1 if compatible else 2)
@@ -134,7 +134,7 @@ def test_rotated_key_admission_respects_logical_identity(tmp_path, monkeypatch, 
 
 
 def test_sliding_alias_window_is_inclusive_and_does_not_expire_proof(tmp_path, monkeypatch):
-    """Cases 03/16: admission recency uses the latest valid alias, not proof age."""
+    """A late proof still belongs to the original operator message across multiple retries."""
     import store as store_module
 
     async def run():
@@ -176,8 +176,9 @@ def test_sliding_alias_window_is_inclusive_and_does_not_expire_proof(tmp_path, m
     asyncio.run(run())
 
 
-def test_only_admission_rows_extend_rotated_window(tmp_path, monkeypatch):
-    """A physical finisher and an exact replay leave the admission time alone."""
+@pytest.mark.parametrize("operator", [True, False])
+def test_only_admission_rows_extend_rotated_window(tmp_path, monkeypatch, operator):
+    """Only callers outside operator chat still have a time limit on replay."""
     import store as store_module
 
     async def run():
@@ -202,12 +203,15 @@ def test_only_admission_rows_extend_rotated_window(tmp_path, monkeypatch):
 
             monkeypatch.setattr(comms, "_send_result", delayed_finish)
             message = _message("send-original")
+            if not operator:
+                message.pop("_auth_context")
             original = await comms.send(message)
             assert (await comms.send(message))["receipt_id"] == original["receipt_id"]
             elapsed = 61
-            fresh = await comms.send(_message("send-fresh"))
-            assert not fresh.get("coalesced") and fresh["receipt_id"] != original["receipt_id"]
-            assert len(tmux.pastes) == 2
+            fresh = await comms.send(dict(message, request_id="send-fresh"))
+            assert bool(fresh.get("coalesced")) is operator
+            assert (fresh["receipt_id"] == original["receipt_id"]) is operator
+            assert len(tmux.pastes) == (1 if operator else 2)
         finally:
             store.stop()
 
