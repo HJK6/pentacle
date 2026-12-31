@@ -1511,7 +1511,7 @@ async def run(args: argparse.Namespace) -> int:
             notify=notify,
         )
         assistant_composite.input_death_proof = server.assistant_restore.input_death_proof
-        server.assistant_model = AssistantModel(server)
+        server.assistant_model = AssistantModel(server, _deliver_restore_notice)
 
     usage_state_path = (
         Path(args.db).with_name("usage_state.json")

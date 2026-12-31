@@ -251,3 +251,22 @@ def test_a_service_that_ends_during_the_change_leaves_one_assistant(desk, sig):
     desk.cell.note("ended", old=old, only=only, seats=desk.seats())
     if only == old:
         assert desk.model(SECOND)[1] == f"The assistant now runs {SECOND}."
+
+
+def test_the_assistant_is_told_that_its_own_change_failed(desk):
+    old = desk.seat()
+    ask(desk, "please use another model")
+    until(lambda: desk.got(old, "please use another model"))
+    desk.answer(old, "please use another model", "A new agent takes over with the same chat.")
+    desk.cell.set_mode("exit_at_launch")
+    done = desk.cli(old, "assistant", "model", SECOND)
+    assert done["rc"] == 0 and "when this turn ends" in done["stdout"], done
+    until(lambda: desk.got(old, f"BLOCKER: The change of your model to {SECOND} failed") == 1, 90)
+    line = desk.envelope(old, "BLOCKER: The change of your model")
+    assert f"You stay on {FIRST}" in line and desk.model() == (0, FIRST, "")
+    ref = re.search(r"--ref (tell:[\w:-]+)", line)[1]
+    said = desk.cli(old, "assistant", "publish", "--proactive", "--note-type", "problem", "--ref", ref, "--request-id", "said",
+                    "--composite-stream-id", desk.receipt["composite_stream_id"], "--publish-kind", "prose",
+                    "--message", "I stayed on the old model.", "--tag", "general_question", "--owes", "none")
+    assert said["rc"] == 0, said
+    desk.cell.set_mode("answer")

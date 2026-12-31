@@ -8,12 +8,14 @@ import pytest
 
 import assistant_model
 import handoff
+from provider_accounts import AccountError
 from sessions import VerbError
 from store import Store
 import store_host_transfer
+from test_account_rotation import binding
 import test_send_semantics
 from test_assistant_composite_addressing import COMPOSITE_CHAT, HOST, SEAT_A, _run
-from test_thread_account_handoff import PromptPane
+from test_thread_account_handoff import PromptPane, named_accounts
 from test_thread_spawn import SpawnCtl, _native_machine
 import thread_registry
 
@@ -785,5 +787,100 @@ def test_the_tick_overtakes_no_message_that_the_worker_has_in_hand(tmp_path, mon
         await h.model.tick()
         await landed(h, "second")
         assert h.dispatched[2:] == [("first", new), ("second", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+async def on_account(h, alias):
+    """The assistant runs on an account of its own. The default is another one."""
+    await named_accounts(h, h.model.ctl)
+    bound = binding(alias, host=HOST, provider="claude").public()
+    await h.store.submit(lambda conn: (conn.execute(
+        "UPDATE sessions SET account_binding=? WHERE session_name=?", (json.dumps(bound), SEAT_A.split(":")[1])), conn.commit()))
+    await h.sessions.refresh()
+    return dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+
+
+@pytest.mark.parametrize("who", ["assistant", "owner"])
+def test_the_change_keeps_the_account_of_the_assistant(tmp_path, monkeypatch, who):
+    async def body(h):
+        own = await on_account(h, "spare")
+        done = await settled(h, SECOND, own if who == "assistant" else OWNER)
+        assert done["change"]["state"] == "complete", done
+        row = await h.store.fetch_session(*done["stream_id"].split(":"))
+        assert (row["effective_model"], row["account_binding"]["alias"]) == ("claude-sonnet-5-6", "spare")
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_the_assistant_gets_no_right_to_choose_an_account(tmp_path, monkeypatch):
+    async def body(h):
+        own = {**await on_account(h, "spare"), "service_authenticated": True}
+        kept = dict(_assistant_model=True, _account_carried=True, account="spare", handoff=True,
+                    handoff_from_stream_id=SEAT_A, idempotency_key="assistant-model:x", _auth_context=own)
+        await h.model.ctl.account_runtime.authorize_choice(kept)
+        for other in (dict(account="primary"), dict(handoff_from_stream_id="localhost:seat-b"), dict(_assistant_model=False),
+                      dict(_auth_context={**own, "session_generation": "earlier"}),
+                      dict(_auth_context={**own, "token_verified": False})):
+            with pytest.raises(AccountError) as refused:
+                await h.model.ctl.account_runtime.authorize_choice({**kept, **other})
+            assert str(refused.value) == "account_control_unauthorized"
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def told(h):
+    """The internal lines of the service to the assistant. The first delivery fails."""
+    lines = []
+
+    async def deliver(composite, text, tell_id, *, from_stream_id):
+        lines.append((tell_id, text, from_stream_id))
+        if len(lines) == 1:
+            raise ConnectionError("synthetic")
+        return "committed"
+
+    h.model.deliver_notice = deliver
+    return lines
+
+
+def test_the_assistant_learns_that_its_own_change_failed(tmp_path, monkeypatch):
+    async def body(h):
+        lines = told(h)
+        own = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        h.pane.refuse = "tmux_launch_failed"
+        assert (await settled(h, SECOND, own))["change"]["state"] == "failed"
+        await h.model.tick()
+        await h.model.tick()
+        assert len(lines) == 2 and lines[0] == lines[1]  # Repeated under the same number until it arrived.
+        tell, text, sender = lines[0]
+        assert sender == "daemon:assistant-model" and text.startswith("BLOCKER: ")  # A line that starts a turn.
+        assert all(words in text for words in (SECOND, f"stay on {FIRST}", "tmux_launch_failed", "Tell the operator", "tell:" + tell))
+        # The owner's command shows the reason itself, and a change that worked needs no line.
+        assert (await settled(h, SECOND))["change"]["state"] == "failed"
+        h.pane.refuse = None
+        assert (await settled(h, SECOND, own))["change"]["state"] == "complete"
+        await h.model.tick()
+        assert len(lines) == 2
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_the_assistant_learns_that_a_restart_ended_the_change(tmp_path, monkeypatch):
+    async def body(h):
+        lines = told(h)
+        with monkeypatch.context() as patch:
+            async def killed(self, *args):
+                return True  # The new agent is open. Nobody gives it the chat or closes it.
+
+            patch.setattr(assistant_model.AssistantModel, "_close", killed)
+            patch.setattr(h.store, "rebind_assistant", full_disk)
+            await settled(h, SECOND)
+        assert len(await open_assistants(h)) == 2 and lines == []
+        h.model = h.server.assistant_model = assistant_model.AssistantModel(h.server)
+        lines = told(h)
+        for _ in range(3):
+            await h.model.tick()
+        assert await open_assistants(h) == [SEAT_A] and len(lines) == 2
+        assert "restart" in lines[1][1] and f"stay on {FIRST}" in lines[1][1]
 
     journey(tmp_path, monkeypatch, body)
