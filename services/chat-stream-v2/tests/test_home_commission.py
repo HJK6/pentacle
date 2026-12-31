@@ -125,3 +125,51 @@ async def test_invalid_origin_precedes_advisor_ruling(env):
         await desk.server._on_spawn(msg)
     assert error.value.code == DENIED
     await desk.nothing_started()
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("ended", ["finish", "park"])
+def test_an_agent_starts_for_a_closed_thread_that_the_operator_wants_back(tmp_path, monkeypatch, ended):
+    async def body(h, client):
+        from test_one_way_threads import LANE, lanes
+        from test_thread_home_route import rpc
+        from test_thread_leads import seat as open_seat
+        starts = StartThreads(h.ledger)
+        await h.store.submit(lanes(LANE))
+        await open_seat(h, "fixture:first")
+        thread = (await rpc(h, "thread.open", h.desk, title="Balcony", lead="fixture:first", home_lane=LANE))["thread_id"]
+
+        async def change(action, message, **fields):
+            shown = await rpc(h, "thread.show", h.desk, thread_id=thread)
+            return await rpc(h, "thread." + action, h.desk, thread_id=thread, request_id=action + message, reason="Asked for",
+                             ruling_message_id=message, expected_revision=shown["revision"], **fields)
+
+        async def start(message, **fields):
+            """The code of the refusal, the same at the request and under the reservation lock."""
+            msg = dict(_auth_context=h.desk, objective="Lead the balcony thread", role="planner", thread_id=thread, **fields)
+            if message:
+                msg["home_message_id"] = message
+            refusal = await starts.refusal(msg)
+            try:
+                await h.store.submit(lambda conn: starts.check_claim(conn, msg, None))
+                claimed = None
+            except VerbError as error:
+                claimed = error.code
+            assert claimed == (refusal and refusal.code)
+            return claimed
+
+        await say(h, client, "close it")
+        await change(ended, "close it", **({"due_at": "2099-01-01T00:00:00Z"} if ended == "park" else {}))
+        await say(h, client, "open it again")
+        with pytest.raises(VerbError, match=f"--thread {thread} --home-message-id 'open it again'.*--lead"):
+            await change("reopen", "open it again")
+        assert await start("open it again") is None
+        # Only a message that came after the closing can ask for the thread.
+        for message in ("close it", "unknown", None):
+            assert await start(message) == DENIED
+        assert (await rpc(h, "thread.show", h.desk, thread_id=thread))["state"] != "open"
+        await open_seat(h, "fixture:second")
+        shown = await change("reopen", "open it again", lead="fixture:second")
+        assert (shown["state"], shown["lead"]["stream_id"]) == ("open", "fixture:second")
+        assert await start("open it again") == DENIED
+    journey_of(tmp_path, monkeypatch, body)

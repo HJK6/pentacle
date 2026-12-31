@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, ExitStack, nullcontext
 import json
 import logging
 import re
+import shlex
 import sqlite3
 from typing import Any
 
@@ -941,8 +942,10 @@ class ThreadLedger:
         lead, again = args.get("lead"), "thread_id" in args
         if lead is None:
             if args.get("home_lane") is not None or thread_home_route.one_way(conn):
-                raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent for it, then "
-                                 "reopen the thread with --lead and the agent's stream" if again else
+                asked = shlex.quote(str(args.get("ruling_message_id") or "MESSAGE_ID"))
+                raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent with agent-orch "
+                                 f"spawn --thread {args['thread_id']} --home-message-id {asked} and its role, objective and a "
+                                 "brief that names the thread, then repeat this command with --lead and the agent's stream" if again else
                                  "thread_open_lead_required: hand the message over with places, which opens the thread "
                                  "with its lead, or open it with --lead and --home-lane")
             return opened

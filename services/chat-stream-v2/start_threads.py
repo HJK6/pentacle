@@ -7,10 +7,12 @@ import json
 import logging
 import sqlite3
 
+from retention import RetentionError
 from sessions import VerbError
 from store import FeatureReadTimeout
 import thread_direct
 import thread_home
+import thread_lifecycle
 import thread_tags as tags
 
 REASON_MAX = 1024
@@ -36,6 +38,20 @@ def choice(values):
 def ordinary(conn, stream, thread_id):
     return (conn.execute("SELECT 1 FROM v2_threads WHERE thread_id=? AND stream_id=?", (thread_id, stream)).fetchone()
             is not None and not thread_home.protected(conn, thread_id) and thread_direct.audience(conn, thread_id) is None)
+
+
+def asked_back(conn, stream, key, thread_id):
+    """A closed thread gets its next agent before it reopens. Only an operator's Home message sent after the closing asks for it."""
+    import assistant_owed
+    try:
+        asked = assistant_owed.operator_route(conn, stream, key) and assistant_owed.route(conn, stream, key)["created_at"]
+    except RetentionError:
+        return False
+    if not asked or not ordinary(conn, stream, thread_id):
+        return False
+    last = conn.execute(f"""SELECT operation,created_at FROM v2_thread_events WHERE thread_id=?
+        AND operation IN ({thread_lifecycle.STATE_EVENTS}) ORDER BY sequence DESC LIMIT 1""", (thread_id,)).fetchone()
+    return last["operation"] in ("finished", "parked") and asked > last["created_at"]
 
 
 def project(row):
@@ -97,7 +113,8 @@ class StartThreads:
             try:
                 home_handover.require_work(conn, self.ledger.composite_stream, key, thread)
             except ValueError:
-                raise origin_error() from None
+                if not asked_back(conn, self.ledger.composite_stream, key, thread):
+                    raise origin_error() from None
         elif _work(msg) and (binding is None or not _started(binding)):
             raise origin_error()
 

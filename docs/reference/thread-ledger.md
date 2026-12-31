@@ -1698,9 +1698,12 @@ agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGEN
 
 <a id="reopen-with-a-lead"></a>Reopening follows the same rule. The desk starts an agent and names it in the
 command, else the thread stays closed with `thread_reopen_lead_required`. The
-thread keeps its lane unless `--home-lane` names another one.
+start names the thread and the operator's Home message that asks for it, sent
+after the thread was closed. The thread keeps its lane unless `--home-lane`
+names another one.
 
 ```sh
+agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID --role planner --objective "..." --initial-prompt "..."
 agent-orch thread-ledger thread reopen THREAD_ID --lead HOST:AGENT
 ```
 
@@ -1727,8 +1730,9 @@ A tracked commitment or work admission linked to Home requires confirmed
 delivery to a real open discussion. A new desk commission must cite the
 original message and its discussion or have an independent, explicitly
 assigned work item already in progress. When given, a Home source must
-match even with an assignment. The service checks again before starting a
-held or scheduled commission. A provisioned empty seat alone proves no work.
+match even with an assignment. The only closed discussion it accepts is one
+that the message [asks to reopen](#reopen-with-a-lead). The service checks
+again before starting a held or scheduled commission. A provisioned empty seat alone proves no work.
 
 ```sh
 agent-orch spawn --home-message-id MESSAGE_ID --thread THREAD_ID ...
