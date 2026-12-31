@@ -9,7 +9,9 @@ import pytest
 import assistant_model
 import handoff
 from sessions import VerbError
+from store import Store
 import store_host_transfer
+import test_send_semantics
 from test_assistant_composite_addressing import COMPOSITE_CHAT, HOST, SEAT_A, _run
 from test_thread_account_handoff import PromptPane
 from test_thread_spawn import SpawnCtl, _native_machine
@@ -473,5 +475,61 @@ def test_a_look_that_fails_lets_no_newer_message_pass(tmp_path, monkeypatch):
             await asyncio.sleep(0.01)
         new = (await order(h))["stream_id"]
         assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("first", ["messages", "handoff"])
+@pytest.mark.parametrize("cut", ["binding changed", "before delivery", "after delivery"])
+def test_a_restart_during_the_change_keeps_the_order_whichever_recovery_runs_first(tmp_path, monkeypatch, cut, first):
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        await ask(h, "open")
+        reached = asyncio.Event()
+
+        def stops_after(call):
+            async def stopped(*args, **kwargs):
+                if call:
+                    await call(*args, **kwargs)
+                reached.set()
+                await asyncio.Event().wait()
+            return stopped
+
+        with monkeypatch.context() as patch:
+            if cut == "binding changed":
+                patch.setattr(h.store, "rebind_assistant", stops_after(h.store.rebind_assistant))
+            else:
+                patch.setattr(h.model, "moved", stops_after(h.model.moved if cut == "after delivery" else None))
+            await order(h, SECOND)
+            await send(h, "next")
+            await asyncio.wait_for(reached.wait(), 60)
+            await h.composite.stop()
+            patch.setattr(h.composite, "wake_route_worker", lambda: None)
+            tasks = [h.model._task, *h.model.ctl._background_spawns]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert h.store.stop()
+        h.store.start()
+        h.model = h.server.assistant_model = assistant_model.AssistantModel(h.server)
+        await h.composite.load_binding()
+
+        async def handoffs():
+            for _, receipt in await h.store.read_feature(lambda conn: list(handoff.candidates(conn, HOST))):
+                assert (await handoff.recover(h.model.ctl, receipt))["state"] == "complete"
+
+        async def messages():
+            await h.composite.recover()
+            await h.composite._worker
+
+        for step in (messages, handoffs) if first == "messages" else (handoffs, messages):
+            await step()
+        await h.model.tick()
+        await landed(h, "next")
+        new = h.composite.config.direct_primary_stream_id
+        assert await open_assistants(h) == [new]
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+        assert (await route(h, "open"))["delivery_state"] == "landed"
 
     journey(tmp_path, monkeypatch, body)
