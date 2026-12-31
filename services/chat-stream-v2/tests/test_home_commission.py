@@ -278,6 +278,41 @@ def test_optional_advisor_over_socket(tmp_path, monkeypatch, action):
 
 
 @pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("previous", [False, True])
+def test_empty_session_kinds_over_socket(tmp_path, monkeypatch, previous):
+    from advisor_sessions import KINDS_KEY, SHAPE_KEY
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B
+    from test_assistant_home_protection import seat
+
+    async def body(h, client):
+        async with seat(h, SEAT_A):
+            authority = ("assistant", "authority", "--session-kinds")
+            if previous:
+                await h.store.put("assistant.authority.stream_id", SEAT_B)
+                await h.store.put(SHAPE_KEY, '{"provider":"codex","model":"fixture","effort":"high","account":"fixture"}')
+                enabled = await desk_command(h, tmp_path, *authority, "send")
+                assert enabled["session_kinds"] == ["send"]
+            cleared = await desk_command(h, tmp_path, *authority, "none")
+            assert cleared["session_kinds"] == []
+            target = "localhost:assigned"
+            await h.sessions.open("localhost", "assigned", provider="claude", assigned_spec_id="spec_demo__linked")
+            sent = await desk_command(h, tmp_path, "send", target, "571", "Check the plan")
+            if previous:
+                assert sent.get("reason") == "pending_ruling" and not h.inputs_at(target), sent
+                assert await h.store.get(KINDS_KEY) == "[]"
+                return
+
+            question = tmp_path / "request"
+            question.write_text("Double check the plan")
+            advice = await desk_command(h, tmp_path, "assistant", "advise", "--work-item", "none",
+                                        "--body-file", str(question))
+            assert sent.get("delivery") == "landed" and h.inputs_at(target) == 1, (sent, advice)
+            assert advice.get("error_code") == "assistant_authority_unconfigured", advice
+            assert await h.store.get(KINDS_KEY) is None
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
 def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatch):
     """Regression for the old reopening-only exception. Every ordinary start now proceeds."""
     async def body(h, client):

@@ -643,6 +643,9 @@ class AssistantLaneRulings:
                     _, current, shape_now = plan(conn)
                     if removed and (current["stream_id"], current["generation"]) != (binding["stream_id"], binding["generation"]):
                         raise ValueError("assistant_authority_target_generation_changed")
+                    # An explicit "none" on a fresh installation must not create advisor history.
+                    if not selected and current["state"] == "unconfigured" and advisor_never_chosen_conn(conn):
+                        return
                     conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (KINDS_KEY, _canonical(sorted(selected))))
                     if shape_now is not None:
                         conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (SHAPE_KEY, _canonical(shape_now)))
