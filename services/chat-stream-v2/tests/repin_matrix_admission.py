@@ -1,8 +1,8 @@
 """Real spawn selection, scheduled firing and physical-admission fence rows."""
 import copy
-from types import SimpleNamespace
 
 import pytest
+import handoff
 import launch
 from provider_accounts import AccountError
 from sessions import VerbError
@@ -90,9 +90,17 @@ async def prepare(case,j,mp,current,parent,tmp_path,attempt):
         await store.reserve_stream_id(old.host,name,ttl_s=600,request_id=request_id,nonce=nonce)
         await store.record_spawn_intent(old.host,name,{"open_fields":fields,"brief":"","delivery_receipt":{"state":"not_requested"}},request_id=request_id,nonce=nonce)
         try:
+            if message.get("handoff"):
+                source=await store.fetch_session(*message["handoff_from_stream_id"].split(":",1))
+                pending=handoff.pending(message,source,f"{old.host}:{name}",fields["session_generation"],
+                    daemon=old.host,request_id=request_id,key=request_id,
+                    payload_hash=ctl._spawn_payload_hash(message),grant=None)
+                ctl._handoffs[old.host,request_id]=handoff.Operation(ctl,pending)
             return await ctl._spawn_fenced(old.host,name,request_id,command,"","READY",message,[False],[False],fields,
                 resolution or {"resolved_launch_tuple":{"provider":old.provider}},tmux,{"state":"not_requested"},nonce)
         finally:
+            if message.get("handoff"):
+                ctl._handoffs.pop((old.host,request_id),None)
             await store.release_stream_id_fenced(old.host,name,request_id)
     native_before=list(native)
     await store.clear_spawn_admission_hold(old.host)
