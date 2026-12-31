@@ -121,7 +121,8 @@ def _periods(conn, parent):
 def _start(conn, sequence):
     """A thread from the main chat is recorded after its agent got the first message. That run began only for this thread."""
     return conn.execute("""SELECT COALESCE(d.birth,e.created_at) FROM v2_thread_events e
-        LEFT JOIN v2_home_discussions d ON d.assignment_sequence=e.sequence WHERE e.sequence=?""", (sequence,)).fetchone()[0]
+        LEFT JOIN v2_home_discussions d ON d.thread_id=e.thread_id AND d.assignment_sequence=e.sequence
+        WHERE e.sequence=?""", (sequence,)).fetchone()[0]
 
 
 def _run(conn, period):

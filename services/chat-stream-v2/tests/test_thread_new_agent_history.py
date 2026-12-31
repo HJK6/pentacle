@@ -242,6 +242,22 @@ def test_words_before_the_thread_was_recorded_stay(tmp_path, monkeypatch, final,
     journey(tmp_path, monkeypatch, body)
 
 
+def test_the_start_of_a_run_is_found_without_reading_every_thread(tmp_path, monkeypatch):
+    async def body(h, client, pane, tid, lead):
+        def look(conn):
+            asked, sequence = [], conn.execute("SELECT assignment_sequence FROM v2_home_discussions").fetchone()[0]
+            conn.set_trace_callback(asked.append)
+            start = thread_turns._start(conn, sequence)
+            conn.set_trace_callback(None)
+            return start, [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + asked[0])]
+
+        start, plan = await h.store.submit(look)
+        assert start == (await h.store.fetch_session(*lead["stream_id"].split(":")))["created_at"]
+        assert not [step for step in plan if step.startswith("SCAN")], plan
+
+    journey(tmp_path, monkeypatch, body)
+
+
 LATER = "The export is ready now. " + ANSWER
 WAKE = "<task-notification>\n<status>completed</status>\n</task-notification>"
 NOTICE = "[pentacle-notice:home-question:one]\nThe result of this earlier request is due."
