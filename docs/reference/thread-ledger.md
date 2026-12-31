@@ -1598,6 +1598,9 @@ The following protocol applies to protected Home with routing already
 set to `on`. The desk chooses where each message belongs. The service
 delivers the original message and links the answer. Choosing a discussion
 gives no permission to start work. Normal approvals still apply.
+The service delivers right after the classification. It links the answer once
+the filing pass has stored it, which can take about five seconds. A check every
+15 seconds repeats both steps if one was missed.
 
 Use the classification command from `assistant pending-replies`. Include every
 pending input. For each one say only where it goes and whether a result is

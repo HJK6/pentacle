@@ -1024,6 +1024,11 @@ class ThreadLedger:
         await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
         await message_summaries.turn_ended(self, stream_id, generation)
 
+    def wake_duties(self):
+        """The duty pass sends a classified message to its thread and brings the lead's filed answer back."""
+        if (rulings := getattr(self.server, "lane_rulings", None)) is not None:
+            rulings.wake()
+
     async def publish_duties(self):
         publish = getattr(self.composite, "publish_duties", None)
         if publish is not None:

@@ -2190,6 +2190,10 @@ class AssistantLaneRulings:
                     await self._notify_unruled(row)
         return advisor_pending or bool(rows)
 
+    def wake(self) -> None:
+        """Run the next pass now. The regular check stays the safety net."""
+        self._wake.set()
+
     def _ensure_worker(self) -> None:
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run(), name="assistant-lane-rulings", context=Context())

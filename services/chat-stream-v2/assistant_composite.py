@@ -2626,6 +2626,7 @@ class AssistantComposite:
                 raise VerbError(code, message, **fields) from exc
         if result.get("status") == "committed" and result.get("delegated"):
             await self.publish_duties([item["message_id"] for item in result["delegated"]])
+        self.thread_ledger.wake_duties()
         from store_routing import pending_replies_command
         return {"type": "assistant.classify.ok", **result,
                 "recovery_command": pending_replies_command(self.config.stream_id, dispatch_id)}
