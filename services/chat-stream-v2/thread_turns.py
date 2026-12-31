@@ -20,6 +20,7 @@ PAGE = 500
 # Events of a run can be saved late. After this long without one its period is complete.
 SETTLED = "-1 hour"
 NEAR = timedelta(seconds=2)
+FROM_BIRTH = "thread_turns_from_birth"
 SPOKEN = """CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.kind')='ASSIST_TEXT'
     AND COALESCE(json_extract(event_json,'$.raw.is_sidechain'),0)=0
     AND trim(COALESCE(json_extract(event_json,'$.text'),''))<>'' END"""
@@ -43,6 +44,13 @@ def initialize(conn):
         thread_id TEXT NOT NULL, stream_id TEXT NOT NULL, happened_at TEXT NOT NULL, opening_words TEXT NOT NULL,
         session_created_at TEXT NOT NULL, written_at TEXT NOT NULL)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_thread_turns_page ON v2_thread_turns(assignment_sequence,happened_at)")
+    # Periods that were read from the thread's record on are read once more, from the start of the run.
+    if conn.execute("INSERT OR IGNORE INTO v2_thread_filing_state(source) VALUES (?)", (FROM_BIRTH,)).rowcount:
+        for period in conn.execute("""SELECT p.* FROM v2_thread_turn_periods p
+                JOIN v2_home_discussions d USING(assignment_sequence) WHERE p.state<>'unproven'""").fetchall():
+            if _run(conn, period):
+                conn.execute("UPDATE v2_thread_turn_periods SET cursor=0,withheld=0,state='open' WHERE assignment_sequence=?",
+                             (period["assignment_sequence"],))
     # A run is marked in the transaction that hides it or gives it a role, and keeps the mark for good. Its birth
     # names it, because a new run rewrites the same row. Which roles are protected is the reader's question.
     if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='v2_run_marks'").fetchone():
@@ -110,6 +118,12 @@ def _periods(conn, parent):
         ORDER BY e.sequence""", (parent,)) if row["home"] or thread_chat.operator_opened(conn, row["thread_id"])]
 
 
+def _start(conn, sequence):
+    """A thread from the main chat is recorded after its agent got the first message. That run began only for this thread."""
+    return conn.execute("""SELECT COALESCE(d.birth,e.created_at) FROM v2_thread_events e
+        LEFT JOIN v2_home_discussions d ON d.assignment_sequence=e.sequence WHERE e.sequence=?""", (sequence,)).fetchone()[0]
+
+
 def _run(conn, period):
     """The run's birth, end and seat, or None when they can no longer be proved."""
     stream, generation = period["stream_id"], period["generation"]
@@ -126,8 +140,7 @@ def _run(conn, period):
     after = conn.execute(f"""SELECT b.created_at FROM v2_thread_events b LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
         WHERE b.thread_id=? AND b.sequence>? AND {thread_leads.BINDING_DECISION} ORDER BY b.sequence LIMIT 1""",
         (period["thread_id"], period["assignment_sequence"])).fetchone()
-    start = conn.execute("SELECT created_at FROM v2_thread_events WHERE sequence=?",
-                         (period["assignment_sequence"],)).fetchone()[0]
+    start = _start(conn, period["assignment_sequence"])
     ends = [tags.instant(end) for end in (closed, after and after[0]) if end]
     return seat, tags.instant(start), min(ends, default=None)
 
