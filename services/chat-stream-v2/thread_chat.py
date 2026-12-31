@@ -569,19 +569,28 @@ async def spawn(ledger, args, auth):
 
 
 async def launch(ledger, choices, proof, token):
+    from boot_ready import NEEDS_PERSON
+
+    def refused(result):
+        code = result.get("error_code")
+        # Only the person at that computer can go on here, so the reason reaches the app in full.
+        return ValueError(result["error"] if code in NEEDS_PERSON and str(result.get("error")).startswith(code + ": ")
+                          else code or "thread_spawn_unavailable")
+
     result = await ledger.server._on_spawn({
         **choices, "schema": "SpawnRequestV2", "spawn_profile": "desktop_manual",
         "request_id": token, "idempotency_key": token, "_auth_context": proof,
     })
     sid = result.get("stream_id")
     if result.get("type") != "spawn.ok" or not sid:
-        raise ValueError("thread_spawn_unavailable")
+        raise refused(result) if result.get("error_code") in NEEDS_PERSON else ValueError("thread_spawn_unavailable")
     # A slow provider can outlive the phone RPC. Keep its key for a safe retry.
     try:
         async with asyncio.timeout(25):
             while result.get("state") in ("starting", "queued"):
                 await asyncio.sleep(0.25)
-                result = await ledger.server._on_await_spawn({"spawn_request_id": token, "_auth_context": proof})
+                # The request alone can still name an earlier try that failed.
+                result = await ledger.server._on_await_spawn({"spawn_request_id": token, "stream_id": sid, "_auth_context": proof})
     except TimeoutError as exc:
         raise ValueError("thread_spawn_pending") from exc
     session = result.get("session") or {}
@@ -589,8 +598,9 @@ async def launch(ledger, choices, proof, token):
     if (result.get("state", session.get("bootstrap_state")) != "ready" or not generation
             or session.get("status", "open") != "open"
             or result.get("stream_id") != sid or session.get("stream_id") != sid):
-        raise ValueError(result.get("error_code") or "thread_spawn_unavailable")
+        raise refused(result)
     return session
+
 
 def bind_ready(conn, ledger, actor, actor_generation, token, session, *, title=None):
     sid, generation = session["stream_id"], session["session_generation"]

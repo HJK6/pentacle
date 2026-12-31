@@ -1113,6 +1113,12 @@ class ThreadLedgerFiling:
             except Exception:
                 log.exception("subsystem=thread_filing source=replies action=page_failed")
             try:
+                import home_handover
+                if await self.ledger.store.read_feature(lambda conn: home_handover.answer_filed(conn, self.ledger.composite_stream)):
+                    self.ledger.wake_duties()
+            except Exception:
+                log.exception("subsystem=thread_filing source=home_answers action=page_failed")
+            try:
                 await thread_composite.dispatch(self.ledger)
             except Exception:
                 log.exception("subsystem=thread_filing source=thread_dispatch action=sweep_failed")

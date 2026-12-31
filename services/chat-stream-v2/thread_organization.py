@@ -578,6 +578,8 @@ def desk_cleanup(conn, ledger, action, args, role, actor, generation):
     if role != "desk" or action not in lifecycle.LEGACY:
         raise ValueError("thread_evolution_disabled")
     allowed = thread_record.ENVELOPE | {"expected_revision", "reason", "ruling_message_id"}
+    if action == "thread.reopen":
+        allowed |= {"lead", "home_lane"}
     if action == "thread.park":
         allowed.add("due_at")
         if not args.get("due_at"):

@@ -39,8 +39,16 @@ def parser():
     return p
 
 
-def private_new(path: Path, data: str):
-    """Publish a complete owner-only file without replacing any existing path."""
+class SetupError(RuntimeError):
+    """Plain words for the person who runs this. Nothing in it comes from the server."""
+
+
+class TryFailed(SetupError):
+    """This try is over. What it started is ended before the person reads why."""
+
+
+def private_new(path: Path, data: str, *, replace=False):
+    """Publish a complete owner-only file. Only an own unfinished setup may replace what it wrote before."""
     temporary = path.parent / ('.bootstrap-' + uuid.uuid4().hex)
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -48,7 +56,10 @@ def private_new(path: Path, data: str):
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.link(temporary, path)  # fails closed on an existing file or symlink
+        if replace and not path.is_symlink():
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)  # fails closed on an existing file or symlink
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -86,8 +97,13 @@ def prepare(args):
     paths = [workspace / name for name in ('assistant.env', 'assistant-config.json',
                                            'assistant-receipt.json', 'assistant-client.cjs',
                                            'assistant-bootstrap-intent.json')]
-    if not args.readback and any(path.exists() or path.is_symlink() for path in paths):
-        raise ValueError('bootstrap outputs already exist; preserve them and inspect/recover the existing owner')
+    if not args.readback and not args.dry_run:
+        if paths[2].exists() or paths[2].is_symlink():
+            raise SetupError(f'An assistant is already set up in {workspace}. Nothing was changed. '
+                             'To check it, run the same command with --readback.')
+        if not paths[4].is_file() and any(path.exists() or path.is_symlink() for path in paths):
+            raise SetupError(f'{workspace} already holds assistant files that this setup did not write. Nothing was changed. '
+                             'Choose another folder with --private-workspace.')
     return workspace, credential, instructions, text, paths
 
 
@@ -96,6 +112,60 @@ def selected_account_matches(session, args):
     return args.account is None or (actual.get('alias') == args.account
         and actual.get('host') == args.physical_host and actual.get('provider') == args.provider
         and bool(actual.get('generation')))
+
+
+def unfinished(path, plan):
+    """The saved request of an earlier try, and whether the person chose something else since. None without one."""
+    if not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        request = {key: saved[key] for key in ('request_id', 'idempotency_key', 'proposed_backend_stream_id')}
+    except (ValueError, KeyError, TypeError):
+        raise SetupError(f'The note of an earlier try, {path}, is damaged. Nothing was changed. '
+                         'Remove that file if no assistant is running, then run this again.') from None
+    choices = ('url', 'physical_host', 'name', 'requested_tuple', 'account', 'instructions_sha256')
+    changed = any(saved.get(key) != plan.get(key) for key in choices)
+    return {**request, 'changed': changed}
+
+
+def wait_ready(operator, args, stream_id):
+    deadline = time.monotonic() + args.timeout
+    while True:
+        session = operator.rpc({'type': 'inspect_stream', 'stream_id': stream_id}).get('session') or {}
+        if session.get('bootstrap_state') == 'ready' or session.get('status') == 'closed':
+            return session
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        time.sleep(.1)
+
+
+def end_try(connect, note):
+    """End what this very try started and forget it. A start that hangs on a question never recovers by itself."""
+    # A hanging start holds the agent until its own connection is closed, so this comes after it.
+    try:
+        stream_id = json.loads(note.read_text(encoding='utf-8'))['proposed_backend_stream_id']
+        with connect() as operator:
+            def is_open():
+                found = operator.rpc({'type': 'inspect_stream', 'stream_id': stream_id})
+                return (found.get('session') or {}).get('status') == 'open'
+            if is_open():
+                print('Ending this try. This can take two minutes.', file=sys.stderr)
+                host, name = stream_id.split(':', 1)
+                seat = {'host': host, 'session_name': name}
+                # The service protects every assistant from being closed. This one never became one.
+                operator.rpc({'type': 'role.set', 'request_id': str(uuid.uuid4()), **seat, 'role': 'worker'})
+                operator.rpc({'type': 'close', 'request_id': str(uuid.uuid4()), **seat,
+                              'reason': 'assistant setup did not finish', 'operator_confirm': True, 'force': True})
+            if not is_open():
+                note.unlink(missing_ok=True)
+    except Exception:  # The note stays, and the next run goes on with the same request.
+        pass
+
+
+def likely(args):
+    return (f'Check that {args.provider} starts and is signed in: run {args.provider} in a terminal on this computer '
+            'and answer what it asks. Then run the same command again.')
 
 
 def bootstrap(args):
@@ -140,8 +210,42 @@ def bootstrap(args):
                 or (composite.get('session') or {}).get('title') != args.name):
             raise RuntimeError('restart readback failed exact binding/readiness/title verification')
         return {**receipt, 'activation': 'restart_binding_verified', 'binding': binding}
+    earlier = unfinished(paths[4], plan)
     workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
-    session_name = 'assistant-backend-' + uuid.uuid4().hex[:12]
+    try:
+        started = start(args, plan, workspace, credential, text, paths[4], earlier)
+    except TryFailed:
+        # The service gives a hanging start up after three minutes at the latest and lets go of the agent then.
+        end_try(lambda: connection(args, credential), paths[4])
+        raise
+    receipt = publish(args, plan, credential, instructions, paths, *started)
+    # Comes last, so a try that fails or is corrected never chooses a model for new threads.
+    return {**receipt, 'new_threads': remember_model(args, credential, receipt['effective_tuple'])}
+
+
+def remember_model(args, credential, effective):
+    """New threads use the model of the new assistant, unless a choice is already saved. Returns the saved choice."""
+    choice = '/'.join(effective[key] for key in ('provider', 'model', 'effort'))
+    try:
+        with connection(args, credential) as operator:
+            reply = operator.rpc({'type': 'thread_ledger.setting.set', 'name': 'thread.new_idea.planner',
+                                  'value': choice, 'only_if_unset': True, 'host': args.physical_host})
+        if reply.get('type') == 'thread_ledger.setting.set.ok':
+            return reply.get('value')
+    except Exception:  # The assistant is ready either way.
+        pass
+    print('The assistant is ready, but its model could not be saved for new threads. To save it, run: '
+          f'agent-orch thread-ledger setting set thread.new_idea.planner {shlex.quote(choice)}', file=sys.stderr)
+    return None
+
+
+def connection(args, credential):
+    from tools.live_window import authenticated_operator_connection
+    return authenticated_operator_connection(args.url, credential, max(30, 200 - args.timeout))
+
+
+def start(args, plan, workspace, credential, text, note, earlier):
+    from tools.live_window import authenticated_operator_connection
     with authenticated_operator_connection(args.url, credential, args.timeout) as operator:
         # An enabled/pinned composite is an ambiguous existing installation.
         binding = operator.rpc({'type': 'assistant.binding'})
@@ -149,42 +253,68 @@ def bootstrap(args):
             raise RuntimeError('initial daemon does not expose authenticated binding inspection')
         if ((operator.snapshot or {}).get('capabilities', {}).get('assistant_composite_v1')
                 or binding.get('enabled') or binding.get('stream_id')):
-            raise ValueError('existing composite binding: use owner/handoff recovery, not bootstrap')
-        sessions = (operator.snapshot or {}).get('sessions', [])
-        if any(s.get('role') == 'assistant' and s.get('status') == 'open'
-               and s.get('host') == args.physical_host for s in sessions):
-            raise ValueError('an assistant holder already exists; inspect/recover it')
-        request_id, idempotency_key = str(uuid.uuid4()), str(uuid.uuid4())
-        # Durable before RPC: ambiguity/connection loss never becomes an
-        # invitation to spawn a second owner. O_EXCL publication also admits
-        # at most one bootstrap caller for this private workspace.
-        private_new(paths[4], json.dumps({**plan, 'request_id': request_id,
-            'idempotency_key': idempotency_key,
-            'proposed_backend_stream_id': args.physical_host + ':' + session_name,
-            'next_action': 'Inspect this exact request/backend before retry or recovery'}, indent=2) + '\n')
-        spawned = operator.rpc({'type': 'spawn', 'host': args.physical_host,
-            'session_name': session_name, 'provider': args.provider, 'model': args.model,
-            'effort': args.effort, 'role': 'assistant', 'visibility': 'visible',
-            'parent_stream_id': None, 'cwd': str(workspace), 'title': args.name,
-            'initial_prompt': text, 'request_id': request_id, 'idempotency_key': idempotency_key,
-            **({'account': args.account} if args.account is not None else {})})
+            raise SetupError('This service already has an assistant. Nothing was changed.')
+        running = [s.get('stream_id') or f"{s.get('host')}:{s.get('session_name')}"
+                   for s in (operator.snapshot or {}).get('sessions', [])
+                   # The list holds open agents only. Its rows carry no status.
+                   if s.get('role') == 'assistant' and s.get('status') != 'closed' and s.get('host') == args.physical_host]
+        own = earlier and earlier['proposed_backend_stream_id']
+        if any(stream != own for stream in running):
+            raise SetupError('Another assistant is already running on this computer: '
+                             + ', '.join(s for s in running if s != own) + '. Nothing was changed.')
+        if earlier and earlier['changed']:
+            # That try has no receipt, so it never became the assistant. A person who corrects the command wants a new one.
+            if own in running:
+                end_try(lambda: connection(args, credential), note)
+                if note.exists():
+                    raise SetupError('An earlier try with other choices is still running and could not be ended. '
+                                     'Wait three minutes, then run the same command again.')
+            earlier = None
+        if earlier is None:
+            earlier = {'request_id': str(uuid.uuid4()), 'idempotency_key': str(uuid.uuid4()),
+                       'proposed_backend_stream_id': args.physical_host + ':assistant-backend-' + uuid.uuid4().hex[:12]}
+            # Durable before RPC. After a lost connection the same request is sent again,
+            # and the daemon answers it with the assistant that it already started.
+            private_new(note, json.dumps({**plan, **earlier,
+                'next_action': 'Run the same command again. It goes on with this request.'}, indent=2) + '\n', replace=True)
+        stream_id = earlier['proposed_backend_stream_id']
+        try:
+            spawned = operator.rpc({'type': 'spawn', 'host': args.physical_host,
+                'session_name': stream_id.split(':', 1)[1], 'provider': args.provider, 'model': args.model,
+                'effort': args.effort, 'role': 'assistant', 'visibility': 'visible',
+                'parent_stream_id': None, 'cwd': str(workspace), 'title': args.name,
+                'initial_prompt': text, 'request_id': earlier['request_id'], 'idempotency_key': earlier['idempotency_key'],
+                **({'account': args.account} if args.account is not None else {})})
+            session = wait_ready(operator, args, stream_id) if spawned.get('type') == 'spawn.ok' else {}
+        except TimeoutError:
+            raise TryFailed(f'The assistant was not ready after {args.timeout:g} seconds, so this try was ended. The likely '
+                             f'cause is that {args.provider} waits for an answer or is not signed in. {likely(args)} '
+                             'On a slow computer add --timeout 170.') from None
         if spawned.get('type') != 'spawn.ok':
-            raise RuntimeError('protected spawn refused: ' + str(spawned.get('error_code') or spawned.get('error')))
-        stream_id = spawned.get('stream_id')
-        if stream_id != args.physical_host + ':' + session_name:
+            code = str(spawned.get('error_code') or 'spawn_failed')
+            from boot_ready import NEEDS_PERSON, start_help
+            if code in NEEDS_PERSON:
+                raise TryFailed(start_help(code, args.physical_host, str(workspace)))
+            names = 'The command agent-orch models lists the names. Then run the command again with one of them.'
+            if code in ('spawn_model_unsupported', 'spawn_model_retired'):
+                raise TryFailed(f'Pentacle does not know the model {args.model} for {args.provider}. {names}')
+            if code in ('spawn_effort_unsupported', 'spawn_pair_unsupported'):
+                raise TryFailed(f'The effort {args.effort} does not exist for {args.model}. {names}')
+            raise TryFailed(f'The assistant could not start ({code}). {likely(args)}')
+        if spawned.get('stream_id') != stream_id:
             raise RuntimeError('spawn returned an unexpected stream identity')
-        deadline = time.monotonic() + args.timeout
-        while True:
-            inspection = operator.rpc({'type': 'inspect_stream', 'stream_id': stream_id})
-            session = inspection.get('session') or {}
-            if session.get('bootstrap_state') == 'ready':
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError('backend not ready; inspect the spawned owner before retrying')
-            time.sleep(.1)
+        if session.get('status') == 'closed':
+            raise TryFailed(f'The assistant started and closed again. {likely(args)}')
         generation = session.get('session_generation')
         effective = {'provider': session.get('provider'), 'model': session.get('effective_model'),
                      'effort': session.get('effective_effort')}
+        # The service writes a short model name out, so its own request is the measure.
+        asked = {'provider': args.provider, 'model': session.get('requested_model') or args.model,
+                 'effort': session.get('requested_effort') or args.effort}
+        if effective != asked:
+            raise TryFailed(f"{args.provider} runs {effective['model']} with {effective['effort']} effort instead of "
+                            f"{asked['model']} with {asked['effort']} effort, so this try was ended. "
+                            f"To use what it runs, add --model {effective['model']} --effort {effective['effort']}.")
         account = session.get('account_binding') or {}
         if not selected_account_matches(session, args):
             raise RuntimeError('backend account binding mismatch; inspect the retained bootstrap intent')
@@ -193,10 +323,13 @@ def bootstrap(args):
         protected = lifecycle.get('target') or {}
         if (not generation or session.get('role') != 'assistant'
                 or session.get('parent_stream_id') or session.get('status') != 'open'
-                or effective != plan['requested_tuple']
                 or protected.get('eligible') is not True
                 or protected.get('session_generation') != generation):
             raise RuntimeError('backend readback does not match the requested protected top-level tuple')
+    return stream_id, generation, effective, account
+
+
+def publish(args, plan, credential, instructions, paths, stream_id, generation, effective, account):
     environment = {'PENTACLE_ASSISTANT_ROLE': 'assistant',
         'PENTACLE_ASSISTANT_COMPOSITE_ENABLED': '1',
         'PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID': plan['composite_stream_id'],
@@ -212,10 +345,10 @@ def bootstrap(args):
         'effective_tuple': effective, 'daemon_environment': environment,
         **({'account_binding': account} if args.account is not None else {}),
         'instructions_file': str(instructions), 'activation': 'owner_restart_required'}
-    private_new(paths[0], ''.join(f'export {key}={shlex.quote(value)}\n' for key, value in environment.items()))
-    private_new(paths[1], json.dumps({'daemon_environment': environment, 'client': client}, indent=2) + '\n')
-    private_new(paths[2], json.dumps(receipt, indent=2) + '\n')
-    private_new(paths[3], 'module.exports = ' + json.dumps(client, indent=2) + ';\n')
+    private_new(paths[0], ''.join(f'export {key}={shlex.quote(value)}\n' for key, value in environment.items()), replace=True)
+    private_new(paths[1], json.dumps({'daemon_environment': environment, 'client': client}, indent=2) + '\n', replace=True)
+    private_new(paths[2], json.dumps(receipt, indent=2) + '\n', replace=True)
+    private_new(paths[3], 'module.exports = ' + json.dumps(client, indent=2) + ';\n', replace=True)
     return receipt
 
 

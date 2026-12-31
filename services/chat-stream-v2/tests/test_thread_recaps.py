@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from _shared.thread_update_form import SOURCE, form
 from outbound_notices import ensure_notice_marker
 import thread_staffing as staffing
 import thread_review_events as events
@@ -27,16 +28,17 @@ LEAD = (
     "Are all questions answered and promises delivered or handed off with dates? "
     "As thread lead, record the next step and owner or ask the outstanding question. When discussion ends, "
     "answer every message, file decisions and hand off work and dated promises. Use agent-orch thread-ledger thread update THREAD_ID --key KEY to save a "
-    "progress outcome with the latest operator input as source and done: true. This asks the desk to review closure while work continues. "
+    "progress outcome with the latest operator input as source and done: true. Its --help shows the exact form. This asks the desk to review closure while work continues. "
     "Send the desk the closing list privately.\n\n"
     "Otherwise record what remains, who acts next and by when or on what dependency. "
     "Use a question card for any decision the operator owes. Link the full current plan for approval. "
     "Keep builds, QA and releases in the lane."
 )
 PRIVATE = (
-    "This work is private. The user reads everything you write in this chat, so do not describe the work there, before or after "
-    "it. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have nothing else to "
-    "ask or tell the user, end this turn with just: Nothing new."
+    "This work is private, but the user reads every word you write in this chat. Write none while you work on it, also not "
+    "between two commands. Do not repeat an answer, and do not give a result early that the service will ask you for. If you have "
+    "nothing to ask or tell the user, your only words are this last line: Nothing new. The user does not see that line. For a report "
+    "the user asked for at a set time, always write a full sentence that names its subject instead, for example: No new offers today."
 )
 
 
@@ -57,8 +59,12 @@ async def lead_messages(h):
 
 
 def exact_ping(h, row):
-    assert json.loads(row["metadata"])["thread_id"] == h.thread
-    assert row["body"] == ensure_notice_marker(row["notice_id"], LEAD + "\n\n" + PRIVATE)
+    meta = json.loads(row["metadata"])
+    assert meta["thread_id"] == h.thread
+    source = meta["items"][-1]["source"] if meta["items"] else list(meta["remaining"].values())[-1]
+    source, key = {field: source[field] for field in SOURCE}, "status-" + row["notice_id"].split(":")[1][:16]
+    assert row["body"] == ensure_notice_marker(
+        row["notice_id"], f"{LEAD}\n\nTo save, use exactly this form:\n{form(h.thread, source, key)}\n\n{PRIVATE}")
 
 
 async def test_cutover_and_restart_use_one_unresolved_change(tmp_path):

@@ -143,21 +143,34 @@ def test_boot_not_ready_delivers_no_brief(monkeypatch: pytest.MonkeyPatch) -> No
     assert tmux.alive is False
 
 
-def test_claude_folder_trust_fails_once_without_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.02)
-    screen = (
+CLAUDE_QUESTIONS = {
+    "claude_folder_trust_required": (
         "Quick safety check: Is this a project you created or one you trust?\n"
         "/fixture/new-workspace\n❯ 1. Yes, I trust this folder\n  2. No, exit\n"
-        "Enter to confirm · Esc to cancel"
-    )
+        "Enter to confirm · Esc to cancel"),
+    "claude_permission_mode_required": (
+        "WARNING: Claude Code running in Bypass Permissions mode\n"
+        "In Bypass Permissions mode, Claude Code will not ask for your approval\n"
+        "before running potentially dangerous commands.\n"
+        "By proceeding, you accept all responsibility for actions taken while running\n"
+        "in Bypass Permissions mode.\nhttps://code.claude.com/docs/en/security\n"
+        "❯ No, exit\n  Yes, I accept\nEnter to confirm · Esc to cancel"),
+}
+
+
+@pytest.mark.parametrize("code", CLAUDE_QUESTIONS)
+def test_an_open_claude_question_fails_once_without_input(monkeypatch: pytest.MonkeyPatch, code) -> None:
+    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.02)
+    screen = CLAUDE_QUESTIONS[code]
     tmux = NeverReadyTmux(kill_stalls=0, screen=screen)
     error, outcome, readback = _run_failing_spawn(tmux, {
         "objective": "Exercise Claude folder trust readiness", "session_name": "trust-fixture",
         "request_id": "trust-request", "initial_prompt": "must not be submitted",
     }, provider="claude")
 
-    assert error.code == "claude_folder_trust_required", str(error)
-    assert readback["error_code"] == error.code
+    assert error.code == code, str(error)
+    assert "claude --dangerously-skip-permissions" in str(error) and "The second question" in str(error)
+    assert readback["error_code"] == error.code and str(error) in readback["error"]
     assert outcome["state"] == "failed" and outcome["readiness_timed_out"] == 0
     assert outcome["delivery_receipt"]["failure_code"] == error.code
     assert (tmux.new_sessions, tmux.captures, tmux.pastes, tmux.kill_attempts) == (1, 1, 0, 1)

@@ -59,7 +59,9 @@ VARIANTS = {
     },
     "live.reply": {
         "claude_folder_trust_required": ("fail", "Claude requires folder trust for this workspace before it can start.",
-                                         "Run claude once in your workspace folder and accept its trust question, before the first chat."),
+                                         "Run claude --dangerously-skip-permissions once in your workspace folder and accept both questions, before the first chat."),
+        "claude_permission_mode_required": ("fail", "Claude still asks whether agents may work without asking before each step.",
+                                            "Run claude --dangerously-skip-permissions once in your workspace folder and accept both questions, before the first chat."),
     },
     "web.reachable": {
         "challenge": ("warn", "The web host asks for sign-in, so web health and version are unverified.",

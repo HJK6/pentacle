@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-FOLDER_TRUST = "claude_folder_trust_required"
+CLAUDE_QUESTIONS = ("claude_folder_trust_required", "claude_permission_mode_required")
 
 
 def probe(snapshot):
@@ -26,8 +26,8 @@ def probe(snapshot):
         value = json.loads(result.stdout)
         if result.returncode == 0 and value == {"replied": True, "closed": True}:
             return "ok"
-        if result.returncode != 0 and isinstance(value, dict) and value.get("reason") == FOLDER_TRUST:
-            return FOLDER_TRUST
+        if result.returncode != 0 and isinstance(value, dict) and value.get("reason") in CLAUDE_QUESTIONS:
+            return value["reason"]
     except ValueError:
         pass
     return "fail"
@@ -43,7 +43,7 @@ def _main(provider):
     deadline = time.monotonic() + 120
     stream_id = None
     replied, closed = False, False
-    folder_trust = False
+    question = None
     request_id = "doctor-" + uuid.uuid4().hex
     try:
         catalog = asyncio.run(spawn_catalog_get_once(config, timeout=10))
@@ -60,18 +60,19 @@ def _main(provider):
                    "objective": "Pentacle functional health check"}
         payload.update(model=profile[0], effort=profile[1])
         response = asyncio.run(spawn_once(config, payload, timeout=min(50, max(1, deadline - time.monotonic()))))
-        folder_trust = provider == "claude" and response.get("type") == "spawn.error" and response.get("error_code") == FOLDER_TRUST
+        if provider == "claude" and response.get("type") == "spawn.error" and response.get("error_code") in CLAUDE_QUESTIONS:
+            question = response["error_code"]
         stream_id = response.get("stream_id") or (response.get("session") or {}).get("stream_id")
-        if not stream_id or folder_trust:
+        if not stream_id or question:
             return replied, closed
         while time.monotonic() < deadline:
             value = asyncio.run(inspect_stream_once(config, stream_id, event_tail=30,
                               timeout=min(10, max(0.1, deadline - time.monotonic()))))
             audit = value.get("close_audit") or {}
             reason = audit.get("reason")
-            folder_trust = (provider == "claude" and isinstance(reason, str)
-                            and (reason == FOLDER_TRUST or reason.startswith(FOLDER_TRUST + ": ")))
-            if folder_trust or (value.get("session") or {}).get("status") == "closed":
+            code = reason.split(":", 1)[0] if isinstance(reason, str) else None
+            question = code if provider == "claude" and code in CLAUDE_QUESTIONS else None
+            if question or (value.get("session") or {}).get("status") == "closed":
                 break
             for event in value.get("recent_events", []):
                 if event.get("kind") == "ASSIST_TEXT" and "PENTACLE_DOCTOR_OK" in str(event.get("text") or ""):
@@ -95,8 +96,8 @@ def _main(provider):
             except Exception:
                 closed = False
         result = {"replied": replied, "closed": closed}
-        if folder_trust:
-            result["reason"] = FOLDER_TRUST
+        if question:
+            result["reason"] = question
         print(json.dumps(result))
     return replied, closed
 

@@ -93,6 +93,38 @@ def test_picker_waits_for_ready_binds_once_and_never_sends_input(tmp_path, monke
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_the_same_choice_starts_after_the_person_answered_claude(tmp_path, monkeypatch):
+    class AskingPane(_TokenTmux):
+        screen = "Quick safety check: Is this a project you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit"
+
+        booting = 0
+
+        async def capture(self, name):
+            self.booting -= 1
+            return "" if self.booting >= 0 else self.screen
+
+    async def journey(h):
+        await prepare(h)
+        await enable(h)
+        pane = AskingPane()
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=pane, machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as (_, (_, phone)):
+            async with operator(h, phone) as client:
+                refused = await client.rpc(SPAWN, request_id="picker-3", **choice())
+                assert refused["error_code"] == "claude_folder_trust_required", refused
+                assert "claude --dangerously-skip-permissions" in refused["error"]
+                assert not (await client.rpc("thread_ledger.thread.list"))["threads"]
+                pane.screen, pane.booting = "❯\n⏵⏵ bypass permissions", 4
+                # The app keeps one request for one choice. Its record still holds the failure
+                # while the next agent boots.
+                started = await client.rpc(SPAWN, request_id="picker-3", **choice())
+                assert started["type"] == SPAWN + ".ok", started
+                assert await client.rpc(SPAWN, request_id="picker-3", **choice()) == started
+                assert len((await client.rpc("thread_ledger.thread.list"))["threads"]) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_picker_does_not_bind_starting_or_failed_agents(tmp_path, monkeypatch):
     async def journey(h):
         await prepare(h)

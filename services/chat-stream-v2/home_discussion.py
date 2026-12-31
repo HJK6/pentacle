@@ -13,6 +13,7 @@ import thread_organization as organization
 import thread_record
 import thread_registry
 import thread_tags as tags
+import thread_turns
 from store_assistant_binding import _seat_conn
 from store_lifecycle_authority import configured, effective
 
@@ -520,6 +521,7 @@ def _expose(conn, ledger, row, actor, generation):
     target = row["target"]
     host, _, name = target.partition(":")
     conn.execute("UPDATE sessions SET visibility='default' WHERE host=? AND session_name=?", (host, name))
+    thread_turns.release_staging(conn, target, row["birth"])
     token = row["send_key"].replace("home-input-", "home-chat-")
     session = dict(stream_id=target, session_generation=row["target_generation"])
     decision = json.loads(row["selection_json"])["home_decision"]

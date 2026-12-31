@@ -49,7 +49,7 @@ def test_existing_output_refuses_before_network_and_preserves_bytes(tmp_path):
     arguments.private_workspace.mkdir()
     existing = arguments.private_workspace / 'assistant.env'
     existing.write_bytes(b'owner config')
-    with pytest.raises(ValueError, match='outputs already exist'):
+    with pytest.raises(bootstrap.SetupError, match='Nothing was changed'):
         bootstrap.bootstrap(arguments)
     assert existing.read_bytes() == b'owner config'
 
@@ -80,30 +80,236 @@ def test_atomic_private_output_never_follows_or_replaces_symlink(tmp_path):
     assert fresh.read_text() == 'complete' and fresh.stat().st_mode & 0o777 == 0o600
 
 
-def test_ambiguous_remote_spawn_retains_intent_and_prevents_second_spawn(tmp_path, monkeypatch):
-    import tools.live_window
-    frames = []
-    class Operator:
-        snapshot = {'sessions': []}
-        def rpc(self, payload):
-            frames.append(payload)
-            if payload['type'] == 'assistant.binding':
-                return {'type': 'assistant.binding.ok', 'stream_id': '', 'generation': ''}
-            raise TimeoutError('synthetic connection loss after spawn transmission')
-    @contextmanager
-    def connection(*_):
-        yield Operator()
-    monkeypatch.setattr(tools.live_window, 'authenticated_operator_connection', connection)
+class Service:
+    """The daemon as the setup sees it. `steps` says how each start ends, `sessions` who runs."""
+
+    def __init__(self, monkeypatch, *steps, sessions=()):
+        import tools.live_window
+        self.steps, self.spawns, self.sessions, self.ready = list(steps), [], list(sessions), True
+        self.cut = self.busy = False
+        self.full, self.runs = {'opus': 'claude-opus-5-6'}, None
+        self.new_threads, self.unsaved = None, None
+
+        @contextmanager
+        def connection(*_):
+            # The list of the daemon holds open agents only and names no status.
+            self.snapshot = {'sessions': [{**s, 'status': None} for s in self.sessions if s['status'] == 'open']}
+            try:
+                yield self
+            finally:
+                self.busy = False  # The daemon gives a start up when its caller leaves.
+        monkeypatch.setattr(tools.live_window, 'authenticated_operator_connection', connection)
+        monkeypatch.setattr(bootstrap.time, 'sleep', lambda _: None)
+
+    def rpc(self, payload):
+        if self.cut:
+            raise ConnectionError('connection lost')
+        if self.busy:  # Until then the start holds every change to this agent, from any connection.
+            raise TimeoutError('timed out')
+        if payload['type'] == 'close':
+            seat, = [s for s in self.sessions if (s['host'], s['session_name']) == (payload['host'], payload['session_name'])]
+            if seat['role'] == 'assistant':
+                return {'type': 'close.error', 'error_code': 'close_protected'}
+            seat['status'] = 'closed'
+            return {'type': 'close.ok'}
+        if payload['type'] == 'role.set':
+            seat, = [s for s in self.sessions if (s['host'], s['session_name']) == (payload['host'], payload['session_name'])]
+            seat['role'] = payload['role']
+            return {'type': 'role.set.ok'}
+        if payload['type'] == 'assistant.binding':
+            return {'type': 'assistant.binding.ok', 'stream_id': '', 'generation': ''}
+        if payload['type'] == 'assistant.lifecycle':
+            return {'target': {'eligible': True, 'session_generation': 'generation'}}
+        if payload['type'] == 'thread_ledger.setting.set':
+            assert payload['name'] == 'thread.new_idea.planner' and payload['only_if_unset'] is True
+            assert payload['host'] == 'local'
+            if self.unsaved == 'refused':
+                return {'type': 'thread_ledger.setting.set.error', 'error_code': 'thread_setting_invalid'}
+            if self.unsaved == 'lost':
+                raise ConnectionError('connection lost')
+            self.new_threads = self.new_threads or payload['value']
+            return {'type': 'thread_ledger.setting.set.ok', 'name': payload['name'], 'value': self.new_threads}
+        if payload['type'] == 'inspect_stream':
+            return {'session': next((s for s in self.sessions if s['stream_id'] == payload['stream_id']), None)}
+        self.spawns.append(payload)
+        step = self.steps.pop(0) if self.steps else 'ok'
+        stream = 'local:' + payload['session_name']
+        if step not in ('ok', 'lost', 'cut'):
+            return {'type': 'spawn.error', 'error_code': step, 'error': 'server words'}
+        if not any(s['stream_id'] == stream for s in self.sessions):
+            self.sessions.append({'stream_id': stream, 'host': 'local', 'session_name': payload['session_name'],
+                'role': 'assistant', 'status': 'open', 'parent_stream_id': None, 'session_generation': 'generation',
+                'bootstrap_state': 'ready' if self.ready else 'starting', 'provider': payload['provider'],
+                'requested_model': self.full.get(payload['model'], payload['model']), 'requested_effort': payload['effort'],
+                'effective_model': self.runs or self.full.get(payload['model'], payload['model']),
+                'effective_effort': payload['effort']})
+        if step == 'cut':
+            self.cut = True
+            raise ConnectionError('connection lost')
+        if step == 'lost':
+            self.busy = True
+            raise TimeoutError('timed out in 8.7s')
+        return {'type': 'spawn.ok', 'stream_id': stream}
+
+
+@pytest.mark.parametrize('code', ('claude_folder_trust_required', 'claude_permission_mode_required'))
+def test_an_open_claude_question_is_explained_and_leaves_nothing_behind(tmp_path, monkeypatch, code):
+    service = Service(monkeypatch, code)
     arguments = args(tmp_path)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(bootstrap.SetupError) as refused:
         bootstrap.bootstrap(arguments)
-    intent = json.loads((arguments.private_workspace / 'assistant-bootstrap-intent.json').read_text())
-    assert intent['proposed_backend_stream_id'] == 'local:' + frames[-1]['session_name']
-    assert intent['idempotency_key'] == frames[-1]['idempotency_key']
-    assert frames[-1]['role'] == 'assistant' and frames[-1]['parent_stream_id'] is None
-    with pytest.raises(ValueError, match='outputs already exist'):
+    folder = shlex.quote(str(arguments.private_workspace))
+    assert f'cd {folder} && claude --dangerously-skip-permissions' in str(refused.value)
+    assert 'lets agents work without asking' in str(refused.value) and 'server words' not in str(refused.value)
+    assert list(arguments.private_workspace.iterdir()) == []
+    assert bootstrap.bootstrap(arguments)['bootstrap_state'] == 'ready'
+    assert len(service.sessions) == 1
+
+
+def test_a_missing_codex_sign_in_is_named_and_leaves_nothing_behind(tmp_path, monkeypatch):
+    service = Service(monkeypatch, 'codex_sign_in_required')
+    arguments = args(tmp_path)
+    with pytest.raises(bootstrap.SetupError, match='Codex is not signed in on this computer'):
         bootstrap.bootstrap(arguments)
-    assert len(frames) == 2
+    assert list(arguments.private_workspace.iterdir()) == []
+    assert bootstrap.bootstrap(arguments)['bootstrap_state'] == 'ready' and len(service.sessions) == 1
+
+
+@pytest.mark.parametrize('case', ['no answer', 'not ready'])
+def test_a_try_that_hangs_is_ended_so_that_the_next_one_starts_afresh(tmp_path, monkeypatch, case):
+    service = Service(monkeypatch, 'lost' if case == 'no answer' else 'ok')
+    service.sessions.append({'stream_id': 'other:seat', 'host': 'other', 'session_name': 'seat', 'role': 'assistant', 'status': 'open'})
+    service.ready = False
+    arguments = args(tmp_path)
+    arguments.timeout = .01
+    with pytest.raises(bootstrap.SetupError) as late:
+        bootstrap.bootstrap(arguments)
+    assert 'waits for an answer or is not signed in' in str(late.value) and 'same command again' in str(late.value)
+    assert [s['status'] for s in service.sessions] == ['open', 'closed'] and list(arguments.private_workspace.iterdir()) == []
+    service.ready = True
+    receipt = bootstrap.bootstrap(arguments)
+    assert receipt['backend_stream_id'] == service.sessions[2]['stream_id'] != service.sessions[1]['stream_id']
+    before = {path: path.read_bytes() for path in arguments.private_workspace.iterdir()}
+    with pytest.raises(bootstrap.SetupError, match='already set up'):
+        bootstrap.bootstrap(arguments)
+    assert {path: path.read_bytes() for path in arguments.private_workspace.iterdir()} == before and len(service.spawns) == 2
+
+
+def test_after_a_lost_connection_the_same_request_goes_on(tmp_path, monkeypatch):
+    service = Service(monkeypatch, 'cut')
+    arguments = args(tmp_path)
+    with pytest.raises(ConnectionError):
+        bootstrap.bootstrap(arguments)
+    service.cut = False
+    receipt = bootstrap.bootstrap(arguments)
+    assert service.spawns[0] == service.spawns[1] and len(service.sessions) == 1
+    assert receipt['backend_stream_id'] == service.sessions[0]['stream_id']
+
+
+def test_another_running_assistant_is_never_touched(tmp_path, monkeypatch):
+    service = Service(monkeypatch, sessions=[{'stream_id': 'local:healthy', 'host': 'local', 'session_name': 'healthy',
+                                              'role': 'assistant', 'status': 'open', 'bootstrap_state': 'ready'}])
+    arguments = args(tmp_path)
+    with pytest.raises(bootstrap.SetupError, match='local:healthy. Nothing was changed'):
+        bootstrap.bootstrap(arguments)
+    assert service.spawns == [] and list(arguments.private_workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize('left', ['open', 'closed'])
+def test_other_choices_end_the_own_unfinished_try_and_nothing_else(tmp_path, monkeypatch, left):
+    service = Service(monkeypatch, 'cut')
+    arguments = args(tmp_path)
+    with pytest.raises(ConnectionError):
+        bootstrap.bootstrap(arguments)
+    service.cut = False
+    service.sessions[0]['status'] = left
+    service.sessions.append({'stream_id': 'other:seat', 'host': 'other', 'session_name': 'seat', 'role': 'assistant', 'status': 'open'})
+    arguments.model = 'gpt-6-luna'
+    assert bootstrap.bootstrap(arguments)['effective_tuple']['model'] == 'gpt-6-luna'
+    assert [(s['stream_id'], s['status']) for s in service.sessions] == [(service.sessions[0]['stream_id'], 'closed'),
+        ('other:seat', 'open'), (service.sessions[2]['stream_id'], 'open')]
+    assert service.spawns[-1]['request_id'] != service.spawns[0]['request_id']
+
+
+def test_a_short_model_name_is_the_model_that_the_service_made_of_it(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model = 'claude', 'opus'
+    receipt = bootstrap.bootstrap(arguments)
+    assert receipt['effective_tuple']['model'] == 'claude-opus-5-6' and receipt['requested_tuple']['model'] == 'opus'
+    assert [s['status'] for s in service.sessions] == ['open']
+
+
+def test_another_model_than_asked_ends_the_try_and_names_both(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    service.runs = 'gpt-6-luna'
+    arguments = args(tmp_path)
+    with pytest.raises(bootstrap.SetupError, match='runs gpt-6-luna with medium effort instead of gpt-6-sol with medium effort'):
+        bootstrap.bootstrap(arguments)
+    assert [s['status'] for s in service.sessions] == ['closed'] and list(arguments.private_workspace.iterdir()) == []
+    arguments.model = 'gpt-6-luna'
+    assert bootstrap.bootstrap(arguments)['bootstrap_state'] == 'ready'
+
+
+@pytest.mark.parametrize('code,words', [('spawn_model_unsupported', 'does not know the model gpt-6-sol'),
+                                        ('spawn_model_retired', 'does not know the model gpt-6-sol'),
+                                        ('spawn_effort_unsupported', 'effort medium does not exist for gpt-6-sol'),
+                                        ('spawn_pair_unsupported', 'effort medium does not exist for gpt-6-sol')])
+def test_a_mistyped_model_or_effort_names_itself(tmp_path, monkeypatch, code, words):
+    Service(monkeypatch, code)
+    arguments = args(tmp_path)
+    with pytest.raises(bootstrap.SetupError, match=words) as refused:
+        bootstrap.bootstrap(arguments)
+    assert 'agent-orch models' in str(refused.value) and 'signed in' not in str(refused.value)
+    assert list(arguments.private_workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize('provider,model,choice', [('claude', 'opus', 'claude/claude-opus-5-6/medium'),
+                                                   ('codex', 'gpt-6-sol', 'codex/gpt-6-sol/medium')])
+def test_new_threads_start_with_the_model_of_the_new_assistant(tmp_path, monkeypatch, provider, model, choice):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model = provider, model
+    assert bootstrap.bootstrap(arguments)['new_threads'] == service.new_threads == choice
+
+
+def test_a_saved_choice_for_new_threads_stays(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    service.new_threads = 'claude/claude-fable-5-2/high'
+    assert bootstrap.bootstrap(args(tmp_path))['new_threads'] == service.new_threads == 'claude/claude-fable-5-2/high'
+
+
+@pytest.mark.parametrize('first', ['spawn_model_unsupported', 'codex_sign_in_required', 'other model', 'lost', 'cut'])
+def test_only_the_try_that_succeeds_chooses_for_new_threads(tmp_path, monkeypatch, first):
+    service = Service(monkeypatch, *(() if first == 'other model' else (first,)))
+    service.runs = 'gpt-6-astra' if first == 'other model' else None
+    arguments = args(tmp_path)
+    with pytest.raises((bootstrap.SetupError, ConnectionError)):
+        bootstrap.bootstrap(arguments)
+    assert service.new_threads is None
+    service.runs, service.cut, arguments.model = None, False, 'gpt-6-luna'
+    assert bootstrap.bootstrap(arguments)['new_threads'] == service.new_threads == 'codex/gpt-6-luna/medium'
+
+
+def test_a_finished_setup_never_chooses_again(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    bootstrap.bootstrap(arguments)
+    service.new_threads = None
+    with pytest.raises(bootstrap.SetupError, match='already set up'):
+        bootstrap.bootstrap(arguments)
+    assert service.new_threads is None
+
+
+@pytest.mark.parametrize('why', ['refused', 'lost'])
+def test_an_unsaved_choice_for_new_threads_never_undoes_the_setup(tmp_path, monkeypatch, capsys, why):
+    service = Service(monkeypatch)
+    service.unsaved = why
+    arguments = args(tmp_path)
+    receipt = bootstrap.bootstrap(arguments)
+    assert receipt['bootstrap_state'] == 'ready' and receipt['new_threads'] is None
+    assert (arguments.private_workspace / 'assistant-receipt.json').is_file() and service.sessions[0]['status'] == 'open'
+    assert 'setting set thread.new_idea.planner codex/gpt-6-sol/medium' in capsys.readouterr().err
 
 
 def test_configured_name_is_shell_data_not_a_command(tmp_path):
@@ -136,7 +342,8 @@ def test_backend_mismatch_refuses_activation_and_preserves_recovery_intent(tmp_p
         yield Operator()
     monkeypatch.setattr(tools.live_window, 'authenticated_operator_connection', connection)
     arguments = args(tmp_path)
-    with pytest.raises(RuntimeError, match='protected top-level tuple'):
+    words = 'high effort instead of gpt-6-sol with medium' if defect == 'effective_tuple' else 'protected top-level tuple'
+    with pytest.raises(RuntimeError, match=words):
         bootstrap.bootstrap(arguments)
     assert (arguments.private_workspace / 'assistant-bootstrap-intent.json').exists()
     assert not (arguments.private_workspace / 'assistant.env').exists()

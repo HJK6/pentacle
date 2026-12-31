@@ -409,3 +409,27 @@ def test_waking_worker_beyond_the_inventory_cap_starts_one_recheck():
         data.extend(await body(env))
     run(setup)
     run_inventory(check)
+
+
+@pytest.mark.asyncio
+async def test_a_question_store_that_is_still_starting_is_no_error(caplog):
+    from _shared.notifications_store import NotificationStoreError, NotificationStoreNotStarted
+    from work_lanes_projection import WorkLanesInventory
+
+    inventory = WorkLanesInventory.__new__(WorkLanesInventory)
+    async def fail():
+        raise error
+    inventory.open_questions = inventory.open_goal_questions = fail
+    for error, lines in ((NotificationStoreNotStarted("notification store not started"), 0), (NotificationStoreError("broken"), 2)):
+        caplog.clear()
+        assert await inventory.questions_by_spec() is None and await inventory.goal_questions() is None
+        assert len([r for r in caplog.records if r.levelname == "ERROR"]) == lines
+
+
+@pytest.mark.asyncio
+async def test_the_notification_reader_says_that_it_has_not_started(tmp_path):
+    import notify
+    from _shared.notifications_store import NotificationStoreNotStarted
+
+    with pytest.raises(NotificationStoreNotStarted):
+        await notify._StoreThread(str(tmp_path / "n.db")).call("anything")

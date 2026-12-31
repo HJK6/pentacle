@@ -1,6 +1,9 @@
 """A continuing Home request keeps its first answer. The service asks the same lead for the result once it is due."""
 from datetime import datetime, timezone
+import inspect
 import json
+from pathlib import Path
+import re
 import time
 from types import SimpleNamespace
 
@@ -10,7 +13,9 @@ import home_handover as handover
 import home_results
 import thread_remaining
 import thread_tags
+import thread_turns
 from outbound_notices import OutboundNoticeQueue
+from sessions import VerbError
 from test_home_handover import WORDS, pump
 from test_thread_direct import install_transcript, native_event
 from test_thread_home_route import SEAT_B, classify, history, journey_of, opened, pending, query, rpc, say, switch
@@ -93,6 +98,7 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
         question, = await questions(h)
         assert question["recipient_stream_id"] == SEAT_B and h.inputs_at(SEAT_B) == 2
         assert "Blue 🌊 is missing." in question["body"] and request not in question["body"]
+        assert "check" not in question["body"]
         now = time.time()
         await answer(h, "Next update in 60 minutes.", "later", now)
         await ask(h, monkeypatch, now + 1)
@@ -116,6 +122,84 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
         assert (await pending(h, row))["home_parts"][0]["state"] == "answered"
         assert "Private" not in json.dumps(await history(client, include_thread_origins=True))
         await rpc(h, "thread.finish", h.desk, thread_id=h.thread)
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_the_page_hides_the_same_three_sentences_that_the_service_gives():
+    """The service and the shared chat code each hold them. They must not drift apart."""
+    from launch import PRIVATE_WORK_INSTRUCTION
+    code = (Path(__file__).resolve().parents[3] / "pentacle-chat-core/src/services/privateTurns.ts").read_text(encoding="utf-8")
+    line, = re.findall(r"^const FIXED_LAST_LINE = /\^\(\?:(.+)\)\$/;$", code, re.M)
+    given = ("Next update in 60 minutes.", home_results.COMPLETE, "Nothing new.")
+    assert given[0] in inspect.getsource(home_results) and f"this last line: {given[2]}" in PRIVATE_WORK_INSTRUCTION
+    assert [next(i for i, words in enumerate(line.split("|")) if re.fullmatch(words, text.lower().rstrip("."))) for text in given] == [1, 2, 0]
+    assert len(line.split("|")) == 3
+    # The saved history leaves them out by the same sentences and the same notices.
+    assert line == thread_turns.LAST_LINE.pattern
+    kinds, = re.findall(r"^const PRIVATE_NOTICE = /\^\(\?:(.+)\)/;$", code, re.M)
+    assert f":(?:{kinds})" in thread_turns.PRIVATE_NOTICE.pattern
+
+
+async def checked(h, client, monkeypatch, *checks, state="open"):
+    """The result question of a thread with these checks, and the lines and key of the command in it."""
+    _, request = await deliver(h, client, monkeypatch)
+    await first(h)
+    source = dict(subject_kind="direct_message", subject_stream=SEAT_B, subject_id=request)
+    await rpc(h, "thread.update", h.lead, thread_id=h.thread, key="saved", changes=[
+        dict(kind="objective", text="Find the train", source=source),
+        *(dict(kind="check", check_id=name, text=text, state=state, source=source) for name, text in checks)])
+    await ask(h, monkeypatch)
+    question, = await questions(h)
+    key, body = "result-" + question["notice_id"].split(":")[1][:16], question["body"]
+    assert (f"thread update {h.thread} --key {key} --json <<'END'" in body) is (state == "open") and h.inputs_at(SEAT_B) == 2
+    assert ("<<'END'\n[]\nEND\n{" in body) is (state == "open")
+    return body, key, [json.loads(line) for line in body.splitlines() if line.startswith("{")]
+
+
+async def states(h):
+    return {check["check_id"]: check["state"] for check in
+            (await rpc(h, "thread.status", h.lead, thread_id=h.thread))["current"]["checks"]}
+
+
+@pytest.mark.parametrize("state", ["open", "met"])
+@pytest.mark.parametrize("others", [[], [("permission", "Obtain approval for the shipment")]])
+def test_the_command_of_the_question_ticks_only_what_the_lead_chooses(tmp_path, monkeypatch, state, others):
+    async def body(h, client):
+        names = ["result", *dict(others)]
+
+        async def save(key, changes):
+            await rpc(h, "thread.update", h.lead, thread_id=h.thread, key=key, changes=changes)
+        text, key, rows = await checked(h, client, monkeypatch, ("result", "Deliver the finished count"), *others, state=state)
+        assert ("tick the open checks" in text and "If it finishes none, skip" in text) is (state == "open")
+        assert [(row["check_id"], row["state"]) for row in rows] == [(name, "met") for name in names if state == "open"]
+        if state == "open":
+            # Copied as it stands the command saves nothing.
+            with pytest.raises(VerbError):
+                await save(key, [])
+            assert await states(h) == dict.fromkeys(names, "open")
+            # What was ticked while the question waited stays ticked, because the lead sends only its own lines.
+            await save("meanwhile", rows[1:]) if others else None
+            await save(key, rows[:1])
+        assert await states(h) == dict.fromkeys(names, "met")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("chosen", ["result", "permission"])
+def test_an_unfinished_check_stays_open(tmp_path, monkeypatch, chosen):
+    async def body(h, client):
+        _, key, rows = await checked(h, client, monkeypatch, ("result", "Deliver the finished count"),
+                                     ("permission", "Obtain approval for the shipment"))
+        await rpc(h, "thread.update", h.lead, thread_id=h.thread, key=key, changes=[r for r in rows if r["check_id"] == chosen])
+        assert await states(h) == {name: "met" if name == chosen else "open" for name in ("result", "permission")}
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_the_question_leaves_no_open_check_out_silently(tmp_path, monkeypatch):
+    async def body(h, client):
+        names = ["result", *(f"stand{n}" for n in range(5))]
+        text, _, rows = await checked(h, client, monkeypatch, *((name, name) for name in names))
+        assert [row["check_id"] for row in rows] == names[1:]
+        assert f"1 more is open. See all with agent-orch thread-ledger thread status {h.thread} --json" in text
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -198,7 +282,7 @@ UNCLEAR = {"repeated": " Started ", "empty": " ", "hours": "Next update in 1 hou
            "after": "Next update in 60 minutes. The helper is still reading.",
            "complete": "That was the complete result. The report has 42 pages.",
            "inside": "The page still says next update in 5 minutes, so I wait",
-           "nothing": "**Nothing new.**"}
+           "nothing": "**Nothing new.**", "nothing yet": "Nothing new yet\u2026"}
 
 
 @pytest.mark.parametrize("cause", ["mixed", *UNCLEAR, "lead", "take-back", "off", "access", "late", "silent"])
@@ -416,6 +500,13 @@ def test_a_new_planner_is_asked_in_its_own_chat(tmp_path, monkeypatch, durable, 
         assert [e["text"] for e in stream if e["kind"] == "USER"][0] == "Prepare an itinerary"
         page = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
         assert page["entries"] and "agent-orch" not in json.dumps([stream, page])
+        # The finished page has the first answer and the later result once each.
+        await rpc(h, "thread.finish", h.desk, thread_id=item["thread_id"])
+        for _ in range(2):
+            await ThreadLedgerFiling(h.ledger).tick()
+        page = await client.rpc("thread_ledger.timeline", thread=item["thread_id"], full=True)
+        assert sorted(row["text"] for row in page["entries"] if row["subject_kind"] in ("direct_reply", "publication")) == [
+            "Checking the dates", "The train leaves on Friday"]
     journey_of(tmp_path, monkeypatch, body)
 
 

@@ -143,6 +143,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      "thread.take-back", {"thread_id": "thread", "message_id": "key", "reason": "wrong_mark"}),
     (["thread", "open", "--title", "Led", "--lead", "host:agent", "--home-lane", "wl-example"], "thread.open",
      {"title": "Led", "lead": "host:agent", "home_lane": "wl-example"}),
+    (["thread", "reopen", "key", "--lead", "host_b:lead", "--home-lane", "wl-garden"], "thread.reopen",
+     {"thread_id": "key", "lead": "host_b:lead", "home_lane": "wl-garden"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []

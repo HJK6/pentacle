@@ -45,9 +45,14 @@ class LiveTest(unittest.TestCase):
         check = evaluate(facts, live=True)[-1]
         self.assertEqual(check["status"], "fail")
         self.assertIn("folder trust", check["finding"])
-        self.assertEqual(check["fix"], "Run claude once in your workspace folder and accept its trust question, before the first chat.")
+        self.assertEqual(check["fix"], "Run claude --dangerously-skip-permissions once in your workspace folder and accept both questions, before the first chat.")
 
     def test_spawn_trust_error_and_other_failures_are_fixed_outcomes(self):
+        for code in ("claude_folder_trust_required", "claude_permission_mode_required"):
+            with self.subTest(code):
+                self.question_is_a_fixed_outcome(code)
+
+    def question_is_a_fixed_outcome(self, code):
         from pentacle.doctor import CHECKS, evaluate
         from pentacle.live import probe
         config = types.ModuleType("agent_orch.config")
@@ -56,7 +61,7 @@ class LiveTest(unittest.TestCase):
         async def catalog(*args, **kwargs):
             return {"profiles": {"test_prompt": {"claude": ["test-model", "low"]}}}
         async def spawn(*args, **kwargs):
-            return {"type": "spawn.error", "error_code": "claude_folder_trust_required", "error": "SECRET_SEED"}
+            return {"type": "spawn.error", "error_code": code, "error": "SECRET_SEED"}
         async def unused(*args, **kwargs):
             self.fail("No session was admitted")
         client.spawn_catalog_get_once, client.spawn_once = catalog, spawn
@@ -67,7 +72,7 @@ class LiveTest(unittest.TestCase):
         self.assertNotIn("SECRET_SEED", output.getvalue())
         snapshot = types.SimpleNamespace(daemon_process=types.SimpleNamespace(option=lambda name: name == "--claude-bin"),
                                          python="python", root=Path("."), cli_environment=lambda: {})
-        for payload, expected in ((output.getvalue(), "claude_folder_trust_required"),
+        for payload, expected in ((output.getvalue(), code),
                                   ('{"reason":"SECRET_SEED"}', "fail")):
             with patch("pentacle.discovery.run", return_value=types.SimpleNamespace(returncode=1, stdout=payload)):
                 fact = probe(snapshot)

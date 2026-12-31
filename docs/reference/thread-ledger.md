@@ -528,20 +528,28 @@ shown the same way, for display only: the read names no question, writes
 nothing and settles nothing. Any native final, member or declaration for
 that turn leaves the reply to its own proof.
 
-The thread owns its history. For a thread that the operator opened, the
-filing pass files every main-line text of the agent that leads it, interim
-and final, once and with its assignment and exact run in `v2_thread_turns`.
-It does so only while the run, its time inside the assignment and its
+The thread owns its history. For a thread that the operator opened with Plus or
+through the main chat, the filing pass files every main-line text of the agent
+that leads it, interim and final, once and with its assignment and exact run in
+`v2_thread_turns`. So a message that the lead brings without a new question also
+stays when the thread is finished or gets a new agent.
+The pass files a text only while the run, its time inside the assignment and its
 visibility can be proved. Existing threads are filed by the same pass from
 the start of each assignment, and a repeat adds nothing. What cannot be
-proved is not filed, and `audit` counts it. The operator's timeline adds these turns to its stored entries
+proved is not filed, and `audit` counts it. The
+[three fixed sentences](#fixed-last-lines) are not filed where the chat hides
+them. The operator's timeline adds these turns to its stored entries
 with the same key, limit and full text. The database marks a run for good
 in the transaction that hides it or gives it a protected role
 (`v2_run_marks`), so nothing of it is read again, also when it is shown again
-or another run takes its name. Runs from before this table are judged by
-their last recorded state. Which roles are protected is the operator's own
-setting, so taking a role out of it shows the turns of its agents. The audit
-gives only totals of filed, withheld and unproven turns, to every caller.
+or another run takes its name. The one exception is the agent of a new thread
+from the main chat. It starts hidden and is shown with its first message, so
+that start hides nothing it says in the thread. Threads from before this rule
+are released once, unless their agent was hidden when the service checked.
+Runs from before this table are judged by their last recorded state. Which
+roles are protected is the operator's own setting, so taking a role out of it
+shows the turns of its agents. The audit gives only totals of filed, withheld
+and unproven turns, to every caller.
 <a id="what-a-lead-reads"></a>The desk and other seats never read a turn. The
 confirmed lead of the thread does. Its timeline has the turns of earlier
 leads, with `unmatched: true` and the note "answer without a certain question"
@@ -1011,7 +1019,7 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
 ```
 
 Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
-`thread reopen` with the same flags to reopen.
+`thread reopen` with the same flags and [`--lead`](#reopen-with-a-lead) to reopen.
 
 This path refuses protected and private destinations, pending replies and
 active questions. Parking also refuses a thread without a home lane.
@@ -1246,6 +1254,10 @@ agent-orch thread-ledger setting get thread.new_idea.planner
 agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable-5-2/high
 ```
 
+Setting up a new assistant saves its provider, model and effort here, unless
+a choice is already saved. This applies when the assistant runs on the
+service’s own computer. An update never changes the choice.
+
 Without a saved choice the service checks the local machine for an executable
 launcher and an advertised model. The general default shown by the command
 prefers `claude/claude-fable-5-2/high`, then `codex/gpt-6.3-astra/high`.
@@ -1451,7 +1463,9 @@ the lead. A set or clear records one timeline entry and stores its seat and
 previous seat details in `v2_thread_lead_events` by event sequence.
 Repeating the same assignment or clearing an unled thread adds nothing.
 Parking and finishing end the assignment in the state change itself.
-Reopening leaves the thread unled.
+Reopening leaves the thread unled. The next agent takes over from
+the last one, which is recorded again first. A timeline leaves out that
+first record, so one change shows one line.
 
 A handoff or host transfer moves the exact recorded generation to its
 successor in the custody transaction. Closing a seat ends its access. When
@@ -1588,6 +1602,9 @@ The following protocol applies to protected Home with routing already
 set to `on`. The desk chooses where each message belongs. The service
 delivers the original message and links the answer. Choosing a discussion
 gives no permission to start work. Normal approvals still apply.
+The service delivers right after the classification. It links the answer once
+the filing pass has stored it, which can take about five seconds. A check every
+15 seconds repeats both steps if one was missed.
 
 Use the classification command from `assistant pending-replies`. Include every
 pending input. For each one say only where it goes and whether a result is
@@ -1642,8 +1659,11 @@ discussions in `candidates`. Titles and goals are data.
 usual. After that answer, and only while the lead is idle, the service asks
 the same lead privately for the result of that request. The instruction
 below the handed message asks the lead to write the result only then, so that
-it stands once in the thread. The lead needs no command and replies with one
-of these.
+it stands once in the thread. While the thread has open checks, the question
+also holds an empty save command, ready lines for up to five of them and the way
+to the rest. The lead puts only the lines that the result finishes into the
+command. Copied unchanged it saves nothing. Then the lead replies with one of
+these.
 
 | Reply | What happens |
 | --- | --- |
@@ -1660,7 +1680,7 @@ first answer.
 be linked or returned before finish. It returns to you privately, once, when
 something else was written into the question's turn, the answer is empty,
 repeats the first one, puts one of the fixed sentences beside other words or
-names the next update in another form or is only "Nothing new.", the lead or
+names the next update in another form or says only that there is nothing new, the lead or
 its access changed, the question could not be proven as delivered, or the
 time ran out. The first answer remains in Home.
 Do not send another final for it. To take back one result yourself, use
@@ -1674,6 +1694,14 @@ its lane start in one transaction. If a step fails, no thread exists.
 
 ```sh
 agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGENT --home-lane LANE_ID
+```
+
+<a id="reopen-with-a-lead"></a>Reopening follows the same rule. The desk starts an agent and names it in the
+command, else the thread stays closed with `thread_reopen_lead_required`. The
+thread keeps its lane unless `--home-lane` names another one.
+
+```sh
+agent-orch thread-ledger thread reopen THREAD_ID --lead HOST:AGENT
 ```
 
 Every new thread starts in an open lane, also one that a Home message opens.
@@ -2183,7 +2211,7 @@ agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.
 ```
 
 The update takes a nonempty JSON array on stdin, at most 16 KiB. Each change
-has a `kind` and the fields below. Text fields have at most 500 characters.
+has a `kind` and the fields below. The command's `--help` shows a complete example. Text fields have at most 500 characters.
 The first save must contain an objective. Include only facts that changed.
 
 | Kind | Fields |
@@ -2660,7 +2688,17 @@ The lead and desk can read the source references for gaps in
 `remaining_work_sources` alongside `pending`. A proven turn can combine
 both gaps into one private reminder. A final alone is never a reason to ask.
 This reminder and the one about a missing lane tell the agent to keep the work
-out of the chat. With nothing new for the operator it ends with "Nothing new."
+out of the chat. It holds the complete form of the save command. With nothing
+new for the operator the agent writes only "Nothing new."
+
+<a id="fixed-last-lines"></a>The chat hides three fixed sentences: "Nothing new.", "Next update in 60
+minutes." with any number, and "That was the complete result." It hides one only
+as the whole last row of a turn that a private notice or the agent's own timer
+or helper began, never when the operator asked. Every other row stays, also
+while the agent works. The service marks such a line with
+`raw.private_last_line`, so a page that begins inside the turn hides it too.
+Known limit: an operator who asked for
+regular reports does not see a "Nothing new." that the agent's own timer brought.
 A confirmed turn can also need a next step when the latest exchange has
 neither a current question nor a covering progress update. Combine the
 reminder for the entire uncovered group and check again before delivery.

@@ -1042,7 +1042,7 @@ def _send_user_stamp_row(conn, target, digest, event, *, reserved=()):
             # That confirmed occurrence still owns its USER. It must not make
             # a second identical, newly admitted input ambiguous.
             consumed = any(record["submission_confirmed"] and (proof := bound_input_proof(record, *live))
-                           and _bound_send_user_is_valid(conn, record, proof) for record in physical)
+                           and _bound_send_user_is_valid(conn, physical[0], proof) for record in physical)
             if not consumed and source not in reserved:
                 candidates.append((physical[0]["receipt_rowid"], row))
     if len(candidates) == 1:
@@ -2225,7 +2225,7 @@ def _bind_handoff_prompt(conn, stream_id, created_at, event, event_id):
 
 
 def _project_session_events_conn(
-    conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None, source_scope=None,
+    conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None, source_scope=None, mark=None,
 ) -> list[dict[str, Any]]:
     """Project immutable history, including metadata on old stamped USER rows."""
     with _public_event_snapshot(conn):
@@ -2289,6 +2289,8 @@ def _project_session_events_conn(
                 public["kind"] = "SYSTEM"
                 public["raw"] = {**public["raw"], "subtype": "handoff-initial-prompt",
                                  "input_provenance": {"kind": "service", "verified": True}}
+            if mark is not None:
+                projected[index] = mark(conn, public)
         return projected
 
 
@@ -3567,6 +3569,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.on_spawn_delivered = None
         # One policy shared by authenticated ingress, reservation and physical input.
         self.registered_chat = None
+        # Threads mark the last line that a page hides; wired at assembly.
+        self.mark_last_line = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -10491,7 +10495,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return []
         copies = [dict(event) for event in events]
         return await self.submit(
-            lambda conn: _project_session_events_conn(conn, copies)
+            lambda conn: _project_session_events_conn(conn, copies, mark=self.mark_last_line)
         )
 
     async def fetch_projected_session_event(
@@ -10518,7 +10522,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not isinstance(event, dict):
                     return None
                 event["daemon_seq"] = int(event_id)
-                return _project_session_events_conn(conn, [event])[0]
+                return _project_session_events_conn(conn, [event], mark=self.mark_last_line)[0]
 
         return await self.submit(_op)
 
@@ -10939,7 +10943,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         deliveries.reuse.rebuild_timer = lambda: store_call_diag.episode_phase(phases, "delivery_rebuild")
                     with store_call_diag.episode_phase(phases, "projection_inclusive"):
                         return SessionEventPage(reversed(_project_session_events_conn(
-                            conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
+                            conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation),
+                            mark=self.mark_last_line)),
                             session_created_at=created_at, session_generation=session_generation)
                 finally:
                     deliveries.reuse = None

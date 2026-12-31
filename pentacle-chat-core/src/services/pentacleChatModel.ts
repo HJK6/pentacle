@@ -36,6 +36,7 @@ import {
   type PentacleInterpretedEvent,
 } from './pentacleEventInterpreter';
 import { isCursorNotice, isSystemEndOfTurnEvent, serverUserEchoMatchesAttachmentWrapper } from './pentacleStreamReducer';
+import { fixedLastLine, privateTurnRows } from './privateTurns';
 import {
   eventsForStream,
   pentacleEventContentVersion,
@@ -1786,8 +1787,10 @@ function buildSessionTranscriptRows(
     baseEvents,
   );
   const interpretedEvents = windowedBaseEvents.map((event) => getInterpreted(event, assistantLabel));
+  // The full view with tool rows keeps everything.
+  const privateRows = includeTools ? undefined : privateTurnRows(interpretedEvents);
   const filteredEvents = interpretedEvents.filter((item) => {
-    if (item.hidden) return false;
+    if (item.hidden || privateRows?.has(item)) return false;
     if (!includeTools && isToolActionRow(item)) return false;
     if (item.displayRule === 'system:handoff') return true;
     if (!includeSystem && item.tone === 'system' && !isAlwaysVisibleSystemRow(item)
@@ -2102,6 +2105,8 @@ function buildSessionTranscriptRows(
     // Belt-and-suspenders for the working->idle transition: keep applying the
     // tool-action filter (a tool-kind last_text must not leak when tools hidden).
     (includeTools || !isToolActionRow(fallbackInterpretation)) &&
+    // Before the history arrives nothing tells whether the user asked. The loaded turn shows the line if so.
+    (includeTools || String(fallbackKind || '').toUpperCase() === 'USER' || !fixedLastLine(fallbackText)) &&
     !fallbackAlreadyRendered,
   );
 

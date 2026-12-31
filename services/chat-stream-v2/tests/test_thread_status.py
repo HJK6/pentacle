@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -110,6 +111,21 @@ async def test_authored_facts_and_retry_through_cli(tmp_path):
         assert await command(h, "show", h.thread) == previous
         after = await h.store.submit(snapshot)
         assert after == before
+
+
+@pytest.mark.asyncio
+async def test_the_help_shows_a_form_that_the_service_accepts(tmp_path):
+    """Leads read the help first. In a trial it showed no form, so they guessed seven times and searched the source."""
+    from _shared.thread_update_form import example, form, mark
+
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        source = await input_source(h, "goal", "Count the apples")
+        assert (await status_cli(h, "update", "--key", "form", changes=example(source)))["changed"] == 4
+        await status_cli(h, "update", "--key", "mark", changes=[mark(await input_source(h, "thanks", "Thanks"))])
+        shown = subprocess.run([sys.executable, "-m", "agent_orch.cli", "thread-ledger", "thread", "update", "--help"],
+                               env={**os.environ, "COLUMNS": "80"}, capture_output=True, text=True, timeout=30)
+        assert shown.returncode == 0 and form() in shown.stdout
 
 
 async def update(h, key, changes, *, caller=None):

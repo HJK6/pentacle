@@ -3,6 +3,8 @@
 import argparse
 import json
 
+from _shared.thread_update_form import form
+
 VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
@@ -144,6 +146,9 @@ def register(subparsers, handler):
             command.add_argument("--expected-revision", help="Current revision from thread show")
             command.add_argument("--reason", help="Operator's cleanup reason")
             command.add_argument("--ruling-message-id", help="Original operator message authorizing desk cleanup")
+        if action == "reopen":
+            command.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread from now on")
+            command.add_argument("--home-lane", help="Another lane for the thread. Without it the thread stays in its lane")
         if action == "finish":
             command.add_argument("--operator-source", metavar="ID",
                                  help="As its lead: the operator's message telling you to close this thread and yourself")
@@ -178,6 +183,8 @@ def register(subparsers, handler):
             change.add_argument("--work-tags", required=True, type=json.loads,
                                 help="Complete JSON work_tags array from undo-preview with chosen thread IDs")
     update = verb(threads, "update", "Record changed status facts from a JSON array on stdin", "thread.update")
+    update.formatter_class = argparse.RawDescriptionHelpFormatter
+    update.epilog = form().replace("%", "%%")
     update.add_argument("thread_id")
     update.add_argument("--key", required=True, help="Reuse this key to retry the same batch")
     status = verb(threads, "status", "Read current status and paged change history", "thread.status")

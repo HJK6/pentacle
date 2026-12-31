@@ -414,8 +414,13 @@ def last_words(conn, ledger, identity, writer, key, message, members):
         if len(routes) > 1:
             linked["selector"] = freeze(conn, "saved", identity, held, source.stream, revisions, labels)["digest"]
     thread = conn.execute(registry.CURRENT + " AND t.thread_id=?", (ledger.composite_stream, identity)).fetchone()
-    stored = publish.record(conn, stream=source.stream, thread=thread, writer=writer, key=key, message=message,
-                            destination=source, **linked)
+    # A thread with its agent's Chat shows that Chat, so the words go there like every other post of the lead.
+    # An answer to messages of the thread's own record stays beside them.
+    place = publish.design_destination(conn, source.composite, identity)
+    if routes or place.stream == source.stream:
+        place = source
+    stored = publish.record(conn, stream=place.stream, thread=thread, writer=writer, key=key, message=message,
+                            destination=place, **linked)
     tags.apply_tag(conn, tags.publication_entry(conn, stored, event=stored["event"]), ("thread", identity), "add",
                    origin="publish", actor=writer["stream_id"], generation=writer["generation"], preserve_source=True)
     thread_native.credit(conn, identity, final=stored["event_id"],

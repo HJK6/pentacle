@@ -7,7 +7,7 @@ import time
 
 import pytest
 import spawnctl as spawnctl_mod
-from sessions import Sessions
+from sessions import Sessions, VerbError
 from main import assemble_sessions, attach_spawnctl_reactions
 from spawnctl import SpawnCtl
 from store import Store
@@ -138,3 +138,42 @@ def test_slow_capture_cannot_extend_native_proof_deadline(monkeypatch):
         result=await asyncio.wait_for(ctl._confirm_native_initial_prompt(HOST+':child',TEXT),.2)
         assert result.state=='pending'
     asyncio.run(run())
+
+
+def test_a_codex_that_is_not_signed_in_ends_the_start_at_once(monkeypatch):
+    """Nobody sees the hidden terminal, so the reason has to reach whoever asked for the start."""
+    monkeypatch.setattr(spawnctl_mod, 'NATIVE_TRUST_POLL_S', .01)
+    screen = ("  Welcome to Codex, OpenAI's command-line coding agent\n"
+              '  Sign in with ChatGPT to use Codex as part of your paid plan\n'
+              '  or connect an API key for usage-based billing\n'
+              '> 1. Sign in with ChatGPT\n  2. Sign in with Device Code\n  3. Provide your own API key')
+
+    async def run():
+        store = Store(':memory:')
+        store.start()
+        try:
+            class Tui(CodexTui):
+                closed = False
+                async def capture(self, name):
+                    return screen
+                async def kill_session(self, name):
+                    self.closed = True
+                    return await super().kill_session(name)
+            tmux = Tui()
+            class Proof:
+                async def wait_for_initial_user_event(self, sid, **kw):
+                    await asyncio.sleep(60)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux, submission_proof=Proof())
+            ctl._resolve_launch = _resolved_native_codex
+            with pytest.raises(VerbError) as refused:
+                await asyncio.wait_for(ctl.spawn({'provider': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'initial_prompt': TEXT,
+                    'session_name': 'out', 'request_id': 'out', 'objective': 'Start without a sign-in'}, HOST), 10)
+            reply = await ctl.await_spawn({'stream_id': HOST + ':out'})
+            return refused.value, reply, await store.list_sessions('open'), await store.reservations(include_expired=True), tmux.closed
+        finally:
+            store.stop()
+
+    error, reply, sessions, reservations, closed = asyncio.run(run())
+    assert error.code == reply['error_code'] == 'codex_sign_in_required'
+    assert 'Codex is not signed in' in str(error) and 'run: codex.' in str(error)
+    assert closed and sessions == [] and reservations == []

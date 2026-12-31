@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from time import time
 
 import pytest
@@ -794,6 +795,15 @@ async def test_expired_hold_restores_an_early_completion_before_the_hour(tmp_pat
         assert await look(h, monkeypatch, said + timedelta(minutes=21)) == ["done"]
 
 
+#: In a trial the desk closed two threads on these words. They are about the question.
+ANSWERS_ONLY = "one short answer from each of you please, then it's done"
+
+
+def test_the_public_rule_closes_nothing_on_words_about_a_question():
+    rules = (Path(__file__).resolve().parents[3] / "process/agents/assistant_conversation_baseline.md").read_text(encoding="utf-8")
+    assert "clearly asks to close the discussion, here or in its thread," in rules and ANSWERS_ONLY in rules.replace("’", "'")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("early", [False, True])
 async def test_a_fresh_answer_keeps_the_thread_open_for_its_own_hour(tmp_path, monkeypatch, early):
@@ -807,7 +817,9 @@ async def test_a_fresh_answer_keeps_the_thread_open_for_its_own_hour(tmp_path, m
         if early:
             await update(h, "early", [dict(kind="progress", source=source, outcome="Done", done=True)])
         assert await look(h, monkeypatch, at) == ["done"]
-        assert "less than an hour old, first keep it open until an hour after that answer" in (await asked(h, monkeypatch))[h.thread]
+        text = (await asked(h, monkeypatch))[h.thread]
+        assert "less than an hour old, first keep it open until an hour after that answer" in text
+        assert "only a clear request of the operator to close it, in the main chat or in the thread, ends it" in text and ANSWERS_ONLY in text
         until = at + QUIET
         await reviewed(h, h.desk, keep_open_until=tags.timestamp(until))
         assert not await look(h, monkeypatch, until - timedelta(seconds=1))

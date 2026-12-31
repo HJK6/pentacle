@@ -1,15 +1,20 @@
 """The thread owns its history: each text of the agent that led it is filed once, with its assignment and exact run.
 
 Filing decides eligibility while the evidence exists. A read only takes stored rows and can still withhold them."""
+from contextlib import closing
 from datetime import timedelta
 from itertools import islice
 import json
+import re
+import sqlite3
 
+from retention import RetentionError
 from store_work_lanes import _binding_streams_conn, _is_composite, _protected
 import thread_chat
 import thread_direct
 import thread_leads
 import thread_tags as tags
+import thread_turn_boundary as boundary
 
 PAGE = 500
 # Events of a run can be saved late. After this long without one its period is complete.
@@ -18,6 +23,12 @@ NEAR = timedelta(seconds=2)
 SPOKEN = """CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.kind')='ASSIST_TEXT'
     AND COALESCE(json_extract(event_json,'$.raw.is_sidechain'),0)=0
     AND trim(COALESCE(json_extract(event_json,'$.text'),''))<>'' END"""
+# The live Chat hides these last lines by the same rule (privateTurns.ts). A test compares both files.
+LAST_LINE = re.compile(r"nothing new|next update in [0-9]{1,5} minutes?|that was the complete result")
+PRIVATE_NOTICE = re.compile(r"\[pentacle-notice:(?:thread_status_reminder:|plus-lane-|plus-title-|home-question:)")
+TURN_START = f"""CASE WHEN json_valid(event_json) THEN {boundary.INPUT} OR {boundary.FINAL}
+    OR json_extract(event_json,'$.raw.subtype')='synthetic-user'
+    AND ltrim(json_extract(event_json,'$.text'),char(9,10,13,32)) GLOB '<task-notification>*' END"""
 
 
 def initialize(conn):
@@ -47,6 +58,27 @@ def initialize(conn):
     conn.execute(mark.format("", "FROM sessions WHERE"))
 
 
+def release_staging(conn, stream, birth, *, shown=True):
+    """A new thread's agent starts hidden and is shown with its first message. That start hides nothing it says there.
+
+    'staged' stays, so this happens once. Whoever hides the run later marks it again."""
+    conn.execute("INSERT OR IGNORE INTO v2_run_marks VALUES (?,?,'staged')", (stream, birth))
+    if shown:
+        conn.execute("DELETE FROM v2_run_marks WHERE stream_id=? AND birth=? AND mark='hidden'", (stream, birth))
+
+
+def _staged_before(conn):
+    """Agents shown with their thread before the start left its mark behind, and whether their last state was visible."""
+    found = []
+    for stream, birth in conn.execute("""SELECT target,birth FROM v2_home_discussions d WHERE thread_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM v2_run_marks WHERE stream_id=d.target AND birth=d.birth AND mark='hidden')
+            AND NOT EXISTS (SELECT 1 FROM v2_run_marks WHERE stream_id=d.target AND birth=d.birth AND mark='staged')
+            """).fetchall():
+        seat, _ = thread_chat.session_row(conn, stream)
+        found.append((stream, birth, bool(seat) and seat["created_at"] == birth and seat["visibility"] in ("default", "visible")))
+    return found
+
+
 def _vetoed(conn, stream, birth):
     """What the operator may not read from this run, whatever became of it or took its name later."""
     marks = {row[0] for row in conn.execute("SELECT mark FROM v2_run_marks WHERE stream_id=? AND birth=?", (stream, birth))}
@@ -68,13 +100,14 @@ def readable(conn, identity, stream, generation, birth, *, live_too=False):
 
 
 def _periods(conn, parent):
-    """Assignments of operator-opened threads that have no record yet."""
-    return [row for row in conn.execute("""SELECT e.sequence,e.thread_id,l.lead_stream_id,l.lead_generation
+    """Assignments that have no record yet, of threads that the operator opened with Plus or through the main chat."""
+    return [row[:4] for row in conn.execute("""SELECT e.sequence,e.thread_id,l.lead_stream_id,l.lead_generation,
+            EXISTS (SELECT 1 FROM v2_home_discussions d WHERE d.thread_id=e.thread_id) AS home
         FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence) JOIN v2_threads t USING(thread_id)
         WHERE t.stream_id=? AND e.operation='lead_set' AND l.lead_stream_id<>'' AND l.lead_generation<>''
           AND NOT EXISTS (SELECT 1 FROM v2_thread_turn_periods p WHERE p.assignment_sequence=e.sequence)
-          AND EXISTS (SELECT 1 FROM v2_thread_chats c WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*')
-        ORDER BY e.sequence""", (parent,)) if thread_chat.operator_opened(conn, row["thread_id"])]
+          AND (home OR EXISTS (SELECT 1 FROM v2_thread_chats c WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*'))
+        ORDER BY e.sequence""", (parent,)) if row["home"] or thread_chat.operator_opened(conn, row["thread_id"])]
 
 
 def _run(conn, period):
@@ -103,11 +136,46 @@ def _events(conn, period, birth, limit):
     """Saved texts after the cursor. The archive keeps the event ID, so a copy in both places is one event."""
     found = {}
     for table in ["main.session_event_tail", *filter(None, [tags.archived_event_table(conn)])]:
-        for row in conn.execute(f"""SELECT event_id,event_ts,event_json,session_created_at FROM {table} WHERE stream_id=?
+        for row in conn.execute(f"""SELECT event_id,event_ts,event_json,session_created_at,stream_id FROM {table} WHERE stream_id=?
                 AND session_created_at=? AND event_id>? AND {SPOKEN} ORDER BY event_id LIMIT ?""",
                 (period["stream_id"], birth, period["cursor"], limit)):
             found.setdefault(row["event_id"], row)
     return [found[key] for key in sorted(found)][:limit]
+
+
+def _fixed(text):
+    return LAST_LINE.fullmatch(" ".join(re.sub(r"[*_`>\"“”]", "", text).split()).rstrip(".!").lower())
+
+
+def _private_last_line(conn, row):
+    """The fixed last line of a turn that a private notice or the lead's own timer or helper began. Nobody asked for it."""
+    event = json.loads(row["event_json"])
+    if not _fixed(event["text"]) or not tags.is_turn_final(event):
+        return False
+    woken = False
+    with closing(boundary.events(conn, row["stream_id"], row["session_created_at"], TURN_START, PAGE,
+                                 through=row["event_id"] - 1)) as earlier:
+        for found in earlier:
+            start = json.loads(found["event_json"])
+            if start["kind"] in ("USER", "TELL"):
+                return start["kind"] == "USER" and PRIVATE_NOTICE.match(start.get("text") or "") is not None
+            if start["kind"] == "ASSIST_TEXT":
+                return woken
+            woken = True
+    return False
+
+
+def mark_private_line(conn, event):
+    """Tells every page which last line it hides. A page can begin inside the turn and then not see what began it."""
+    text = event.get("text")
+    if event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text):
+        return event
+    try:
+        if not (row := tags.bound_event(conn, event.get("daemon_seq"))) or not _private_last_line(conn, row):
+            return event
+    except (RetentionError, sqlite3.Error, ValueError):
+        return event  # The mark is only a hint. A lost archive must not stop the message.
+    return {**event, "raw": {**(event.get("raw") or {}), "private_last_line": True}}
 
 
 def _file(conn, period):
@@ -138,6 +206,8 @@ def _file(conn, period):
             continue
         if hidden:
             withheld += 1
+            continue
+        if _private_last_line(conn, event):
             continue
         words = " ".join(json.loads(event["event_json"])["text"].split())[:160]
         conn.execute("INSERT OR IGNORE INTO v2_thread_turns VALUES (?,?,?,?,?,?,?,?)", (
@@ -184,7 +254,11 @@ async def tick(ledger):
 
     def due(conn):
         return (_periods(conn, parent),
-                [period["assignment_sequence"] for period in _open(conn) if _due(conn, period)])
+                [period["assignment_sequence"] for period in _open(conn) if _due(conn, period)], _staged_before(conn))
+
+    def release(conn):
+        for stream, birth, shown in _staged_before(conn):
+            release_staging(conn, stream, birth, shown=shown)
 
     def register(conn):
         conn.executemany("""INSERT OR IGNORE INTO v2_thread_turn_periods(assignment_sequence,thread_id,stream_id,generation)
@@ -202,10 +276,12 @@ async def tick(ledger):
                 return step(conn, *args)
         return await ledger.write(operation, settle_on_cancel=True)
 
-    fresh, waiting = await ledger.store.read_feature(due)
+    fresh, waiting, staged = await ledger.store.read_feature(due)
+    if staged:
+        await write(release)
     if fresh:
         await write(register)
-        _, waiting = await ledger.store.read_feature(due)
+        _, waiting, _ = await ledger.store.read_feature(due)
     for sequence in waiting:
         # One page of one period at a time, so a long history never holds the writer.
         while await write(page, sequence):
@@ -234,7 +310,8 @@ class Turns:
         self.allowed = json.dumps(list(self.runs))
 
     def rows(self, limit, *, before=None, after_key=None, lead=None):
-        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn.
+        """One exact page in the timeline's own order and key. An ordinary filing of the same answer replaces its turn,
+        and so does a post, which the thread shows by itself.
 
         For a lead the page has only the turns of others and marks them as answers without a certain question."""
         allowed = self.allowed if lead is None else json.dumps([key for key, run in self.runs.items() if run != lead])
@@ -252,6 +329,7 @@ class Turns:
               AND NOT EXISTS (SELECT 1 FROM v2_thread_tags g WHERE g.subject_kind='direct_reply' AND g.target_kind='thread'
                 AND g.subject_stream=t.stream_id AND g.subject_id=CAST(t.event_id AS TEXT))
               AND NOT EXISTS (SELECT 1 FROM v2_thread_public_appends a WHERE a.reply_event_id=t.event_id)
+              AND NOT EXISTS (SELECT 1 FROM {tags.PUBLICATION_TABLE} p WHERE p.event_id=t.event_id)
             ORDER BY t.happened_at DESC,CAST(t.event_id AS TEXT),t.stream_id LIMIT ?""",
             (allowed, *params, limit))]
 

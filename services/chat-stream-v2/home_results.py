@@ -4,6 +4,7 @@ import json
 import re
 import time
 
+from _shared.thread_update_form import command
 import home_handover as handover
 import thread_filing as filing
 import thread_home_route as routes
@@ -11,6 +12,7 @@ import thread_native as native
 import thread_registry as registry
 import thread_remaining
 import thread_reply_duty as duty
+import thread_status as status
 import thread_subscription as subscriptions
 import thread_tags as tags
 import thread_turn_boundary as boundary
@@ -18,7 +20,7 @@ from thread_work_notice import RESULT
 
 UNAVAILABLE = "home_result_unavailable"
 LATER = re.compile(r"next update in ([0-9]{1,5}) minutes?")
-OTHER_FORM = re.compile(r"next update ?(?:in|at|:)|that was the complete result|^nothing new$")
+OTHER_FORM = re.compile(r"next update ?(?:in|at|:)|that was the complete result|^nothing new(?: yet| so far| for now| to report)?\W*$")
 MARKUP = re.compile(r"[*_`>\"“”]")
 COMPLETE = "That was the complete result."
 MINIMUM_MINUTES = 5
@@ -86,11 +88,24 @@ def _decision(conn, ledger, key, data, part, first, now):
     title = conn.execute(registry.CURRENT + " AND t.thread_id=?",
                          (ledger.composite_stream, part["thread_id"])).fetchone()["title"]
     subject = json.dumps(" ".join(request.split())[:200] or title, ensure_ascii=False)
+    records, _ = status._history(conn, part["thread_id"])
+    allowed = status.shown(conn, ledger, part["thread_id"], binding["stream_id"], records)
+    checks = [json.dumps({**{field: check[field] for field in ("kind", "check_id", "text")}, "state": "met",
+                          "source": {field: check["source"][field] for field in status.SOURCE_FIELDS}}, ensure_ascii=False)
+              for check in status._fold(records)[1].values() if check["state"] == "open" and check["sequence"] in allowed]
+    # The command starts empty. A wrong tick is worse than an open check, and a check sent back as open could undo a tick.
+    finish = ("\n\nBefore you reply, tick the open checks that this result finishes, and no others. If it finishes none, skip "
+              "this command. Put only their lines from below between the brackets, with commas, and run\n"
+              + command(part["thread_id"], [], "result-" + question.removeprefix(RESULT)[:16])
+              + "\n".join(checks[-5:]) if checks else "")
+    if more := len(checks[:-5]):
+        finish += (f"\n{more} more {'is' if more == 1 else 'are'} open. See all with agent-orch thread-ledger thread status "
+                   f"{part['thread_id']} --json")
     return question, (binding["stream_id"], binding["generation"]), (
         f"The result of this earlier request in your thread is due: {subject}. Finish your part and reply with its "
-        "result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "
+        f"result only. Do not repeat an action that is already done. The user has seen only your first answer. If that "
         f"already gave the whole result, reply only \"{COMPLETE}\" If you need more time, reply only \"Next update in 60 minutes.\" with the "
-        f"number of whole minutes you need, at least {MINIMUM_MINUTES}.")
+        f"number of whole minutes you need, at least {MINIMUM_MINUTES}.{finish}")
 
 
 def due_question(conn, ledger, key, question):

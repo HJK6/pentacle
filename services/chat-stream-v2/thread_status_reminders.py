@@ -5,6 +5,7 @@ import json
 import logging
 import time
 
+from _shared.thread_update_form import form
 from launch import PRIVATE_WORK_INSTRUCTION, THREAD_OUTCOME_INSTRUCTION
 from store_assistant_binding import _seat_conn
 import thread_discussion
@@ -454,9 +455,11 @@ def _claim(conn, ledger, identity, stream, generation, items, boundary, *, histo
                      (identity, "objective", notice_id))
     if objective and claimed.get("objective", notice_id) == notice_id:
         metadata["objective"] = True
-        message += ("\nThis thread has no saved objective yet. Save it and any open checks with\n"
-                    f"agent-orch thread-ledger thread update {identity} --key initial --json < changes.json")
-    message += "\n\n" + PRIVATE_WORK_INSTRUCTION
+        message += "\nThis thread has no saved objective yet. Save it and any open checks."
+    source = items[-1]["source"] if items else next(reversed(fresh.values()), None)
+    exact = {"source": {field: source[field] for field in status.SOURCE_FIELDS}} if source else {}
+    exact["key"] = "status-" + notice_id.removeprefix(KIND + ":")[:16]
+    message += f"\n\nTo save, use exactly this form:\n{form(identity, **exact)}\n\n{PRIVATE_WORK_INSTRUCTION}"
     body = ensure_notice_marker(notice_id, message)
     if existing:
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))

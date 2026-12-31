@@ -26,6 +26,7 @@ from store import FeatureReadTimeout, StoreReadBusy
 from store_work_lane_episodes import LaneEpisodeSink
 from _shared.lane_icons import resolve_icon
 from _shared.lane_hues import resolve_hue
+from _shared.notifications_store import NotificationStoreNotStarted
 from _shared.summary_prose import field_line
 from work_lane_worked import WorkedCache
 from _shared.work_goals import project_goals
@@ -1002,6 +1003,8 @@ class WorkLanesInventory:
             return None
         try:
             return await self.open_goal_questions()
+        except NotificationStoreNotStarted:  # The service is still starting. The next pass asks again.
+            return None
         except Exception:  # An unavailable question store defers every goal reminder.
             log.exception("work lanes goal question attribution unavailable")
             return None
@@ -1011,6 +1014,8 @@ class WorkLanesInventory:
             return None
         try:
             return await self.open_questions()
+        except NotificationStoreNotStarted:  # The service is still starting. The next pass asks again.
+            return None
         except Exception:  # noqa: BLE001 - an unavailable question source yields unknown
             log.exception("work lanes question attribution unavailable")
             return None

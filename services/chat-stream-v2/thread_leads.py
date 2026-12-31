@@ -70,7 +70,7 @@ def retained_lead(conn, thread_id):
 
 
 def last_lead(conn, thread_id):
-    """Who led a reopened thread until it was finished. None as soon as anybody was set or cleared since."""
+    """Who led a reopened thread until it was finished, when a new agent can follow it here."""
     row = conn.execute(f"""SELECT b.sequence FROM v2_thread_events b
         LEFT JOIN v2_thread_lifecycle_events d USING(sequence)
         WHERE b.thread_id=:thread AND b.operation='finished' AND b.sequence=(SELECT max(b.sequence) FROM v2_thread_events b
@@ -80,7 +80,13 @@ def last_lead(conn, thread_id):
     lead = row and conn.execute("""SELECT lead_stream_id,lead_generation FROM v2_thread_events e
         JOIN v2_thread_lead_events l USING(sequence) WHERE e.thread_id=? AND e.sequence<? ORDER BY e.sequence DESC LIMIT 1""",
         (thread_id, row[0])).fetchone()
-    return _binding(lead) if lead and lead["lead_stream_id"] else None
+    if not lead or not lead["lead_stream_id"]:
+        return None
+    lead = _binding(lead)
+    # An agent that went on to another thread, or handed its other work on, has its successor there and not here.
+    went_on = lead_thread_of(conn, lead["stream_id"]) is not None or conn.execute(
+        "SELECT 1 FROM v2_handoff_successors WHERE source_stream_id=? AND source_generation=?", tuple(lead.values())).fetchone()
+    return None if went_on else lead
 
 
 def terms(conn, thread_ids):
@@ -250,10 +256,12 @@ def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, acto
 
 
 def write_lead_return(conn, thread_id, lead, actor, actor_generation):
-    """The record that a change of agent starts from. This agent is gone and gets nothing, so it needs no right to lead."""
+    """The record that a change of agent starts from. This agent is gone and gets nothing, so it needs no right to lead.
+
+    It names itself as the one before, which no other record does, so a timeline shows only the change that follows."""
     from store_work_lanes import sync_accountable_staffing_conn
 
-    sequence = _write(conn, thread_id, "lead_set", lead["stream_id"], lead["generation"], None, actor, actor_generation)
+    sequence = _write(conn, thread_id, "lead_set", lead["stream_id"], lead["generation"], lead, actor, actor_generation)
     sync_accountable_staffing_conn(conn, thread_id, sequence, actor, actor_generation)
 
 

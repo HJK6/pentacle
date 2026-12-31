@@ -260,6 +260,39 @@ def test_local_codex_batch_delivers_while_archive_unavailable(tmp_path):
     _run(body)
 
 
+def test_a_fixed_last_line_is_delivered_while_archive_unavailable(tmp_path):
+    from ingest import _StreamIngest
+    from test_ingest import _codex_ingest, _codex_row
+
+    async def body(store):
+        seen = []
+
+        async def broadcast(frame):
+            seen.append(frame["event"]["text"])
+
+        path = tmp_path / "chat.jsonl"
+        records = [{"type": "session_meta", "payload": {"id": "native"}}]
+        for i, text in enumerate(("output 0", "Nothing new.")):
+            records.append({"type": "response_item",
+                            "payload": {"type": "message", "id": f"output-{i}", "role": "assistant",
+                                        "phase": "final_answer",
+                                        "content": [{"type": "output_text", "text": text}]}})
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123")
+        row = await _codex_row(store, path)
+        await assemble_retention(store, cfg()).run_pass()
+        pump = _codex_ingest(store, broadcast)
+        restore = _without(_archive_of(store), "foreign")
+        try:
+            assert await pump._ingest_stream(row, _StreamIngest(), 500) == 2
+        finally:
+            restore()
+        assert await pump._ingest_stream(row, _StreamIngest(), 500) == 0
+        assert seen == ["output 0", "Nothing new."]
+
+    _run(body)
+
+
 @pytest.mark.parametrize("attached", [False, True])
 def test_locked_archive_does_not_hold_writer_or_disable_receipt_lookup(caplog, attached):
     """Even a previously attached reader must respect the short archive timeout."""

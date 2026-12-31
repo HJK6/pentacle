@@ -66,7 +66,11 @@ import uuid
 from typing import Any, Awaitable, Callable, NamedTuple
 
 from boot_ready import (
-    CLAUDE_FOLDER_TRUST_REQUIRED,
+    CLAUDE_QUESTIONS,
+    CODEX_SIGN_IN_REQUIRED,
+    NEEDS_PERSON,
+    codex_sign_in_visible,
+    start_help,
     CODEX_RESET_BLOCKED,
     READY_PREDICATES,
     SUBMIT_PREDICATES,
@@ -1841,7 +1845,7 @@ class SpawnCtl:
                     observation[:] = [pane_text]
                 if provider == "claude":
                     readiness = claude_tui_readiness(pane_text)
-                    if readiness == CLAUDE_FOLDER_TRUST_REQUIRED:
+                    if readiness in CLAUDE_QUESTIONS:
                         return _outcome(False, reason=readiness)
                     if readiness == "ready":
                         return _outcome(True)
@@ -2094,11 +2098,18 @@ class SpawnCtl:
         host, name = self.sessions.split(stream_id)
         tmux = self._tmux_for(host)
 
+        signed_out = False
+
         async def recover_dialog():
             from boot_ready import codex_trust_dialog_visible
+            nonlocal signed_out
             while not proof.done():
                 try:
                     pane = await tmux.capture(name)
+                    if codex_sign_in_visible(pane):
+                        signed_out = True
+                        proof.cancel()
+                        return
                     if (not proof.done() and stream_id not in self._native_trust_entered
                             and not codex_reset_interstitial_visible(pane)
                             and codex_trust_dialog_visible(pane)):
@@ -2113,6 +2124,10 @@ class SpawnCtl:
         recovery = asyncio.create_task(recover_dialog())
         try:
             return await proof
+        except asyncio.CancelledError:
+            if not signed_out:
+                raise
+            return EventProof("pending", stream_id, 0, reason=CODEX_SIGN_IN_REQUIRED)
         finally:
             recovery.cancel()
             if not proof.done():
@@ -4277,11 +4292,10 @@ class SpawnCtl:
                 name, provider, tmux, absolute_deadline=release_deadline, observation=boot_observation,
             )
             if not outcome.ready:
-                if outcome.reason == CLAUDE_FOLDER_TRUST_REQUIRED:
-                    raise VerbError(
-                        CLAUDE_FOLDER_TRUST_REQUIRED,
-                        "Claude requires folder trust for this workspace before it can start",
-                    )
+                if outcome.reason in CLAUDE_QUESTIONS:
+                    machine = self._launch_machine(host, provider)
+                    folder = resume_cwd or msg.get("cwd") or (machine.codex_cwd if machine is not None else "")
+                    raise VerbError(outcome.reason, start_help(outcome.reason, host, str(folder)))
                 if await self._auth_context_marker_observed(host, name, provider):
                     raise VerbError(
                         AUTH_CONTEXT_FAILURE_MARKER.removesuffix(":"),
@@ -4326,6 +4340,8 @@ class SpawnCtl:
                 f"{host}:{name}", native_prompt_text, absolute_deadline=release_deadline,
             )
             if not observed.proven:
+                if observed.reason == CODEX_SIGN_IN_REQUIRED:
+                    raise VerbError(CODEX_SIGN_IN_REQUIRED, start_help(CODEX_SIGN_IN_REQUIRED, host, ""))
                 pane_capture = await tmux.capture(name)
                 if codex_reset_interstitial_visible(pane_capture):
                     raise VerbError(
@@ -6695,7 +6711,7 @@ class SpawnCtl:
                 **self._unknown_prompt_fields(outcome.get("delivery_receipt")),
             }
         error_code = str(outcome.get("reason") or "").split(":", 1)[0]
-        if error_code not in {"spawn_queue_timeout", "spawn_queue_evicted", CLAUDE_FOLDER_TRUST_REQUIRED}:
+        if error_code not in {"spawn_queue_timeout", "spawn_queue_evicted", *NEEDS_PERSON}:
             error_code = "spawn_failed"
         return {"type": "await_spawn.error", "ok": False, "error_code": error_code,
                 "error": outcome.get("reason") or "spawn failed", **base}

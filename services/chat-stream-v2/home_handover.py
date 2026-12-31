@@ -353,6 +353,16 @@ def outstanding(conn, stream, *, by_part=False):
     return [row[0] for row in rows]
 
 
+def answer_filed(conn, stream):
+    """Whether the next pass has an answer to bring back."""
+    return routes._installed(conn) and conn.execute("""SELECT 1 FROM v2_home_route_marks r
+        CROSS JOIN json_each(r.handover_json,'$.parts') p
+        CROSS JOIN v2_thread_native_members m ON m.stream=json_extract(p.value,'$.binding.stream_id')
+            AND m.request_id=json_extract(p.value,'$.request_id')
+        WHERE r.stream_id=? AND r.state='forwarding' AND json_extract(p.value,'$.state')='landed' LIMIT 1""",
+        (stream,)).fetchone() is not None
+
+
 def _return(conn, ledger, key, data):
     """One durable desk notice for the remaining parts, after all deliveries settle."""
     stream = ledger.composite_stream

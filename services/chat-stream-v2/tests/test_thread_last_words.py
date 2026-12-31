@@ -1,5 +1,6 @@
 """An agent that was told to close its thread and itself says its last words once, in the thread, and answers only what it names."""
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,7 +16,7 @@ from test_thread_direct import native_event
 from test_thread_evolution import decide
 from test_thread_finish import duties
 from test_thread_overlap import restart
-from test_thread_record import rpc
+from test_thread_record import OPERATOR, rpc
 from test_thread_registry import command, opened
 from test_thread_review import reviewed
 from test_thread_task import SEAT_A, case, close_both, published, waits
@@ -74,6 +75,44 @@ def test_only_the_named_message_is_answered_however_long_the_finish_waits(tmp_pa
             assert await c.links() == answered and await duties(c.h) == ["file", "message"]
             with pytest.raises(ValueError, match="thread_request_conflict"):
                 await close(c, members=named, final="Something else")
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_the_open_chat_of_the_thread_shows_the_words_at_once_and_the_main_chat_never(tmp_path, monkeypatch, busy):
+    async def body(c):
+        c.h.composite.thread_ledger = c.ledger
+        c.h.ledger.questions_path = str(tmp_path / "notify.db")
+        async with services(c.h, tmp_path) as (_, assets):
+            await rpc(c.h, "thread.post", lead(c), thread_id=c.tid, key="note", message="A note.")
+            await ask(c, "close")
+            monkeypatch.setattr(c.h.server, "broadcast", AsyncMock())
+            monkeypatch.setattr(c.h.composite, "broadcast", AsyncMock())
+            if busy:
+                await assets._review_lock.acquire()
+            try:
+                result = await close(c, members=[["direct_message", c.sid, "close"]])
+                assert result.get("wait_code") == ("thread_review_busy" if busy else None)
+                await close(c, members=[["direct_message", c.sid, "close"]])
+            finally:
+                if busy:
+                    assets._review_lock.release()
+            live, home = ([frame["event"] for frame, in (call.args for call in sender.broadcast.await_args_list)
+                           if frame["type"] == "chat.event"] for sender in (c.h.server, c.h.composite))
+            assert [(event["stream_id"], event["text"]) for event in live] == [
+                (c.sid, "I am closing. The report is still unanswered.")] and home == []
+            # A page that loads later finds them in the same place.
+            stored = await c.h.store.read_feature(lambda conn: [row[0] for row in conn.execute(
+                "SELECT stream_id FROM session_event_tail WHERE json_extract(event_json,'$.message_id') LIKE 'publication:thread-final:%'")])
+            assert stored == [c.sid]
+            # The finished thread also files what its agent said. A post stands there already.
+            if busy:
+                intent = await c.h.store.read_feature(lambda conn: lifecycle.waiting(conn, c.tid))
+                assert (await lifecycle.repeat(c.ledger, intent))["state"] == "finished"
+            for _ in range(2):
+                await c.filing.tick()
+            said = [row["opening_words"] for row in (await rpc(c.h, "timeline", OPERATOR, thread=c.tid, full=True))["entries"]]
+            assert [said.count(words) for words in ("I am closing. The report is still unanswered.", "A note.")] == [1, 1]
     journey(tmp_path, monkeypatch, body)
 
 

@@ -360,6 +360,10 @@ def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=
                 WHERE e.subject_kind='operator_message' AND r.stream_id=e.subject_stream
                 AND r.input_identity=e.subject_id AND r.rowid>?)""")
             params.append(limited)
+    # A reopened thread records its last agent before the next takes over (write_lead_return). That is no change.
+    where.append("""NOT (e.subject_kind='thread_event' AND e.detail='lead_set' AND EXISTS (SELECT 1 FROM v2_thread_lead_events
+        WHERE sequence=CAST(e.subject_id AS INTEGER) AND previous_stream_id=lead_stream_id
+          AND previous_generation=lead_generation))""")
     if subjects is not None:
         where.append("""(e.subject_kind,e.subject_stream,e.subject_id) IN (
             SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
@@ -933,20 +937,26 @@ def _list_marker(conn, action, identity):
 
 class ThreadLedger:
     def _open_with_lead(self, conn, opened, args, actor, generation):
-        """A desk's thread gets its lead and lane in the transaction that opens it."""
-        lead = args.get("lead")
+        """A thread that the desk opens, or opens again, gets its lead and lane in the same transaction."""
+        lead, again = args.get("lead"), "thread_id" in args
         if lead is None:
             if args.get("home_lane") is not None or thread_home_route.one_way(conn):
-                raise ValueError("thread_open_lead_required: hand the message over with places, which opens the thread "
+                raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent for it, then "
+                                 "reopen the thread with --lead and the agent's stream" if again else
+                                 "thread_open_lead_required: hand the message over with places, which opens the thread "
                                  "with its lead, or open it with --lead and --home-lane")
             return opened
-        identity, lane = opened["thread_id"], organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
+        identity, filed = opened["thread_id"], organization.filing(conn, opened["thread_id"])
+        # A thread that comes back stays in its lane unless the desk names another one.
+        lane = filed["home_lane"] if again and args.get("home_lane") is None else None
+        lane = lane or organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
                                         actor, generation, front_desk=front_desk_spec(self.composite))
         thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream))
-        if lane is not None:
-            organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1", expected_filing=0,
-                                                         home_lane=lane), actor, generation, role="desk")
+        if lane != filed["home_lane"]:
+            organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1",
+                                                         expected_filing=filed["sequence"], home_lane=lane),
+                                        actor, generation, role="desk")
         return thread_registry.request(conn, self.composite_stream, "thread.show", dict(thread_id=identity), actor, generation)
 
     def __init__(self, store=None, composite=None, server=None, *, shadow=None):
@@ -1013,6 +1023,11 @@ class ThreadLedger:
     async def proven_turn_ended(self, stream_id, generation, observed_start, observed_end):
         await thread_status_reminders.turn_ended(self, stream_id, generation, observed_start, observed_end)
         await message_summaries.turn_ended(self, stream_id, generation)
+
+    def wake_duties(self):
+        """The duty pass sends a classified message to its thread and brings the lead's filed answer back."""
+        if (rulings := getattr(self.server, "lane_rulings", None)) is not None:
+            rulings.wake()
 
     async def publish_duties(self):
         publish = getattr(self.composite, "publish_duties", None)
@@ -1496,6 +1511,12 @@ class ThreadLedger:
             raise ValueError(UNAUTHORIZED)
         return role, actor, generation
 
+    async def _show_live(self, stored):
+        """The registered Chat uses ordinary live and replay events. Open pages read a thread's own record again by themselves."""
+        if not stored["stream_id"].startswith("thread:"):
+            event, = await self.store.project_session_events([stored["event"]])
+            await self.server.broadcast({"type": "chat.event", "event": event})
+
     async def _finish(self, args, auth):
         """The desk or the operator finishes a thread, or its lead does when the operator told it to close both."""
         identity, own = args.get("thread_id"), "operator_source" in args
@@ -1560,7 +1581,9 @@ class ThreadLedger:
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
         for stored in said:
-            await thread_lead_publish.fanout(self.composite, stored)
+            # Also when the finish has to wait. The main chat does not get these words.
+            await self._show_live(stored)
+            await self.composite.refresh_activity()
         if "wait_code" in result:
             result["text"] = thread_registry.lifecycle.wait_words(result["wait_code"], result["retry_at"])
         else:
@@ -1831,6 +1854,8 @@ class ThreadLedger:
                 cleanup = None
                 if "ruling_message_id" in args:
                     cleanup = organization.desk_cleanup(conn, self, action, args, role, actor, generation)
+                reopened = "SELECT max(sequence) FROM v2_thread_events WHERE thread_id=? AND operation='reopened'"
+                before = conn.execute(reopened, (identity,)).fetchone()[0] if action == "thread.reopen" else None
                 result = thread_registry.request(conn, self.composite_stream, action, args, actor, generation,
                                                  desk_cleanup=cleanup is not None,
                                                  front_desk=desk,
@@ -1842,6 +1867,9 @@ class ThreadLedger:
                                                  questions_path=self.questions_path, report_error=report_error,
                                                  guard=lambda c, thread, filings=None: thread_review.guard_close(
                                                      c, self, thread, actor, filings=filings))
+                if (action == "thread.reopen" and role == "desk"
+                        and conn.execute(reopened, (identity,)).fetchone()[0] != before):
+                    result = self._open_with_lead(conn, result, args, actor, generation)
                 if action == "thread.lead.set" and role == "desk":
                     thread_chat.register_lead(conn, dict(result, stream_id=self.composite_stream))
                 if cleanup is not None:
@@ -1874,7 +1902,7 @@ class ThreadLedger:
                     thread_staffing.require_task(conn, identity, thread_staffing.LOSS)
                 if action in ("thread.lead.set", "thread.lead.clear") and lead != result.get("lead"):
                     thread_chat.file_replaced(conn, identity)
-                if action == "thread.open" and role != "desk" and (args.get("lead") or args.get("home_lane")):
+                if action in {"thread.open", "thread.reopen"} and role != "desk" and (args.get("lead") or args.get("home_lane")):
                     raise ValueError("thread_open_desk_only: only the desk opens a thread for a lead")
                 if action == "thread.open" and role == "desk" and previous_open is None:
                     thread_public_append.record_public_open(conn, self.composite_stream,
@@ -1987,6 +2015,12 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
+                local_host = getattr(self.server, "local_host", None)
+                if args.get("only_if_unset") is True:
+                    # Setup offers the assistant's own model. A saved choice stays, and threads start on this host only.
+                    current = tags.setting(conn, name)
+                    if args.get("host") != local_host or conn.execute("SELECT 1 FROM kv WHERE k=?", (name,)).fetchone():
+                        return {"name": name, "value": current, "text": f"{name} {current}"}
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
                                      *DESK_SETTINGS)
@@ -2013,7 +2047,7 @@ class ThreadLedger:
                 if name == tags.HOME_ROUTE:
                     thread_home_route.set_mode(conn, self, args, role, actor)
                 activating_review = name == tags.ROLLING and value == "on" and not thread_review_events.enabled(conn)
-                value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
+                value = tags.set_setting(conn, name, value, host=local_host)
                 if activating_review:
                     count = thread_review_events.activate(
                         conn, self, args.get("expected_review"), require_preview=role != "desk" or "expected_review" in args)
@@ -2270,11 +2304,8 @@ class ThreadLedger:
                     # A retry of a historical standalone post must not echo it again.
                     if action == "thread.reply" or not result["duplicate"] or thread_promises.requested(args):
                         await thread_lead_publish.fanout(self.composite, result)
-                elif (action == "thread.post" and not result["duplicate"]
-                      and not result["stream_id"].startswith("thread:")):
-                    # The registered Chat uses ordinary live and replay events.
-                    event, = await self.store.project_session_events([result["event"]])
-                    await self.server.broadcast({"type": "chat.event", "event": event})
+                elif action == "thread.post" and not result["duplicate"]:
+                    await self._show_live(result)
                 return thread_lead_publish.receipt(result)
             if action == "setting.set":
                 await thread_home_route.show_direct_replies(self)

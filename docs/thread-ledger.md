@@ -37,8 +37,9 @@ reply alone leaves these fields empty.
 
 **For the lead.** Run `agent-orch thread-ledger thread status THREAD_ID --json`.
 Find the request in `agent-orch thread-ledger timeline --thread THREAD_ID --full --json`.
-Put the objective and any open checks in `changes.json` using the
-[JSON format](reference/thread-ledger.md#thread-status-and-event-history).
+Put the objective and any open checks in `changes.json`. `agent-orch thread-ledger thread update --help`
+shows the complete form, and the [reference](reference/thread-ledger.md#thread-status-and-event-history)
+explains every field.
 For each source, copy only `subject_kind`, `subject_stream` and `subject_id`
 from the matching message. Save the first batch with
 `agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.json`.
@@ -98,6 +99,9 @@ If you’ve never written there, it starts when the chat opens or reopens.
 An agent’s updates don’t restart the hour. If its last answer is less
 than an hour old, your assistant waits until an hour after that answer.
 A timer alone can’t close the thread.
+
+To close a thread sooner, say so: “close this thread”. Words about a
+question, such as “one short answer, then it’s done”, leave it open.
 
 The check still waits for a reply delegated to another agent, a queued
 message, an open question, feedback that needs attention or an unclear
