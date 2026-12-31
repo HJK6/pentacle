@@ -1,12 +1,18 @@
 # Short advisor sessions
 
-The default remains a bound advisor seat. With `session_kinds` empty, existing
+An advisor is optional. A bound advisor normally handles rulings. With `session_kinds` empty, existing
 ruling behavior is unchanged. Each enabled action instead gets a fresh hidden
 advisor session using the configured provider, model, effort and account.
 
 ## Commands
 
-Any seat with a verified stream token can submit asynchronous advice:
+With no configured advisor and no stored trace of an earlier choice, ordinary
+starts and sends proceed directly. `assistant advise` reports that no advisor
+is set up. On upgrade, the service refuses old pending requests of these kinds
+and notifies their requesters. Only resubmit work still needed, with a new
+start key or message ID. Capacity overrides keep their holds.
+
+With an advisor, any seat with a verified stream token can request advice:
 
 ```sh
 agent-orch assistant advise --work-item spec_example__task --body-file /tmp/gate.txt --request-id gate-1

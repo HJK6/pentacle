@@ -1706,11 +1706,9 @@ against its staged delivery receipt. It marks the start and that turn’s exact
 closing line as private and leaves the line out of the saved replies. Without
 that proof both rows stay visible. Questions and results stay visible.
 
-Unless the advisor is disabled, other new starts by the desk wait for a ruling,
-also where nobody can give one. This one starts at once if the installation has
-no stored trace of an advisor. With one, or with an override of a limit, it does
-not. A start that is already held stays held when it is repeated word for word.
-It needs a new key.
+Like other starts, this proceeds without a ruling if no advisor was ever
+chosen. An override of a limit still needs its own authorization. See
+[advisor requests after an upgrade](../advisor_sessions.md#commands).
 
 ```sh
 agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID --role planner --objective "..." --initial-prompt "..."

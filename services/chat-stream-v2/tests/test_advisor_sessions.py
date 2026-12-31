@@ -227,6 +227,8 @@ def test_advice_waits_without_authority_and_cannot_be_released_disabled():
         server = None
         try:
             root, advisor, server, spawned = await _rulings_rig(store, authority="")
+            # The selected advisor has since been removed.
+            await store.put("assistant.authority.stream_id", "")
             rulings = server.lane_rulings
             requester = dict(actor_stream_id=ROOT, actor_generation=root["session_generation"])
             with pytest.raises(ValueError):

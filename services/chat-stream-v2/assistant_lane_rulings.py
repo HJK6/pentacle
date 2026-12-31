@@ -918,13 +918,6 @@ class AssistantLaneRulings:
         decision = auth.get("wip_decision")
         if decision and (not known or prior["state"] not in ("release_blocked", "approved", "done")):
             raise VerbError("wip_override_not_blocked", "Retry the approved WIP refusal with the original key.")
-        # Nobody could rule here. A start past a limit waits all the same. The mark repeats the
-        # advisor check under the reservation lock, where the origin is checked again too.
-        from account_runtime import pool_override_requested
-        if (not known and starts is not None and binding["state"] == "unconfigured" and not pool_override_requested(msg)
-                and await self.store.submit(advisor_never_chosen_conn) and await starts.reopens(msg)):
-            msg["_without_advisor"] = True
-            return None
         spawnctl = self.server.spawnctl
         spec_id = str(message.get("spec_id") or "")
         item = None
@@ -999,6 +992,8 @@ class AssistantLaneRulings:
             if _spawn_intent(request, prior) is None:
                 return {"type": "spawn.ruling_refused", "error_code": "assistant_ruling_intent_corrupt"}
         if request["state"] == "bypassed":
+            if request.get("without_advisor"):
+                msg["_without_advisor"] = True  # Recheck under the reservation lock.
             return None
         if request["state"] == "done" and request.get("outcome_json"):
             return {**json.loads(request["outcome_json"]), "ruling_request_id": request["ruling_request_id"],
@@ -1245,6 +1240,14 @@ class AssistantLaneRulings:
                 "ruling_request_id": request["ruling_request_id"], "state": request["state"],
                 "lane_id": lane_id}
 
+    @staticmethod
+    def _without_advisor_conn(conn, binding, action, intent):
+        """Only ordinary commissions on an installation with no advisor history."""
+        from account_runtime import pool_override_requested
+        return (binding["state"] == "unconfigured" and action in {"spawn", "send", "advice"}
+                and not (action == "spawn" and pool_override_requested(intent))
+                and advisor_never_chosen_conn(conn))
+
     async def _create(
         self, *, action: str, key: str, intent: dict[str, Any], requester: str,
         requester_generation: str, binding: dict[str, Any], target: str,
@@ -1260,6 +1263,10 @@ class AssistantLaneRulings:
         now = time.time()
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with conn:
+                without_advisor = self._without_advisor_conn(conn, binding, action, intent)
+                if without_advisor and action == "advice":
+                    from sessions import VerbError
+                    raise VerbError("assistant_authority_unconfigured", "No advisor is set up.")
                 existing = effective_ruling(conn, conn.execute(
                     "SELECT * FROM v2_assistant_lane_rulings WHERE request_key=?", (key,)
                 ).fetchone())
@@ -1269,6 +1276,8 @@ class AssistantLaneRulings:
                             or existing["requester_generation"] != requester_generation):
                         raise ValueError("assistant_ruling_intent_changed" if covered else "assistant_ruling_request_key_conflict")
                     return existing
+                if without_advisor:
+                    return {"state": "bypassed", "without_advisor": True}
                 if action == "question":
                     prior_link = ""
                 elif not linked_from:
@@ -1362,7 +1371,7 @@ class AssistantLaneRulings:
             if covered and binding["state"] in {"unconfigured", "same_primary"}:
                 binding = {**binding, "stream_id": "", "generation": ""}
             request = await self.store.submit(op)
-            if request["ruling_request_id"] == request_id:
+            if request.get("ruling_request_id") == request_id:
                 self._wake.set()
             request["_binding_state"] = binding["state"]
             return request
@@ -1568,6 +1577,18 @@ class AssistantLaneRulings:
                 "state": latest["state"], "duplicate": bool(request.get("duplicate")),
                 "outcome": json.loads(latest["outcome_json"]) if latest.get("outcome_json") else None}
 
+    @staticmethod
+    def _result_body(request):
+        rid = request["ruling_request_id"]
+        return "[Assistant lane ruling] " + _canonical({
+                "ruling_request_id": rid, "action": request["action"],
+                "target": request["target_stream_id"], "ruling": request["ruling"],
+                "state": request["state"], "reason": request["reason"],
+                "conditions": request["conditions"],
+                "outcome": _compact_outcome(json.loads(request["outcome_json"])) if request.get("outcome_json") else None,
+                "detail_ref": {"table": "v2_assistant_lane_rulings", "ruling_request_id": rid},
+            })
+
     async def _result_notice(self, request: dict[str, Any]) -> None:
         composite = getattr(self.server, "assistant_composite", None)
         digest = getattr(composite, "front_desk_digest", None)
@@ -1576,14 +1597,7 @@ class AssistantLaneRulings:
                 and not request.get("conditions")):
             return
         rid = request["ruling_request_id"]
-        body = "[Assistant lane ruling] " + _canonical({
-                "ruling_request_id": rid, "action": request["action"],
-                "target": request["target_stream_id"], "ruling": request["ruling"],
-                "state": request["state"], "reason": request["reason"],
-                "conditions": request["conditions"],
-                "outcome": _compact_outcome(json.loads(request["outcome_json"])) if request.get("outcome_json") else None,
-                "detail_ref": {"table": "v2_assistant_lane_rulings", "ruling_request_id": rid},
-            })
+        body = self._result_body(request)
         notice_id = "assistant-lane-ruling-result:" + rid
         if request["action"] in {"spawn", "session_close"} and request.get("ruling") == "approve":
             previous = await self.store.submit(lambda conn: conn.execute(
@@ -2158,6 +2172,31 @@ class AssistantLaneRulings:
                     await report_broadcast_failure(self.server.broadcast, [event], "unanswered")
                     raise
 
+    def _retire_orphan_conn(self, conn, row):
+        """Never execute work held before upgrade. Record the refusal and tell its requester together."""
+        binding = self.binding_conn(conn)
+        if binding["source"] == "none":
+            return False  # No current desk from which to establish the installation's policy.
+        intent = _spawn_intent(row) if row["action"] == "spawn" else {}
+        if intent is None or not self._without_advisor_conn(conn, binding, row["action"], intent):
+            return False
+        rid = row["ruling_request_id"]
+        reason = ("No advisor is set up." if row["action"] == "advice" else
+                  "No advisor is set up. If the work is still needed, submit it with a new key.")
+        with conn:
+            changed = conn.execute("UPDATE v2_assistant_lane_rulings SET state='release_blocked',reason=? "
+                                   "WHERE ruling_request_id=? AND state='pending' AND authority_stream_id=''",
+                                   (reason, rid)).rowcount
+            if changed:
+                stream, generation = row["requester_stream_id"], row["requester_generation"]
+                self._audit_conn(conn, rid, "release", stream, generation, "release_blocked")
+                notice = "assistant-lane-ruling-result:" + rid
+                coalesce_notice_conn(conn, dict(notice_id=notice, dedupe_key=notice, tell_id=notice,
+                    kind="assistant_lane_ruling_result", recipient_stream_id=stream, source_stream_id="",
+                    body=self._result_body({**row, "state": "release_blocked", "reason": reason}),
+                    episode_id=None, created_at=None, metadata={"authority_generation": generation}))
+        return True
+
     async def tick(self, *, periodic: bool = False) -> bool:
         advisor_pending = False
         try:
@@ -2189,6 +2228,9 @@ class AssistantLaneRulings:
         for row in rows:
             if row["state"] == "pending":
                 if row.get("covered"):
+                    if not row["authority_stream_id"] and await self.store.submit(
+                            lambda conn: self._retire_orphan_conn(conn, row)):
+                        continue
                     await self._enqueue_notice(row)
                     if row["deadline"] <= now:
                         rid = row["ruling_request_id"]

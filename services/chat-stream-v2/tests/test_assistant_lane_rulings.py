@@ -1,4 +1,4 @@
-"""Assistant lane admission requires an independent authority request."""
+"""Assistant lane admission and independent authority requests."""
 
 import asyncio
 import json
@@ -1756,6 +1756,38 @@ def test_same_key_identical_digest_reuses_row_and_changed_digest_is_refused(tmp_
     asyncio.run(go())
 
 
+@pytest.mark.asyncio
+async def test_upgrade_retires_orphans_without_launching_or_answering():
+    store = Store(":memory:")
+    store.start()
+    try:
+        root, _, server, spawned = await _rulings_rig(store, authority="")
+        rules = server.lane_rulings
+        await store.put("assistant.authority.stream_id", "")
+        start = _spawn_msg(root, "old")
+        held = await server._on_spawn(start)
+        advice = dict(work_item="none", body="Check this", request_id="old")
+        actor = dict(actor_stream_id=ROOT, actor_generation=root["session_generation"])
+        asked = await rules.advise(advice, **actor)
+        # Recreate the previous service's two pending requests on a fresh installation.
+        def unconfigured(conn):
+            with conn:
+                conn.execute("DELETE FROM kv WHERE k='assistant.authority.stream_id'")
+        await store.submit(unconfigured)
+        await rules.tick()
+        for request in (held, asked):
+            row = await rules._fetch(request["ruling_request_id"])
+            assert row["state"] == "release_blocked" and not row["ruling"] and not row["answer"]
+        assert (await server._on_spawn(start))["type"] == "spawn.ruling_refused"
+        assert not spawned.calls
+        with pytest.raises(VerbError, match="No advisor"):
+            await rules.advise(advice, **actor)
+        assert (await server._on_spawn(_spawn_msg(root, "new")))["type"] == "spawn.ok"
+        assert len(spawned.calls) == 1
+    finally:
+        store.stop()
+
+
 def test_covered_request_holds_when_authority_unavailable_or_unconfigured():
     async def go():
         for state in ("unavailable", "unconfigured", "same_primary"):
@@ -1765,6 +1797,8 @@ def test_covered_request_holds_when_authority_unavailable_or_unconfigured():
                     store, advisor_pane="pane_dead" if state == "unavailable" else "pane_alive",
                     authority=None if state == "unconfigured" else (ROOT if state == "same_primary" else ADVISOR),
                     spawnctl=LinkCheckingSpawn())
+                if state == "unconfigured":  # An advisor was chosen once and taken back.
+                    await store.put("assistant.authority.stream_id", "")
                 reply = await server._on_spawn({**_spawn_msg(root, f"held-{state}"),
                                                 "spec_id": "spec_demo__linked"})
                 row = await server.lane_rulings._fetch(reply["ruling_request_id"])

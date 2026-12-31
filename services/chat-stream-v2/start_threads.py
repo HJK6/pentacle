@@ -118,18 +118,6 @@ class StartThreads:
         elif _work(msg) and (binding is None or not _started(binding)):
             raise origin_error()
 
-    async def reopens(self, msg):
-        """Whether this start brings back a closed thread that the operator asked for in Home."""
-        key, thread = msg.get("home_message_id"), msg.get("thread_id")
-        if not isinstance(key, str) or not isinstance(thread, str):
-            return False
-        try:
-            return await self.ledger.store.read_feature(
-                lambda conn: tags.setting(conn, tags.HOME_ROUTE) == "on"
-                and asked_back(conn, self.ledger.composite_stream, key, thread), slow=True)
-        except (FeatureReadTimeout, sqlite3.Error, OSError) as error:
-            raise VerbError("thread_ledger_unavailable", "The thread could not be checked. Retry.", retryable=True) from error
-
     def check_claim(self, conn, msg, binding):
         """Under the reservation lock, before capacity exemptions or any pane."""
         auth = msg.get("_auth_context") or {}

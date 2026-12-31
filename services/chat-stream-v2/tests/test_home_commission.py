@@ -195,16 +195,92 @@ CHOSEN = {"lost": KV % ("authority.stream_id", "fixture:advisor"), "taken back":
           "seen lost": KV % ("authority.loss_notice", '{"epoch":2,"open":true,"state":"unconfigured"}')}
 
 
+async def desk_command(h, tmp_path, *args, actor=None):
+    import asyncio
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    from test_assistant_composite_addressing import SEAT_A
+    from test_send_semantics import HOST as SERVICE_HOST
+    actor = actor or SEAT_A
+    services = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PENTACLE_", "AGENT_ORCH_"))}
+    env.update(PYTHONPATH=os.pathsep.join(map(str, (services / "agent-orch", services))), AGENT_ORCH_HOST_ID=SERVICE_HOST,
+               HOME=str(tmp_path),
+               AGENT_ORCH_WS_URL=f"ws://127.0.0.1:{h.server.port}", AGENT_ORCH_STREAM_ID=actor,
+               AGENT_ORCH_STREAM_TOKEN="fixture-" + actor, AGENT_ORCH_TOKEN="",
+               AGENT_ORCH_RUNTIME_DIR=str(tmp_path / "cli"))
+    done = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "agent_orch.cli", *args],
+                                   env=env, capture_output=True, text=True, timeout=60)
+    assert done.stdout, done.stderr
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+@pytest.mark.parametrize("action", ["advice", "send", "chosen", "previous", "legacy"])
+def test_optional_advisor_over_socket(tmp_path, monkeypatch, action):
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B
+    from test_assistant_home_protection import seat
+    from test_thread_home_route import query
+
+    async def body(h, client):
+        rules = h.server.lane_rulings
+        async with seat(h, SEAT_A):
+            if action == "advice":
+                question = tmp_path / "request"
+                question.write_text("Double check the plan")
+                result = await desk_command(h, tmp_path, "assistant", "advise", "--work-item", "none",
+                                            "--body-file", str(question))
+                assert result.get("error_code") == "assistant_authority_unconfigured", result
+                assert "No advisor" in result["error"]
+                assert not await query(h, "SELECT 1 FROM v2_assistant_lane_rulings")
+                return
+
+            target = "localhost:assigned"
+            await h.sessions.open("localhost", "assigned", provider="claude", assigned_spec_id="spec_demo__linked")
+            if action == "chosen":
+                await h.store.put("assistant.authority.stream_id", SEAT_B)
+            if action in ("previous", "legacy"):
+                await h.store.put("assistant.authority.stream_id", "")
+            result = await desk_command(h, tmp_path, "send", target, "571", "Check the plan")
+            if action == "send":
+                assert result.get("delivery") == "landed", result
+                assert h.inputs_at(target) == 1
+                assert not await query(h, "SELECT 1 FROM v2_assistant_lane_rulings")
+                return
+
+            assert result.get("reason") == "pending_ruling" and not h.inputs_at(target), result
+            rid = result["ruling_request_id"]
+            if action == "legacy":
+                # Old unconfigured installs left these same blank-authority holds behind.
+                await change(h.store, "DELETE FROM kv WHERE k='assistant.authority.stream_id'")
+                await rules.tick()
+                await rules.tick()
+                held = await rules._fetch(rid)
+                assert held["state"] == "release_blocked" and "new" in held["reason"], held
+                assert not h.inputs_at(target)
+                assert len(await query(h, "SELECT 1 FROM v2_outbound_notices WHERE notice_id=?",
+                                       "assistant-lane-ruling-result:" + rid)) == 1
+                retry = await desk_command(h, tmp_path, "send", target, "572", "Check the plan")
+                assert retry.get("delivery") == "landed" and h.inputs_at(target) == 1
+                return
+
+            await rules.tick()
+            assert (await rules._fetch(rid))["state"] == "pending"
+            if action == "chosen":
+                async with seat(h, SEAT_B):
+                    result = await desk_command(h, tmp_path, "assistant", "ruling", "--ruling-request-id", rid,
+                                                "--request-id", "release", "--ruling", "approve", actor=SEAT_B)
+                    assert result.get("state") == "done" and h.inputs_at(target) == 1, result
+    journey_of(tmp_path, monkeypatch, body)
+
+
 @pytest.mark.usefixtures("virtual_submission_clock")
 def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatch):
-    """The documented commands over the socket. Any trace of an earlier advisor keeps the hold."""
+    """Regression for the old reopening-only exception. Every ordinary start now proceeds."""
     async def body(h, client):
-        import asyncio
-        import json
-        import os
-        from pathlib import Path
-        import subprocess
-        import sys
         from assistant_lane_rulings import AssistantLaneRulings
         from commissioner_capacity import CommissionerCapacity
         from home_handover import drain
@@ -212,7 +288,6 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
         from test_assistant_composite_addressing import SEAT_A, SEAT_B
         from test_assistant_home_protection import seat as connected
         from test_one_way_threads import LANE, lanes
-        from test_send_semantics import HOST as SERVICE_HOST
         from test_spawn_idempotency_key_honoring import _TokenTmux, _native_machine
         from test_thread_direct import install_transcript
         from test_thread_home_route import query, rpc
@@ -222,7 +297,7 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
             async def capture(self, name):
                 return "❯\n⏵⏵ bypass permissions"
 
-        pane, services = NativePane(), Path(__file__).resolve().parents[2]
+        pane = NativePane()
         ctl = SpawnCtl(h.store, h.sessions, tmux=pane, machine=_native_machine(tmp_path))
         ctl.start_threads = StartThreads(h.ledger)
         ctl.commissioner_claim = CommissionerCapacity(h.server).prepare_claim
@@ -231,16 +306,7 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
         await h.server.lane_rulings._check_authority_loss()
 
         async def command(*args):
-            env = {k: v for k, v in os.environ.items() if not k.startswith(("PENTACLE_", "AGENT_ORCH_"))}
-            env.update(PYTHONPATH=os.pathsep.join(map(str, (services / "agent-orch", services))), AGENT_ORCH_HOST_ID=SERVICE_HOST,
-                       HOME=str(tmp_path),
-                       AGENT_ORCH_WS_URL=f"ws://127.0.0.1:{h.server.port}", AGENT_ORCH_STREAM_ID=SEAT_A,
-                       AGENT_ORCH_STREAM_TOKEN="fixture-" + SEAT_A, AGENT_ORCH_TOKEN="",
-                       AGENT_ORCH_RUNTIME_DIR=str(tmp_path / "cli"))
-            done = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "agent_orch.cli", *args],
-                                           env=env, capture_output=True, text=True, timeout=60)
-            assert done.stdout, done.stderr
-            return json.loads(done.stdout.splitlines()[-1])
+            return await desk_command(h, tmp_path, *args)
 
         async def start(key, thread, message, *more, role="planner"):
             return await command("spawn", "--thread", thread, "--home-message-id", message, "--role", role,
@@ -273,30 +339,30 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
                 for saved in kept:
                     if saved["k"].startswith("assistant.authority."):
                         await change(f"INSERT INTO kv(k,v) VALUES ('{saved['k']}','{saved['v']}')")
-            # A new start for an open discussion waits as before.
-            assert (await start("ordinary", h.thread, "ongoing"))["type"] == "spawn.pending_ruling"
-            # So does a reopening that asks to go past a limit.
+            ordinary = await start("ordinary", h.thread, "ongoing")
+            assert ordinary["type"] == "spawn.ok" and pane.created == 1, ordinary
+            # A reopening that asks to go past a limit still waits.
             assert (await start("limit", closed, "open it again", "--pool-override-reason", "Needed", "--pool-authority-ref",
                                 "none"))["type"] == "spawn.pending_ruling"
             assert (await start("cap", closed, "open it again", "--wip-override", "Needed", role="lead"))[
                 "error_code"] == "wip_override_not_blocked"
             # An advisor chosen between the check and the reservation stops the start.
             with monkeypatch.context() as patch:
-                asked = ctl.start_threads.reopens
+                spawn = ctl.spawn
 
-                async def meanwhile(msg):
-                    answer = await asked(msg)
+                async def meanwhile(msg, host):
                     await change(CHOSEN["lost"])
-                    return answer
-                patch.setattr(ctl.start_threads, "reopens", meanwhile)
+                    return await spawn(msg, host)
+                patch.setattr(ctl, "spawn", meanwhile)
                 late = await start("late", closed, "open it again")
                 assert late.get("error_code") == "spawn_advisor_chosen", late
             await change("DELETE FROM kv WHERE k='assistant.authority.stream_id'")
-            assert pane.created == 0
+            assert pane.created == 1
             started = await start("again", closed, "open it again")
-            assert started["type"] == "spawn.ok" and pane.created == 1, started
-            held = await query(h, "SELECT request_key FROM v2_assistant_lane_rulings")
-            assert {row["request_key"] for row in held} == {"spawn:ordinary", "spawn:limit"}
+            assert started["type"] == "spawn.ok" and pane.created == 2, started
+            await h.server.lane_rulings.tick()
+            held = await query(h, "SELECT request_key FROM v2_assistant_lane_rulings WHERE state='pending'")
+            assert {row["request_key"] for row in held} == {"spawn:limit"}
             revision = (await rpc(h, "thread.show", h.desk, thread_id=closed))["revision"]
             shown = await command("thread-ledger", "thread", "reopen", closed, "--lead", started["stream_id"], "--json",
                                   "--expected-revision", revision,

@@ -39,10 +39,15 @@ Review any difference it reports before proceeding.
 
 Set the [ordered file lists](reference/assistant.md#guideline-delivery) in the daemon environment.
 Restart the daemon with its existing stores and assistant binding.
-A bound desk and its advisor receive the verified rules automatically,
+The assistant and any advisor you choose receive the verified rules automatically,
 including after an upgrade. An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0`
 keeps delivery off. Remove it to use the default. This does not create an
 assistant or advisor.
+
+An advisor is optional. If you never chose one, the assistant can start agents,
+send follow-up work and ask you questions without waiting for a ruling.
+Spending approvals and other limits still apply. Losing an advisor keeps
+existing safeguards in place.
 
 ### 2. Check your installation
 
