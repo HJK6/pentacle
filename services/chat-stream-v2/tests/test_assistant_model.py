@@ -998,3 +998,73 @@ def test_what_can_be_known_before_is_refused_in_the_answer_to_the_order(tmp_path
         assert (await settled(h, SECOND, own))["change"]["state"] == "complete"
 
     journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("move", ["stays", "before the look", "after the look", "at the pane", "another generation"])
+def test_the_line_reaches_only_the_agent_that_had_the_chat(tmp_path, monkeypatch, move):
+    async def body(h):
+        h.pane.refuse = "tmux_launch_failed"
+        tell, deliver = h.server.comms.tell, h.model._send_line
+
+        async def later():
+            pass
+
+        monkeypatch.setattr(h.model, "_send_line", later)
+        await order_done(h, SECOND, dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A]))
+        monkeypatch.setattr(h.model, "_send_line", deliver)
+        key = h.model._line[1]
+        if move == "before the look":
+            await h.move_to_b()
+        if move == "another generation":
+            h.model._line = ((SEAT_A, "0" * 32), *h.model._line[1:])
+
+        async def moved_then(msg):
+            await h.move_to_b()
+            return await tell(msg)
+
+        if move == "after the look":
+            monkeypatch.setattr(h.server.comms, "tell", moved_then)
+        inject = h.server.comms._inject_body
+
+        async def moved_at_pane(*args, **kwargs):
+            await h.move_to_b()
+            return await inject(*args, **kwargs)
+
+        if move == "at the pane":
+            monkeypatch.setattr(h.server.comms, "_inject_body", moved_at_pane)
+        await h.model.tick()
+        assert [name for name, text in h.tmux.inputs if key in text] == (["seat-a"] if move == "stays" else [])
+        assert h.model._line is None
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("when", ["before the look", "after the look"])
+def test_the_line_never_reaches_a_later_run_under_the_same_name(tmp_path, monkeypatch, when):
+    async def body(h):
+        lines, tell = told(h, NOT_LANDED), type(h.server.comms).tell.__get__(h.server.comms)
+        h.pane.refuse = "tmux_launch_failed"
+        await order_done(h, SECOND, dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A]))
+        assert len(lines) == 1
+        host, name = SEAT_A.split(":")
+
+        async def new_run():
+            await h.sessions.close(host, name, "pane gone", close_kind="spawn_rollback", expected_generation=h.gen[SEAT_A])
+            row = await h.sessions.open(host, name, provider="claude", pane_status="pane_alive", bootstrap_state="ready",
+                                        role="assistant")
+            assert row["session_generation"] != h.gen[SEAT_A]
+            await h.store.recover_assistant_binding(name=h.composite.config.name, target_stream_id=SEAT_A,
+                                                    target_generation=row["session_generation"])
+
+        async def late(msg):
+            if when == "after the look":
+                await new_run()
+            return await tell(msg)
+
+        if when == "before the look":
+            await new_run()
+        h.server.comms.tell = late
+        await h.model.tick()
+        assert not [text for _, text in h.tmux.inputs if lines[0][0] in text] and h.model._line is None
+
+    journey(tmp_path, monkeypatch, body)

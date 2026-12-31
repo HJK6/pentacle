@@ -19,8 +19,10 @@ import handoff as handoffs
 import store_host_transfer
 import thread_replace
 from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
+from outbound_notices import ASSISTANT_AUTHORITY_REQUEST_TOKEN
 from provider_accounts import AccountError
 from sessions import VerbError
+from store_assistant_binding import _binding_conn
 from v2_runtime import primary_assistant_name
 
 log = logging.getLogger("chat_streamd_v2.assistant_model")
@@ -186,23 +188,36 @@ class AssistantModel:
             f"This line is only for {binding['stream_id']}.")
 
     async def _send_line(self):
-        """Best effort. tick repeats it under the same number. It never waits in the queue of the chat, because that goes
-        to whoever has the chat next, and it is dropped when another agent has it."""
+        """Best effort, only to the agent that had the chat at the failure. The send path checks that again right before
+        the pane. tick repeats it under the same number and drops it when another agent has the chat."""
         line = self._line
         if line is None:
             return
         to, key, text = line
+        env, name = self.composite._env_binding(), self.composite.env_config.name
+
+        def has_chat(conn, **_):
+            binding = _binding_conn(conn, env, name=name, include_target=False)
+            return (binding["stream_id"], binding["generation"]) == to
+
+        arrived = gone = False
         try:
-            if await self._holder() == to:
-                reply = await self.server._deliver_composite_tell(
-                    self.composite, self.composite.config.stream_id, "daemon:assistant-model", text, key, "")
-                if reply is None or not (self.server._composite_tell_committed(reply)
-                                         or await self.server._composite_tell_durably_held(reply)):
-                    return
-        except Exception:  # noqa: BLE001
-            log.exception("assistant model change: the assistant is not told yet")
-            return
-        if self._line is line:
+            gone = await self._holder() != to or not await self.store.read_feature(has_chat)
+            if not gone:
+                reply = await self.server.comms.tell({
+                    "type": "tell", "stream_id": to[0], "to_stream_id": to[0], "from_stream_id": "daemon:assistant-model",
+                    "message": text, "tell_id": key, "_auth_context": {}, "_assistant_composite_backend_dispatch": True,
+                    "_assistant_authority_request_token": ASSISTANT_AUTHORITY_REQUEST_TOKEN,
+                    "_assistant_authority_request_generation": to[1], "_assistant_lane_ruling_overdue_check": has_chat,
+                    "_assistant_lane_ruling": True})  # Its receiver is named here, not by the router of an assistant.
+                arrived = self.server._composite_tell_committed(reply)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("assistant model change: the assistant is not told yet (%s)", getattr(exc, "code", type(exc).__name__))
+            try:
+                gone = await self._holder() != to
+            except Exception:  # noqa: BLE001 - tick looks again
+                return
+        if (arrived or gone) and self._line is line:
             self._line = None
 
     async def _failed(self, binding):
