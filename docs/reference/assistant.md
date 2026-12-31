@@ -19,6 +19,23 @@ Clients pin an exact role match ahead of the normal attention order while retain
 
 ## Binding readback and recovery
 
+### After a computer restart
+
+For the protected assistant created by [the setup guide](../assistant.md#if-the-assistant-stops-answering), start the same service with its saved environment, stores and private workspace. Use your operator credential in a separate terminal on the service host. With the setup guide's paths and local endpoint, run
+
+```sh
+AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")" agent-orch assistant model
+AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")" agent-orch assistant model PROVIDER MODEL EFFORT
+```
+
+The first command prints the saved choice even when the agent is gone. Substitute the three values in the second command, or paste the printed `provider/model/effort` as one argument. Use the saved choice to keep the model. A different choice also changes a running assistant's model.
+
+Only an authenticated owner can restart a missing agent this way. The service checks that the local pane and its recorded process are both gone and that the receipt in the configured workspace matches the original installation. If it cannot confirm this, check the service, workspace, instructions and binding before retrying. Keep the original receipt and role protection. Never run fresh setup over these files.
+
+The new agent gets the saved instructions and recent chat history. Its provider session is fresh. The service verifies the exact successor as it moves the existing chat. Open threads stay open and waiting messages follow the chat. If the service stops during the handoff, start it again and repeat the same command. Keep the original messages in place.
+
+### Handoff from a running assistant
+
 From the current backend's actual issued seat-token environment, `agent-orch assistant binding` reads the effective `stream_id`, `generation`, `source` and `revision`. After `spawn --handoff`, the incoming successor binds itself from its own seat-token environment:
 
 ```sh
@@ -28,7 +45,7 @@ agent-orch assistant rebind --target "$SUCCESSOR_STREAM" \
 agent-orch assistant binding
 ```
 
-Through `assistant rebind`, only an authenticated handoff successor or the narrowly configured exception can mutate it. The bound seat cannot rebind or clear its own binding, with one exception: it may move the binding back to the exact stream and generation it replaced in its own named binding's history, once, while its generation is not retired (recovery rollback). A rollback does not authorize another self-rollback. The existing managed handoff and configured recovery rules still apply. `--clear` is likewise limited to a handoff successor or the configured exception. The daemon-owned restore described under [Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat) is a separate operation with its own checks. Revision CAS, exact live generation/tuple and replay fences remain authoritative. `--clear` removes the durable override only when the startup env binding is still usable; it is not a way to repair a stale env pair. Use owner-authorized `agent-orch spawn --handoff` for continuation and inspect its returned successor/retirement evidence, then read back binding. A dead/stale owner requires the existing authenticated operator recovery/handoff journey; do not run the fresh bootstrap again over retained outputs. Inspect request receipts before retries. The bound-seat restore operation refuses role-protected holders (`PENTACLE_ASSISTANT_ROLE` equal to the holder's role); use their documented recovery path. A bound seat that is not role-protected can be restored by the daemon, as described in [Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat).
+Through `assistant rebind`, only an authenticated handoff successor or the narrowly configured exception can mutate it. The bound seat cannot rebind or clear its own binding, with one exception: it may move the binding back to the exact stream and generation it replaced in its own named binding's history, once, while its generation is not retired (recovery rollback). A rollback does not authorize another self-rollback. The existing managed handoff and configured recovery rules still apply. `--clear` is likewise limited to a handoff successor or the configured exception. The daemon-owned restore described under [Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat) is a separate operation with its own checks. Revision CAS, exact live generation/tuple and replay fences remain authoritative. `--clear` removes the durable override only when the startup env binding is still usable; it is not a way to repair a stale env pair. Use owner-authorized `agent-orch spawn --handoff` for a live predecessor only. Inspect its returned successor and retirement evidence, then read back the binding. For a missing protected assistant, use [the owner model command](#after-a-computer-restart). A generic handoff can retire the old agent without transferring the chat. A bound seat that is not role-protected can be restored by the daemon, as described in [Automatic restore of the bound seat](#automatic-restore-of-the-bound-seat).
 
 ### Rebinding after a seat resume
 
@@ -40,11 +57,11 @@ A host logout kills the bound seat's pane. If you enabled [automatic restore](#a
 
 While the bound seat is dead, tells queue and are flushed after the rebind; a tell held by the front-desk digest counts as delivered. An input to a dead local bound seat is queued (`assistant_awaiting_recovery`) as soon as the daemon proves locally that the pane and process are gone, including in the window after a daemon restart before the reconciler records the death. Queued inputs replay only to the same generation or to an exact verified successor: a daemon restore episode, a handoff proof, or a committed host-transfer successor. A plain `spawn --resume` followed by a manual self-rebind is not verified lineage, so inputs queued for the old generation end `routing_failed` (`assistant_recovery_successor_unverified`) instead of replaying. Inspect the route state before resending any input shown failed, so nothing is dispatched twice. Limitation: a holder on another host gives no local death proof (`remote_holder`), so an input to a dead remote holder is not queued this way; check its route state after recovery.
 
-This recipe is for an unprotected front-desk row. When `PENTACLE_ASSISTANT_ROLE` equals the seat's role, a dead row is preserved and `spawn --resume` is refused `resume_session_already_live`; use the authenticated handoff recovery above. A rebind never restores the lifecycle-manager grant. The journey is exercised on a disposable daemon by `PENTACLE_FORCE_LIVE_DAEMON=1 python3 -m pytest tests/soak/test_fd_resume_recovery.py` (in `services/chat-stream-v2`).
+This recipe is for an unprotected front-desk row. When `PENTACLE_ASSISTANT_ROLE` equals the seat's role, a dead row is preserved and `spawn --resume` is refused `resume_session_already_live`; use [the owner model command](#after-a-computer-restart) for a local installation from the setup guide. A rebind never restores the lifecycle-manager grant. The journey is exercised on a disposable daemon by `PENTACLE_FORCE_LIVE_DAEMON=1 python3 -m pytest tests/soak/test_fd_resume_recovery.py` (in `services/chat-stream-v2`).
 
 ### Automatic restore of the bound seat
 
-The daemon can bring a dead bound seat back itself: it resumes the same Claude session on the same stream and moves the binding to the resumed generation. It is off by default. Restart a Codex desk by hand.
+The daemon can bring a dead bound seat back itself: it resumes the same Claude session on the same stream and moves the binding to the resumed generation. It is off by default. For a protected local installation, follow [the computer restart steps](#after-a-computer-restart).
 
 **What it covers.** A direct-primary composite whose bound seat runs on the daemon's own host, is a Claude seat with a recorded session id, and is not role-protected. A role-protected holder, a router-backed composite, a seat on another host and a non-Claude seat are refused and reported as `ineligible`. It never designates lifecycle authority. A lifecycle-manager grant the operator already gave to the bound seat moves with the seat only in the case described under "The lifecycle-manager grant" below.
 
@@ -165,7 +182,7 @@ Private deployments may place an `agents/<role>_baseline.md` in their configured
 
 Exactly one assistant holder is admitted, except for the bounded overlap during an existing managed handoff. Concurrent activation and role grants are serialized; unresolved persisted spawn intents also prevent a duplicate activation. Repeating the same spawn request keeps existing idempotent replay semantics.
 
-The current assistant may use its verified token for `spawn --handoff`, preserving the role and staying on the daemon host. Authenticated operator recovery uses the existing spawn handoff fields with the prior stream as `handoff_from_stream_id`. Successful launch uses the existing managed predecessor close. A successor should wait until it is the sole open holder before writing shared context or dispatching work. If cleanup is uncertain, inspect the existing receipt and predecessor instead of starting another replacement. After a lost reply, repeat the original request with the same key and leave an omitted objective omitted. See [receipt recovery](../handoff_delivery.md#recovery-boundary).
+The current assistant may use its verified token for `spawn --handoff`, preserving the role and staying on the daemon host. For a missing protected local assistant, follow [the computer restart steps](#after-a-computer-restart). Successful launch uses the existing managed predecessor close. A successor should wait until it is the sole open holder before writing shared context or dispatching work. If cleanup is uncertain, inspect the existing receipt and predecessor instead of starting another replacement. After a lost reply, repeat the original request with the same key and leave an omitted objective omitted. See [receipt recovery](../handoff_delivery.md#recovery-boundary).
 
 Ordinary operator, self, idle-reap and sweep closes are protected. Only internal `handed_off` and `spawn_rollback` close kinds bypass protection; a client-supplied `close_kind` cannot authorize deletion. Confirmed pane death leaves the protected row open with death evidence so its existing client entry remains available for recovery. Recovery is explicit; there is no new automatic restart loop. A daemon restart reconstructs the same session and pending-intent state.
 

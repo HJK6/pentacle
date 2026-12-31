@@ -2631,7 +2631,7 @@ class SpawnCtl:
         # Capability/provenance metadata must not break a pre-hotfix explicit retry.
         msg = msg.get("_routing_wire", msg)
         volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation",
-                    "_start_thread", "_thread_operation", "_handoff_source_generation"}
+                    "_start_thread", "_thread_operation", "_handoff_source_generation", "_without_advisor"}
         canonical = {k: msg[k] for k in sorted(msg) if k not in volatile}
         if isinstance(canonical.get("_auth_context"), dict):
             canonical["_auth_context"] = {key: value for key, value in canonical["_auth_context"].items()
@@ -3285,6 +3285,9 @@ class SpawnCtl:
                     daemon=self.sessions.local_host, request_id=request_id, key=handoff_key[1],
                     payload_hash=payload_hash or self._spawn_payload_hash(msg),
                     grant=await self.store.lifecycle_authority_current() if protected else None)
+                if (msg.get("_assistant_model") and source_auth.get("operator_authenticated") is True
+                        and "_assistant_restart_revision" in msg):
+                    pending["authorization"]["assistant_restart_revision"] = msg["_assistant_restart_revision"]
                 if pending["kind"] == "manager":
                     pending["authorization"]["manager"] = await self.store.lifecycle_authority_effective()
                 self._handoffs[handoff_key] = handoffs.Operation(self, pending)
@@ -3358,6 +3361,7 @@ class SpawnCtl:
                         "brief": brief,
                         "lane_provisioning": bool(lane_provisioning),
                         "delivery_receipt": delivery_receipt,
+                        **({"assistant_restart": True} if "_assistant_restart_revision" in msg else {}),
                         **({"start_thread": msg["_start_thread"]} if msg.get("_start_thread") else {}),
                         **({spawn_creation.KEY: spawn_creation.initial()}
                            if host != self.sessions.local_host else {}),

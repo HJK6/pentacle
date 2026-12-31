@@ -128,6 +128,10 @@ class StartThreads:
             msg = {**msg, **kept}
         elif not auth.get("ruled_release") and not self._commission(msg):
             return
+        if msg.get("_without_advisor"):
+            from assistant_lane_rulings import advisor_never_chosen_conn
+            if not advisor_never_chosen_conn(conn):
+                raise VerbError("spawn_advisor_chosen", "An advisor was chosen meanwhile. Send the start again.", retryable=True)
         self._check_origin(conn, msg, binding)
 
     async def refusal(self, msg, schedule=None):

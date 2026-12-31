@@ -547,10 +547,13 @@ async def reopened(h, reached, patch):
     await asyncio.wait_for(reached.wait(), 60)
     await h.composite.stop()
     patch.setattr(h.composite, "wake_route_worker", lambda: None)
-    tasks = [h.model._task, *h.model.ctl._background_spawns]
-    for task in tasks:
+    # Let the caller observe cancellation of its shielded spawn admission before cancelling it too.
+    spawns = list(h.model.ctl._background_spawns)
+    for task in spawns:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.gather(*spawns, return_exceptions=True)
+    h.model._task.cancel()
+    await asyncio.gather(h.model._task, return_exceptions=True)
     assert h.store.stop()
     h.store.start()
     h.model = h.server.assistant_model = assistant_model.AssistantModel(h.server)
@@ -856,5 +859,171 @@ def test_what_can_be_known_before_is_refused_in_the_answer_to_the_order(tmp_path
         h.pane.folder = folder
         assert await open_assistants(h) == [SEAT_A]
         assert (await settled(h, SECOND, own))["change"]["state"] == "complete"
+
+    journey(tmp_path, monkeypatch, body)
+
+
+async def computer_restart(h, folder, *, pane_status="pane_dead"):
+    """The guide setup is still on disk. The original pane has no working directory."""
+    instructions = folder / "instructions.md"
+    instructions.write_text("Keep the campsite list.")
+    receipt = dict(private_workspace=str(folder), composite_stream_id=COMPOSITE_CHAT, physical_host=HOST,
+                   backend_stream_id=SEAT_A, backend_generation=h.gen[SEAT_A], protected_role_verified=True,
+                   bootstrap_state="ready", instructions_file=str(instructions))
+    (folder / "assistant-receipt.json").write_text(json.dumps(receipt))
+    await h.store.update_session(*SEAT_A.split(":"), pane_status=pane_status)
+    await h.sessions.refresh()
+
+    async def path(name):
+        return None if name == SEAT_A.split(":")[1] else str(folder)
+
+    async def probe(stream, generation):
+        row = await h.store.fetch_session(*stream.split(":"))
+        assert row["session_generation"] == generation
+        if stream == SEAT_A:
+            return True, "pending", None, row
+        return False, "healthy", None, row
+
+    h.pane.session_path = path
+    h.composite.input_death_proof = probe
+
+
+@pytest.mark.parametrize("case", ["pane_alive", "pane_dead", "uncertain", "living", "remote", "unprotected",
+                                  "stream_token", "wrong_setup", "missing_setup", "revived", "wrong_key",
+                                  "changed_setup", "changed_revision", "rollback"])
+def test_computer_restart_requires_owner_and_proof(tmp_path, monkeypatch, case):
+    async def body(h):
+        stale = case in ("pane_alive", "revived", "rollback")
+        await computer_restart(h, tmp_path, pane_status="pane_alive" if stale else "pane_dead")
+        ordinary = case in ("remote", "unprotected", "stream_token")
+        auth = OWNER
+        if case == "remote":
+            monkeypatch.setattr(h.sessions, "local_host", "elsewhere")
+        if case == "unprotected":
+            h.sessions.assistant.role = ""
+        if case == "stream_token":
+            auth = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A],
+                        operator_authenticated=True, operator_authority_source="stream_token")
+        if case == "missing_setup":
+            (tmp_path / "assistant-receipt.json").unlink()
+        if case == "wrong_setup":
+            file = tmp_path / "assistant-receipt.json"
+            file.write_text(json.dumps({**json.loads(file.read_text()), "backend_generation": "other"}))
+        if case in ("uncertain", "living") or ordinary:
+            async def probe(*_):
+                assert not ordinary
+                return False, "waiting_evidence", "holder_process_alive" if case == "living" else "pane_probe_unknown", None
+            h.composite.input_death_proof = probe
+        if ordinary:
+            assert (await order(h, FIRST, auth))["change"] is None
+        if ordinary or case in ("wrong_setup", "missing_setup", "uncertain", "living"):
+            with pytest.raises(VerbError) as error:
+                await order(h, SECOND if ordinary else FIRST, auth)
+            assert error.value.code == assistant_model.UNAVAILABLE
+            assert await open_assistants(h) == [SEAT_A]
+            return
+        if case in ("revived", "wrong_key", "changed_setup", "changed_revision", "rollback"):
+            move = h.model.move
+
+            async def changed(receipt):
+                if case == "revived":
+                    async def alive(*_):
+                        return False, "healthy", None, None
+                    h.composite.input_death_proof = alive
+                if case == "changed_setup":
+                    (tmp_path / "assistant-receipt.json").unlink()
+                if case == "changed_revision":
+                    await h.store.recover_assistant_binding(name=h.composite.env_config.name,
+                                                            target_stream_id=SEAT_A, target_generation=h.gen[SEAT_A])
+                if case == "wrong_key":
+                    receipt = {**receipt, "key": "not-the-reserved-handoff"}
+                return await move(receipt)
+
+            monkeypatch.setattr(h.model, "move", changed)
+            if case == "rollback":
+                monkeypatch.setattr(store_host_transfer, "move_unanswered", full_disk)
+        await order(h, FIRST)
+        assert h.model._task
+        await asyncio.wait_for(h.model._task, 30)
+        done = await order(h)
+        proofs = await h.store.read_feature(lambda c: list(c.execute("SELECT * FROM v2_assistant_direct_handoff_proofs")))
+        if case in ("pane_alive", "pane_dead"):
+            assert done["change"]["state"] == "complete" and done["stream_id"] != SEAT_A
+            assert await open_assistants(h) == [done["stream_id"]] and len(proofs) == 1
+        else:
+            assert done["change"]["state"] == "failed" and not proofs
+            assert await open_assistants(h) == [SEAT_A] and done["stream_id"] == SEAT_A
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("cut", ["before_bind", "bound", "assistant", *handoff.STEPS, "complete"])
+def test_computer_restart_repeats_at_each_handoff_step(tmp_path, monkeypatch, cut):
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        await computer_restart(h, tmp_path)
+        reached = asyncio.Event()
+
+        def interrupt(method, before=False):
+            async def stopped(*args, **kwargs):
+                if not before:
+                    await method(*args, **kwargs)
+                reached.set()
+                await asyncio.Event().wait()
+            return stopped
+
+        with monkeypatch.context() as patch:
+            if cut in ("before_bind", "bound"):
+                patch.setattr(h.store, "rebind_assistant", interrupt(h.store.rebind_assistant, cut == "before_bind"))
+            elif cut == "complete":
+                patch.setattr(h.model, "moved", interrupt(h.model.moved, True))
+            elif cut in ("custody", "source_close"):
+                field = "handoff_custody_move" if cut == "custody" else "_close_locked"
+                obj = h.store if cut == "custody" else h.sessions
+                patch.setattr(obj, field, interrupt(getattr(obj, field)))
+            else:
+                record = handoff.Operation.record_step
+
+                async def stopped(self, step, *args, **kwargs):
+                    await record(self, step, *args, **kwargs)
+                    if step == cut:
+                        reached.set()
+                        await asyncio.Event().wait()
+
+                patch.setattr(handoff.Operation, "record_step", stopped)
+            await order(h, FIRST)
+            assert h.model._task
+            await reopened(h, reached, patch)
+        await resumed(h, "handoff")
+        await h.model.tick()
+        again = await order(h, FIRST)
+        assert again["change"] is None and again["stream_id"] != SEAT_A
+        assert await open_assistants(h) == [again["stream_id"]]
+        assert (await h.composite.binding())["revision"] == 1
+        assert not await h.store.read_feature(lambda c: list(handoff.candidates(c, HOST)))
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_shutdown_during_handoff_leaves_new_input_unclaimed(tmp_path, monkeypatch):
+    async def body(h):
+        starting = asyncio.Event()
+
+        async def booting(*_):
+            starting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(h.model, "_replace", booting)
+        await order(h, SECOND)
+        await asyncio.wait_for(starting.wait(), 20)
+        await send(h, "next")
+        h.server.begin_stopping()
+        h.model._task.cancel()
+        await asyncio.gather(h.model._task, return_exceptions=True)
+        await asyncio.wait_for(h.composite._worker, 10)
+        waiting = await route(h, "next")
+        assert waiting["routing_state"] == "queued" and not waiting["dispatch_id"]
+        assert not h.dispatched
 
     journey(tmp_path, monkeypatch, body)

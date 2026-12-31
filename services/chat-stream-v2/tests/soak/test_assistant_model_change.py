@@ -251,3 +251,96 @@ def test_a_service_that_ends_during_the_change_leaves_one_assistant(desk, sig):
     desk.cell.note("ended", old=old, only=only, seats=desk.seats())
     if only == old:
         assert desk.model(SECOND)[1] == f"The assistant now runs {SECOND}."
+
+
+def wait_for_dispatch(desk, name, text, message):
+    # The provider can read input before it becomes eligible for classification.
+    until(lambda: desk.got(name, text) and desk.cell.sql(
+        "SELECT 1 FROM v2_assistant_composite_routes WHERE input_identity=? AND delivery_state='landed'", (message,)))
+
+
+def reboot(desk):
+    """A computer restart. Only the harness keepalive exists on the new private server."""
+    cell = desk.cell
+    ns = cell.namespace
+    cell.daemon.stop(signal.SIGTERM, on_signal=ns.kill_server)
+    ns.root.mkdir(mode=0o700, exist_ok=True)
+    ns.start()
+    assert ns.session_names() == [ns.keepalive]
+    cell.daemon.start()
+
+
+@pytest.mark.parametrize("target", [FIRST, SECOND])
+def test_owner_recovers_after_computer_restart(desk, target):
+    old = desk.seat()
+    chat = desk.receipt["composite_stream_id"]
+    opened = desk.op({"type": "thread_ledger.thread.open", "title": "Check the campsite"})
+    assert opened["type"] == "thread_ledger.thread.open.ok"
+
+    def threads():
+        return desk.op({"type": "thread_ledger.thread.list"})["threads"]
+
+    original = threads()
+    assert original and original[0]["state"] == "open"
+    reboot(desk)
+    text = "Do I need a lantern"
+    message = ask(desk, text)["optimistic_id"]
+    until(lambda: desk.cell.sql("SELECT 1 FROM v2_assistant_composite_routes WHERE input_identity=? "
+                                "AND error_code='assistant_awaiting_recovery'", (message,)))
+    until(lambda: desk.row(old)["pane_status"] == "pane_dead")
+    assert desk.model() == (0, FIRST, "")
+    calls = [desk.start_model(target), desk.start_model(*target.split("/"))]
+    results = [call.communicate(timeout=120) for call in calls]
+    new = desk.seat()
+    assert new != old and all(call.returncode == 0 for call in calls), results
+    assert desk.seats() == [(old, "closed", "handed_off"), (new, "open", None)]
+    assert desk.model(target)[1] == f"The assistant already runs {target}."
+    wait_for_dispatch(desk, new, text, message)
+    desk.answer(new, text, "Yes, pack a lantern.")
+    assert desk.binding()["revision"] == 1 and threads() == original
+    assert RULES in rm_text(desk.cell.inputs(new)[0]["text"])
+
+    # The setup receipt still identifies the original setup after the first handoff.
+    reboot(desk)
+    assert desk.model(target)[0] == 0
+    last = desk.seat()
+    assert last not in (new, old) and desk.binding()["revision"] == 2
+    assert desk.seats()[-2:] == [(new, "closed", "handed_off"), (last, "open", None)]
+    assert desk.model() == (0, target, "") and threads() == original
+    # Answered text also appears as history in the handover. Count only actual dispatches.
+    assert [desk.got(name, "reply_to_message_id: " + message) for name in (old, new, last)] == [0, 1, 0]
+    assert desk.cell.sql("SELECT stream_id,reply_to_message_id FROM v2_assistant_composite_publications") == [
+        {"stream_id": chat, "reply_to_message_id": message}]
+
+
+@pytest.mark.parametrize("point", ["before_pane", "booting"])
+def test_repeat_after_service_killed_during_recovery_start(desk, point):
+    old = desk.seat()
+    reboot(desk)
+    cell = desk.cell
+    text = "Check the trail"
+    message = ask(desk, text)["optimistic_id"]
+    until(lambda: cell.sql("SELECT 1 FROM v2_assistant_composite_routes WHERE input_identity=? "
+                           "AND error_code='assistant_awaiting_recovery'", (message,)))
+    block = cell.control / "block_new_session"
+    if point == "before_pane":
+        block.touch()
+    else:
+        cell.set_mode("hold_ready")
+    first = desk.start_model(FIRST)
+    until(lambda: (cell.control / "new_session_blocked").exists() if point == "before_pane"
+          else list(cell.control.glob("*.booting")))
+    cell.daemon.stop(signal.SIGKILL)
+    first.communicate(timeout=60)
+    block.unlink(missing_ok=True)
+    cell.set_mode("answer")
+    cell.release()
+    cell.daemon.start()
+    assert desk.model(FIRST)[0] == 0
+    new = desk.seat()
+    assert new != old and [s[0] for s in desk.seats() if s[1] == "open"] == [new]
+    wait_for_dispatch(desk, new, text, message)
+    desk.answer(new, text, "The trail is open.")
+    assert sum(desk.got(s[0], text) for s in desk.seats()) == 1
+    assert cell.sql("SELECT reply_to_message_id FROM v2_assistant_composite_publications") == [
+        {"reply_to_message_id": message}]

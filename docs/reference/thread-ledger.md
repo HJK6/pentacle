@@ -1700,7 +1700,15 @@ agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGEN
 command, else the thread stays closed with `thread_reopen_lead_required`. The
 start names the thread and the operator's Home message that asks for it, sent
 after the thread was closed. The thread keeps its lane unless `--home-lane`
-names another one.
+names another one. Tell the agent to wait silently for the reopening and end
+its first turn with exactly "Nothing new." The service checks the first input
+against its staged delivery receipt. It marks the start and that turn’s exact
+closing line as private and leaves the line out of the saved replies. Without
+that proof both rows stay visible. Questions and results stay visible.
+
+Like other starts, this proceeds without a ruling if no advisor was ever
+chosen. An override of a limit still needs its own authorization. See
+[advisor requests after an upgrade](../advisor_sessions.md#commands).
 
 ```sh
 agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID --role planner --objective "..." --initial-prompt "..."

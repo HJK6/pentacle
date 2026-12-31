@@ -5642,7 +5642,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_fill_conn(
                 conn, host, session_name, pane_pid=opened["pane_pid"], provider=opened["provider"],
             )
-            if generation_changed and cols.get("handoff_from_stream_id"):
+            # A restart may still show a stale live pane. Only the binding transaction proves that succession.
+            if (generation_changed and cols.get("handoff_from_stream_id")
+                    and not (spawn_request_id is not None and intent.get("assistant_restart"))):
                 predecessor = str(cols["handoff_from_stream_id"])
                 source_host, separator, source_name = predecessor.partition(":")
                 if separator and predecessor != stream_id:

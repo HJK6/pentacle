@@ -46,6 +46,7 @@ export function privateTurnRows(items: readonly PentacleInterpretedEvent[]): Set
     const kind = String(item.event.kind || '').toUpperCase();
     if (kind === 'USER' || kind === 'TELL') {
       settle();
+      if (item.event.raw?.private_thread_start === true) hidden.add(item);
       begin(Boolean(item.hidden) && kind === 'USER' && PRIVATE_NOTICE.test(noticeId(item)));
     } else if (isSystemEndOfTurnEvent(item.event)) {
       settle(item);

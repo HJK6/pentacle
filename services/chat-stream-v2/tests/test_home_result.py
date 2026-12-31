@@ -127,13 +127,15 @@ def test_helper_finishes_privately_and_the_due_question_brings_one_result(tmp_pa
 
 def test_the_page_hides_the_same_three_sentences_that_the_service_gives():
     """The service and the shared chat code each hold them. They must not drift apart."""
-    from launch import PRIVATE_WORK_INSTRUCTION
+    from launch import PRIVATE_WORK_INSTRUCTION, VISIBLE_SESSION_METADATA_INSTRUCTION
     code = (Path(__file__).resolve().parents[3] / "pentacle-chat-core/src/services/privateTurns.ts").read_text(encoding="utf-8")
     line, = re.findall(r"^const FIXED_LAST_LINE = /\^\(\?:(.+)\)\$/;$", code, re.M)
     given = ("Next update in 60 minutes.", home_results.COMPLETE, "Nothing new.")
     assert given[0] in inspect.getsource(home_results) and f"this last line: {given[2]}" in PRIVATE_WORK_INSTRUCTION
     assert [next(i for i, words in enumerate(line.split("|")) if re.fullmatch(words, text.lower().rstrip("."))) for text in given] == [1, 2, 0]
     assert len(line.split("|")) == 3
+    assert f"end your first turn with exactly this line: {given[2]}" in VISIBLE_SESSION_METADATA_INSTRUCTION
+    assert thread_turns.START_REPLY == given[2]
     # The saved history leaves them out by the same sentences and the same notices.
     assert line == thread_turns.LAST_LINE.pattern
     kinds, = re.findall(r"^const PRIVATE_NOTICE = /\^\(\?:(.+)\)/;$", code, re.M)

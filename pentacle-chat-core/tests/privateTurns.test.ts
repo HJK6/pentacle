@@ -92,9 +92,10 @@ test('links and files stay', () => {
   }
 });
 
-test('a question card inside a private turn stays', () => {
-  const card: Row = ['TOOL_RESULT', JSON.stringify({ type: 'prompt.ask.ok', ok: true,
+const card: Row = ['TOOL_RESULT', JSON.stringify({ type: 'prompt.ask.ok', ok: true,
     question: { question_id: 'q1', notification_id: 'n1', prompt: 'Book the hall?', title: 'Book the hall?' } }), { raw: { tool_name: 'Bash' } }];
+
+test('a question card inside a private turn stays', () => {
   const rows = [...asked, notice(REMINDER), card, says('Nothing new.'), worked(9)];
   const after = shown(state(rows));
   assert.equal(after.length, plain.length + 2);
@@ -165,4 +166,20 @@ test('older pages, a reload and a saved copy show the same rows', () => {
 test('the full view keeps every row', () => {
   const rows = [...asked, notice(REMINDER), says('Need the change format.'), says('Nothing new.'), worked(38)];
   assert.ok(shown(state(rows), { includeTools: true }).includes('Nothing new.'));
+});
+
+test('only a service-marked start and final line disappear, even on a partial page', () => {
+  const pointer = 'Read /tmp/pentacle-prompt-stage/pentacle-initial-prompt-' + 'a'.repeat(64) + '.txt and follow the complete prompt exactly.';
+  const wire = `[from host_c:assistant-backend-a171d726b51b] [send:spawn-abc]\n${pointer}`;
+  const raw = { input_source_kind: 'TELL', tell_id: 'spawn-abc', peer_wire_text: wire };
+  const start: Row = ['USER', wire, { raw: { ...raw, private_thread_start: true } }];
+  const quiet = says('Nothing new.', { raw: { private_last_line: true } });
+  assert.deepEqual(shown(state([['USER', wire, { raw }], says('Nothing new.'), worked(7)])), [pointer, 'Nothing new.', 'Worked for 7s']);
+  assert.deepEqual(shown(state([...asked, start, quiet, worked(7)])), plain);
+  assert.deepEqual(shown(state([quiet, worked(7)])), []);
+  assert.ok(shown(state([start, quiet]), { includeTools: true }).includes(pointer));
+  assert.deepEqual(shown(state([start, says('Nothing new.'), user('Wait')])), ['Nothing new.', 'Wait']);
+  const middle = [says('Nothing new.'), card, says(ANSWER)];
+  assert.deepEqual(shown(state([start, ...middle, quiet, worked(7)])), shown(state([...middle, worked(7)])));
+  assert.deepEqual(shown(state([start, user('Nothing new.'), says(ANSWER)])), ['Nothing new.', ANSWER]);
 });

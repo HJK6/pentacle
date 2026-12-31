@@ -39,10 +39,15 @@ Review any difference it reports before proceeding.
 
 Set the [ordered file lists](reference/assistant.md#guideline-delivery) in the daemon environment.
 Restart the daemon with its existing stores and assistant binding.
-A bound desk and its advisor receive the verified rules automatically,
+The assistant and any advisor you choose receive the verified rules automatically,
 including after an upgrade. An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=0`
 keeps delivery off. Remove it to use the default. This does not create an
 assistant or advisor.
+
+An advisor is optional. If you never chose one, the assistant can start agents,
+send follow-up work and ask you questions without waiting for a ruling.
+Spending approvals and other limits still apply. Losing an advisor keeps
+existing safeguards in place.
 
 ### 2. Check your installation
 
@@ -310,6 +315,11 @@ The microphone source is available at [mic-server](../mic-server/README.md), but
 
 ## If the assistant stops answering
 
-Check the [backend binding](reference/assistant.md#binding-readback-and-recovery)
-before starting another session. For missing replies, see
-[publication and recovery](reference/assistant.md#direct-replies-and-strict-publication).
+After a computer restart, start the service as in step 5 with the same `assistant.env` and stores.
+In a second terminal on that computer, use the owner's login and the paths from step 1.
+If you don't know the saved model, omit the last argument to see it. Then use the printed value in place of `provider/model/effort`.
+```sh
+AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")" agent-orch assistant model provider/model/effort
+```
+You'll see “The assistant now runs” when a new agent takes over, or “already runs” if it was still there.
+Your chat and open threads stay intact. Don't resend queued messages. See [recovery](reference/assistant.md#binding-readback-and-recovery) or [missing replies](reference/assistant.md#direct-replies-and-strict-publication).

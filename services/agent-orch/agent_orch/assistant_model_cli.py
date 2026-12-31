@@ -47,6 +47,10 @@ def run(args, *, load_config, assistant_once, sleep=time.sleep):
         return asyncio.run(assistant_once(load_config(), {"type": "assistant.model", **choice}, timeout=args.timeout))
 
     target = args.choice
+    if parts := getattr(args, "model_parts", None):
+        if len(parts) != 2 or any("/" in part for part in (target, *parts)):
+            return _refused("assistant_model_invalid", target)
+        target = "/".join((target, *parts))
     reply = ask(**({"choice": target} if target else {}))
     if reply.get("type") != "assistant.model.ok":
         return _refused(str(reply.get("error_code") or "unknown"), target or "the provider")
@@ -76,7 +80,7 @@ def run(args, *, load_config, assistant_once, sleep=time.sleep):
                   file=sys.stderr)
             return 1
         change = reply.get("change")
-    if _name(reply) != wanted:
+    if _name(reply) != wanted or (change or {}).get("state") == "failed":
         return _refused(str((change or {}).get("error") or "assistant_model_failed"), wanted)
     print(f"The assistant now runs {wanted}.")
     if change and change.get("instructions") is False:
