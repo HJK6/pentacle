@@ -206,7 +206,7 @@ def context(conn, stream, key, request=None):
         ". Answer only what the user asks. Unless they ask about it, never mention your own record keeping in this chat: "
         "records, saving, labels, lanes, the desk or closing.]") + (HOME_HINT if len(parts) == 2 else "")
     if part.get("ongoing"):
-        hint += HOME_WAKE_HINT + ("The service asks you separately for the result once you are idle. Write the result only in "
+        hint += HOME_WAKE_HINT + ("The service asks you separately for the later result once you are idle. Write the later result only in "
                                   "reply to that question and not before, even if it is ready sooner or another notice comes first.]")
     return hint
 
