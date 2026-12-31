@@ -96,8 +96,10 @@ def test_visible_codex_launch_requires_title_and_status(tmp_path: Path) -> None:
     assert "agent-orch title" in visible.command
     assert "agent-orch status" in visible.command
     assert START_RULE in visible.command
+    assert launch.FIRST_ANSWER_INSTRUCTION in visible.command
     assert "Pentacle visible-session setup" not in worker.command
     assert START_RULE not in worker.command
+    assert launch.FIRST_ANSWER_INSTRUCTION not in worker.command
 
 
 def test_visible_claude_launch_appends_title_and_status_instruction(tmp_path: Path) -> None:
@@ -127,9 +129,11 @@ def test_visible_claude_launch_appends_title_and_status_instruction(tmp_path: Pa
     assert "--append-system-prompt" in visible.command
     assert "Pentacle visible-session setup" in visible.command
     assert START_RULE in visible.command
+    assert launch.FIRST_ANSWER_INSTRUCTION in visible.command
     assert not set("'\"") & set(launch.VISIBLE_SESSION_METADATA_INSTRUCTION)
     assert "--append-system-prompt" not in worker.command
     assert START_RULE not in worker.command
+    assert launch.FIRST_ANSWER_INSTRUCTION not in worker.command
 
 
 def _codex_machine(tmp_path: Path) -> "launch.LocalMachine":

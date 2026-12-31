@@ -153,6 +153,11 @@ PRIVATE_WORK_INSTRUCTION = (
     "the user asked for at a set time, always write a full sentence that names its subject instead, for example: No new offers today."
 )
 
+FIRST_ANSWER_INSTRUCTION = (
+    "In your first answer to a message, already answer everything you can, except what the user wants separately or later. "
+    "Never only announce an answer that you could give now. "
+)
+
 # Visible, top-level seats are the operator's durable work surface. The idle
 # nudge remains a recovery mechanism, but it deliberately does not interrupt a
 # working provider. Injecting this launch contract prevents a busy new chat
@@ -170,6 +175,7 @@ VISIBLE_SESSION_METADATA_INSTRUCTION = (
     "and assigned to you: move it if needed, then run `agent-orch spec assign <stream_id> <spec_id>` with your own "
     "stream_id (PENTACLE_STREAM_ID). Questions, planning, review and memory work need no start. "
     "Execute these commands; do not merely describe them. "
+    f"{FIRST_ANSWER_INSTRUCTION}"
     "If you are only taking over a thread being reopened, work silently and end your first turn with exactly this line: Nothing new. "
     f"{THREAD_OUTCOME_INSTRUCTION}"
 )
