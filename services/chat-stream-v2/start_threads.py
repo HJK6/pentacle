@@ -118,6 +118,14 @@ class StartThreads:
         elif _work(msg) and (binding is None or not _started(binding)):
             raise origin_error()
 
+    async def reopens(self, msg):
+        """Whether this start brings back a closed thread that the operator asked for in Home."""
+        key, thread = msg.get("home_message_id"), msg.get("thread_id")
+        if not isinstance(key, str) or not isinstance(thread, str):
+            return False
+        return await self.ledger.store.submit(lambda conn: tags.setting(conn, tags.HOME_ROUTE) == "on"
+                                              and asked_back(conn, self.ledger.composite_stream, key, thread))
+
     def check_claim(self, conn, msg, binding):
         """Under the reservation lock, before capacity exemptions or any pane."""
         auth = msg.get("_auth_context") or {}

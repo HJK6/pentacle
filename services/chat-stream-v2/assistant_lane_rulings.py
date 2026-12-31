@@ -392,6 +392,15 @@ class AssistantLaneRulings:
         return {"state": "ready" if available else "unavailable", "source": source,
                 "stream_id": selected, "generation": generation}
 
+    @staticmethod
+    def _advisor_never_chosen_conn(conn) -> bool:
+        """No trace of a choice, also not of one that was taken back. The first loss notice only says that there is none."""
+        return not conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM kv WHERE k='assistant.guidelines.advisor' "
+            "OR k GLOB 'assistant.authority.*' AND NOT (k=? AND v=?)) "
+            "OR EXISTS (SELECT 1 FROM v2_assistant_lane_rulings WHERE authority_stream_id!='')",
+            (_AUTHORITY_LOSS_KEY, _canonical({"state": "unconfigured", "epoch": 1, "open": True}))).fetchone()[0]
+
     async def record_dead_shape(self, stream: str, generation: str, seat: dict, brief_file: str,
                                 *, recorded_by: str = '') -> None:
         try:
@@ -906,6 +915,10 @@ class AssistantLaneRulings:
         starts = getattr(self.server.spawnctl, "start_threads", None)
         if not known and starts is not None and (refusal := await starts.refusal(msg)):
             raise refusal
+        # Nobody could ever rule here. The start is checked again under the reservation lock.
+        if (not known and starts is not None and binding["state"] == "unconfigured"
+                and await self.store.submit(self._advisor_never_chosen_conn) and await starts.reopens(msg)):
+            return None
         decision = auth.get("wip_decision")
         if decision and (not known or prior["state"] not in ("release_blocked", "approved", "done")):
             raise VerbError("wip_override_not_blocked", "Retry the approved WIP refusal with the original key.")

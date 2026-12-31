@@ -183,3 +183,103 @@ def test_an_agent_starts_for_a_closed_thread_that_the_operator_wants_back(tmp_pa
         assert (shown["state"], shown["lead"]["stream_id"]) == ("open", "fixture:second")
         assert await start("open it again") == DENIED
     journey_of(tmp_path, monkeypatch, body)
+
+
+KV = "INSERT INTO kv(k,v) VALUES ('assistant.%s','%s')"
+RULING = ("INSERT INTO v2_assistant_lane_rulings(ruling_request_id,request_key,action,intent_digest,intent_json,requester_stream_id,"
+          "requester_generation,authority_stream_id,authority_generation,target_stream_id,target_generation,created_at,deadline,state) "
+          "VALUES ('earlier','earlier','session_close','x','{}','x','x','fixture:advisor','x','x','x',1,1,'done')")
+CHOSEN = {"lost": KV % ("authority.stream_id", "fixture:advisor"), "taken back": KV % ("authority.stream_id", ""),
+          "short sessions": KV % ("authority.session_kinds", '["spawn"]'), "saved shape": KV % ("authority.shape", "{}"),
+          "guided once": KV % ("guidelines.advisor", "{}"), "ruled once": RULING,
+          "seen lost": KV % ("authority.loss_notice", '{"epoch":2,"open":true,"state":"unconfigured"}')}
+
+
+@pytest.mark.usefixtures("virtual_submission_clock")
+def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatch):
+    """The documented commands over the socket. Any trace of an earlier advisor keeps the hold."""
+    async def body(h, client):
+        import asyncio
+        import json
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        from assistant_lane_rulings import AssistantLaneRulings
+        from home_handover import drain
+        from spawnctl import SpawnCtl
+        from test_assistant_composite_addressing import SEAT_A, SEAT_B
+        from test_assistant_home_protection import seat as connected
+        from test_one_way_threads import LANE, lanes
+        from test_send_semantics import HOST as SERVICE_HOST
+        from test_spawn_idempotency_key_honoring import _TokenTmux, _native_machine
+        from test_thread_direct import install_transcript
+        from test_thread_home_route import query, rpc
+        from test_thread_leads import seat as open_seat
+
+        class NativePane(_TokenTmux):
+            async def capture(self, name):
+                return "❯\n⏵⏵ bypass permissions"
+
+        pane, services = NativePane(), Path(__file__).resolve().parents[2]
+        ctl = SpawnCtl(h.store, h.sessions, tmux=pane, machine=_native_machine(tmp_path))
+        ctl.start_threads = StartThreads(h.ledger)
+        monkeypatch.setattr(h.server, "spawnctl", ctl)
+        monkeypatch.setattr(h.server, "lane_rulings", AssistantLaneRulings(h.server))
+        await h.server.lane_rulings._check_authority_loss()
+
+        async def command(*args):
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PENTACLE_", "AGENT_ORCH_"))}
+            env.update(PYTHONPATH=os.pathsep.join(map(str, (services / "agent-orch", services))), AGENT_ORCH_HOST_ID=SERVICE_HOST,
+                       HOME=str(tmp_path),
+                       AGENT_ORCH_WS_URL=f"ws://127.0.0.1:{h.server.port}", AGENT_ORCH_STREAM_ID=SEAT_A,
+                       AGENT_ORCH_STREAM_TOKEN="fixture-" + SEAT_A, AGENT_ORCH_TOKEN="",
+                       AGENT_ORCH_RUNTIME_DIR=str(tmp_path / "cli"))
+            done = await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "agent_orch.cli", *args],
+                                           env=env, capture_output=True, text=True, timeout=60)
+            assert done.stdout, done.stderr
+            return json.loads(done.stdout.splitlines()[-1])
+
+        async def start(key, thread, message):
+            return await command("spawn", "--thread", thread, "--home-message-id", message, "--role", "planner",
+                                 "--provider", "claude", "--objective", "Lead the thread", "--idempotency-key", key)
+
+        async def change(sql):
+            def write(conn):
+                with conn:
+                    conn.execute(sql)
+            await h.store.submit(write)
+
+        await h.store.submit(lanes(LANE))
+        install_transcript(h, monkeypatch)
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        async with connected(h, SEAT_A):
+            await open_seat(h, "fixture:first")
+            closed = (await rpc(h, "thread.open", h.desk, title="Balcony", lead="fixture:first", home_lane=LANE))["thread_id"]
+            await rpc(h, "thread.finish", thread_id=closed)
+            row, own = await say(h, client, "ongoing")
+            await classify(h, row, own, {"places": [h.thread]})
+            await drain(h.ledger)
+            await say(h, client, "open it again")
+            for number, (name, trace) in enumerate(CHOSEN.items()):
+                kept = await query(h, "SELECT k,v FROM kv")
+                await change(trace.replace("INSERT", "INSERT OR REPLACE", 1))
+                held = await start(f"held-{number}", closed, "open it again")
+                assert held["type"] == "spawn.pending_ruling", (name, held)
+                await change("DELETE FROM v2_assistant_lane_rulings")
+                await change("DELETE FROM kv WHERE k GLOB 'assistant.authority.*' OR k='assistant.guidelines.advisor'")
+                for saved in kept:
+                    if saved["k"].startswith("assistant.authority."):
+                        await change(f"INSERT INTO kv(k,v) VALUES ('{saved['k']}','{saved['v']}')")
+            # A new start for an open discussion waits as before.
+            assert (await start("ordinary", h.thread, "ongoing"))["type"] == "spawn.pending_ruling"
+            assert pane.created == 0
+            started = await start("again", closed, "open it again")
+            assert started["type"] == "spawn.ok" and pane.created == 1, started
+            assert [r["request_key"] for r in await query(h, "SELECT request_key FROM v2_assistant_lane_rulings")] == ["spawn:ordinary"]
+            revision = (await rpc(h, "thread.show", h.desk, thread_id=closed))["revision"]
+            shown = await command("thread-ledger", "thread", "reopen", closed, "--lead", started["stream_id"], "--json",
+                                  "--expected-revision", revision,
+                                  "--reason", "Asked for", "--ruling-message-id", "open it again")
+            assert (shown["state"], shown["lead"]["stream_id"]) == ("open", started["stream_id"]), shown
+    journey_of(tmp_path, monkeypatch, body)
