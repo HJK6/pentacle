@@ -12,7 +12,7 @@ from test_thread_post_wire import daemon
 from test_thread_registry import OPERATOR, command
 
 
-async def status_cli(h, action, *extra, changes=None):
+async def status_cli(h, action, *extra, changes=None, conflict=False):
     env = {"PATH": os.environ["PATH"], "PYTHONPATH": os.environ["PYTHONPATH"],
            "HOME": os.environ["HOME"], "AGENT_ORCH_STREAM_ID": h.source[0],
            "AGENT_ORCH_STREAM_TOKEN": h.token, "AGENT_ORCH_WS_URL": h.url,
@@ -28,6 +28,12 @@ async def status_cli(h, action, *extra, changes=None):
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+    if conflict:
+        assert proc.returncode == 1, (out, err)
+        result = json.loads(out)
+        assert result["type"] == "thread_ledger.thread.update.error"
+        assert result["error_code"] == "thread_revision_conflict"
+        return result
     assert proc.returncode == 0, (out, err)
     result = json.loads(out)
     assert result["type"] == f"thread_ledger.thread.{action}.ok"
@@ -111,6 +117,33 @@ async def test_authored_facts_and_retry_through_cli(tmp_path):
         assert await command(h, "show", h.thread) == previous
         after = await h.store.submit(snapshot)
         assert after == before
+
+
+@pytest.mark.asyncio
+async def test_stale_completion_can_be_corrected_through_cli(tmp_path):
+    from test_thread_finish import fence
+
+    async with daemon(tmp_path) as h:
+        await public_thread(h)
+        question = await input_source(h, "first", "Which colour?")
+        await input_source(h, "next", "And the door?")
+        latest = await input_source(h, "last", "And the trim?")
+        changes = [dict(kind="objective", text="Choose colours", source=question),
+                   dict(kind="progress", outcome="Suggested sage", done=True, source=question)]
+
+        async def save(**options):
+            return await status_cli(h, "update", "--key", "colours", changes=changes, **options)
+
+        await fence(h, "INSERT INTO v2_chat_send_fences(request_id,thread_id) VALUES ('moving',?)")
+        assert "latest_source" not in await save(conflict=True)
+        await fence(h, "DELETE FROM v2_chat_send_fences WHERE thread_id=?")
+        refused = await save(conflict=True)
+        assert (await status_cli(h, "status"))["events"] == []
+        assert refused["latest_source"] == latest
+        changes[1].update(source=refused["latest_source"], outcome="Sage, white door and trim")
+        assert (await save())["changed"] == 2
+        assert (await save())["first_sequence"] == 1
+        assert len((await status_cli(h, "status"))["events"]) == 2
 
 
 @pytest.mark.asyncio

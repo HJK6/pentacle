@@ -43,6 +43,14 @@ INVALID = "thread_status_invalid"
 SOURCE_ERRORS = (RetentionError, sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError)
 
 
+class StaleCompletion(ValueError):
+    """Only the public source identity is useful for a corrected save."""
+
+    def __init__(self, subject):
+        super().__init__("thread_revision_conflict")
+        self.latest_source = dict(zip(SOURCE_FIELDS, subject, strict=True))
+
+
 def initialize(conn):
     # An atomic batch preserves its original receipt even if it changed no facts.
     # Its changed records have contiguous per-thread sequences; empty batches have
