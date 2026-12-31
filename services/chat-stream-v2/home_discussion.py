@@ -373,6 +373,9 @@ def _selection_for_launch(conn, server, stream, key, dispatch, actor, generation
         if automatic:
             # The private line can change between delivery and registration on an update.
             prior.pop("context", None)
+            if not owner and not entry["home_decision"].get("agent"):
+                # Only registering the claimed target. A new default applies to future launches.
+                choice["planner"] = prior["planner"]
         if prior != choice:
             raise ValueError("home_discussion_authority_changed")
     return choice, principal, selected

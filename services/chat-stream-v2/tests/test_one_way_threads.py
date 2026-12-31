@@ -643,7 +643,7 @@ def test_a_failed_opening_leaves_no_thread_and_delivers_once(tmp_path, monkeypat
     journey_of(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("changed", ["none", "wording", "default"])
 def test_private_wording_can_change_before_registration(tmp_path, monkeypatch, changed):
     import comms
     import home_handover
@@ -672,7 +672,14 @@ def test_private_wording_can_change_before_registration(tmp_path, monkeypatch, c
 
         h.composite.thread_ledger, _ = await restart(h, h.ledger)
         previous = home_handover.context
-        if changed:
+        if changed == "default":
+            setting = thread_tags.setting
+
+            def new_default(conn, name, **options):
+                return "claude/claude-opus-5-6/high" if name == thread_tags.PLANNER else setting(conn, name, **options)
+
+            monkeypatch.setattr(thread_tags, "setting", new_default)
+        if changed == "wording":
             monkeypatch.setattr(home_handover, "context", lambda *args: previous(*args) + " revised")
         await native_event(h, target, wire, "user", "late-echo")
         for _ in range(3):
