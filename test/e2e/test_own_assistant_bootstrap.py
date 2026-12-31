@@ -444,3 +444,66 @@ def test_documented_report_examples_parse_and_validate_offline():
     assert payloads[1]['extras']['qa_review']['gate_evidence_digest'] == 'b' * 64
     assert payloads[2]['completion_kind'] == 'implementation_ready'
     assert payloads[2]['qa_attestation']['stream_id'] == 'local:independent-qa'
+
+
+@pytest.mark.parametrize('provider,choice', [('claude', 'claude/claude-opus-5-6/high'), ('codex', 'codex/gpt-6.3-astra/medium')])
+def test_setup_without_a_model_takes_the_default_and_says_so(tmp_path, monkeypatch, capsys, provider, choice):
+    Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model, arguments.effort = provider, None, None
+    assert '/'.join(bootstrap.bootstrap(arguments)['effective_tuple'].values()) == choice
+    assert capsys.readouterr().err == (f'Nova will run {choice}. To choose another model, add --model and --effort. '
+                                       'The command agent-orch models lists the names.\n')
+
+
+def test_setup_defaults_are_models_that_pentacle_knows():
+    from _shared.spawn_profiles import resolve_fresh_spawn
+    for provider, (model, effort) in bootstrap.DEFAULTS.items():
+        resolved = resolve_fresh_spawn(provider=provider, model=model, effort=effort)
+        assert (resolved['model'], resolved['effort']) == (model, effort)
+
+
+@pytest.mark.parametrize('model,effort,choice', [('gpt-6-luna', None, 'gpt-6-luna medium'), (None, 'high', 'gpt-6.3-astra high'),
+                                                 ('gpt-6-sol', 'low', 'gpt-6-sol low')])
+def test_what_the_person_names_wins_over_the_default(tmp_path, monkeypatch, model, effort, choice):
+    Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.model, arguments.effort = model, effort
+    assert ' '.join(list(bootstrap.bootstrap(arguments)['effective_tuple'].values())[1:]) == choice
+
+
+def test_a_provider_without_a_default_asks_for_the_model_before_anything_starts(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model, arguments.effort = 'gemini', None, None
+    with pytest.raises(bootstrap.SetupError, match='with --model and --effort'):
+        bootstrap.bootstrap(arguments)
+    assert service.spawns == [] and not arguments.private_workspace.exists()
+
+
+@pytest.mark.parametrize('case', ['changed', 'first', 'not proven', 'not ready'])
+def test_readback_accepts_only_a_change_that_the_service_recorded(tmp_path, monkeypatch, case):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model, arguments.effort = 'claude', None, None
+    first = bootstrap.bootstrap(arguments)
+    new = dict(service.sessions[0], stream_id='local:new', session_name='new', session_generation='second',
+               effective_model='claude-sonnet-5-6', effective_effort='low', bootstrap_state='ready')
+    if case == 'not ready':
+        new['bootstrap_state'] = 'starting'
+    service.sessions += [new, dict(stream_id='local:assistant', title='Nova', status='open')]
+    bound = service.sessions[0] if case == 'first' else new
+    binding = dict(type='assistant.binding.ok', stream_id=bound['stream_id'], generation=bound['session_generation'],
+                   source='durable' if case in ('changed', 'not ready') else 'env')
+    rpc = service.rpc
+    monkeypatch.setattr(service, 'rpc', lambda payload: binding if payload['type'] == 'assistant.binding' else rpc(payload))
+    monkeypatch.setitem(bootstrap.DEFAULTS, 'claude', ('claude-of-a-later-release', 'high'))
+    arguments = args(tmp_path, '--readback')
+    arguments.provider, arguments.model, arguments.effort = 'claude', None, None
+    if case in ('not proven', 'not ready'):
+        with pytest.raises(RuntimeError, match='restart readback failed'):
+            bootstrap.bootstrap(arguments)
+        return
+    checked = bootstrap.bootstrap(arguments)
+    assert checked['backend_stream_id'] == bound['stream_id'] and checked['activation'] == 'restart_binding_verified'
+    assert checked['effective_tuple']['model'] == ('claude-sonnet-5-6' if case == 'changed' else first['effective_tuple']['model'])

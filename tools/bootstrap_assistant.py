@@ -21,6 +21,10 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# What an assistant runs when the person names nothing else. An update never changes an assistant that is set up.
+DEFAULTS = {'claude': ('claude-opus-5-6', 'high'), 'codex': ('gpt-6.3-astra', 'medium')}
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--url', required=True)
@@ -29,8 +33,8 @@ def parser():
     p.add_argument('--name', required=True)
     p.add_argument('--provider', choices=('claude', 'codex', 'gemini'), required=True)
     p.add_argument('--account', help='explicit account alias; omission uses the target default')
-    p.add_argument('--model', required=True)
-    p.add_argument('--effort', required=True)
+    p.add_argument('--model', help='default: ' + ', '.join(f'{model} for {name}' for name, (model, _) in DEFAULTS.items()))
+    p.add_argument('--effort', help='default: ' + ', '.join(f'{effort} for {name}' for name, (_, effort) in DEFAULTS.items()))
     p.add_argument('--private-workspace', type=Path, required=True)
     p.add_argument('--instructions-file', type=Path, required=True)
     p.add_argument('--timeout', type=float, default=90)
@@ -62,6 +66,23 @@ def private_new(path: Path, data: str, *, replace=False):
             os.link(temporary, path)  # fails closed on an existing file or symlink
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def choose(args):
+    """Fill in what was not named and say what the assistant will run."""
+    model, effort = DEFAULTS.get(args.provider, (None, None))
+    if args.model is None or args.effort is None:
+        receipt = args.private_workspace.expanduser() / 'assistant-receipt.json'
+        if args.readback and receipt.is_file():
+            saved = json.loads(receipt.read_text(encoding='utf-8'))['requested_tuple']
+            model, effort = saved['model'], saved['effort']
+        elif model is None:
+            raise SetupError(f'Name the model and the effort for {args.provider} with --model and --effort. '
+                             'The command agent-orch models lists the names.')
+        args.model, args.effort = args.model or model, args.effort or effort
+    if not args.readback:
+        print(f'{args.name} will run {args.provider}/{args.model}/{args.effort}. To choose another model, add --model and '
+              '--effort. The command agent-orch models lists the names.', file=sys.stderr)
 
 
 def prepare(args):
@@ -169,6 +190,7 @@ def likely(args):
 
 
 def bootstrap(args):
+    choose(args)
     workspace, credential, instructions, text, paths = prepare(args)
     plan = {'schema_version': 1, 'url': args.url, 'physical_host': args.physical_host,
             'name': args.name, 'requested_tuple': {'provider': args.provider,
@@ -191,24 +213,30 @@ def bootstrap(args):
             raise ValueError('readback inputs differ from the preserved bootstrap receipt')
         with authenticated_operator_connection(args.url, credential, args.timeout) as operator:
             binding = operator.rpc({'type': 'assistant.binding'})
-            inspection = operator.rpc({'type': 'inspect_stream', 'stream_id': receipt['backend_stream_id']})
+            # Only a handover that the service itself proved writes this record. The receipt names the first assistant.
+            moved = binding.get('source') == 'durable'
+            bound = binding.get('stream_id') if moved else receipt['backend_stream_id']
+            inspection = operator.rpc({'type': 'inspect_stream', 'stream_id': bound})
             composite = operator.rpc({'type': 'inspect_stream', 'stream_id': receipt['composite_stream_id']})
             lifecycle = operator.rpc({'type': 'assistant.lifecycle', 'action': 'inspect',
-                                      'target_stream_id': receipt['backend_stream_id']})
+                                      'target_stream_id': bound})
         session = inspection.get('session') or {}
         effective = {'provider': session.get('provider'), 'model': session.get('effective_model'),
                      'effort': session.get('effective_effort')}
         if (binding.get('type') != 'assistant.binding.ok'
-                or binding.get('stream_id') != receipt['backend_stream_id']
-                or binding.get('generation') != receipt['backend_generation']
-                or session.get('session_generation') != receipt['backend_generation']
-                or session.get('bootstrap_state') != 'ready'
-                or effective != receipt['effective_tuple'] or session.get('role') != 'assistant'
-                or not selected_account_matches(session, args)
-                or (args.account is not None and session.get('account_binding') != receipt.get('account_binding'))
+                or session.get('session_generation') != binding.get('generation')
+                or session.get('bootstrap_state') != 'ready' or session.get('role') != 'assistant'
+                or not moved and (binding.get('stream_id') != receipt['backend_stream_id']
+                    or binding.get('generation') != receipt['backend_generation']
+                    or effective != receipt['effective_tuple']
+                    or not selected_account_matches(session, args)
+                    or (args.account is not None and session.get('account_binding') != receipt.get('account_binding')))
                 or session.get('parent_stream_id') or (lifecycle.get('target') or {}).get('eligible') is not True
                 or (composite.get('session') or {}).get('title') != args.name):
             raise RuntimeError('restart readback failed exact binding/readiness/title verification')
+        if moved:
+            receipt = {**receipt, 'backend_stream_id': binding['stream_id'], 'backend_generation': binding['generation'],
+                       'effective_tuple': effective, 'model_changed_since_setup': effective != receipt['effective_tuple']}
         return {**receipt, 'activation': 'restart_binding_verified', 'binding': binding}
     earlier = unfinished(paths[4], plan)
     workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
