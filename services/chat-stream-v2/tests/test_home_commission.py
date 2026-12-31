@@ -206,6 +206,7 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
         import subprocess
         import sys
         from assistant_lane_rulings import AssistantLaneRulings
+        from commissioner_capacity import CommissionerCapacity
         from home_handover import drain
         from spawnctl import SpawnCtl
         from test_assistant_composite_addressing import SEAT_A, SEAT_B
@@ -224,6 +225,7 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
         pane, services = NativePane(), Path(__file__).resolve().parents[2]
         ctl = SpawnCtl(h.store, h.sessions, tmux=pane, machine=_native_machine(tmp_path))
         ctl.start_threads = StartThreads(h.ledger)
+        ctl.commissioner_claim = CommissionerCapacity(h.server).prepare_claim
         monkeypatch.setattr(h.server, "spawnctl", ctl)
         monkeypatch.setattr(h.server, "lane_rulings", AssistantLaneRulings(h.server))
         await h.server.lane_rulings._check_authority_loss()
@@ -240,9 +242,9 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
             assert done.stdout, done.stderr
             return json.loads(done.stdout.splitlines()[-1])
 
-        async def start(key, thread, message):
-            return await command("spawn", "--thread", thread, "--home-message-id", message, "--role", "planner",
-                                 "--provider", "claude", "--objective", "Lead the thread", "--idempotency-key", key)
+        async def start(key, thread, message, *more, role="planner"):
+            return await command("spawn", "--thread", thread, "--home-message-id", message, "--role", role,
+                                 "--provider", "claude", "--objective", "Lead the thread", "--idempotency-key", key, *more)
 
         async def change(sql):
             def write(conn):
@@ -273,10 +275,28 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
                         await change(f"INSERT INTO kv(k,v) VALUES ('{saved['k']}','{saved['v']}')")
             # A new start for an open discussion waits as before.
             assert (await start("ordinary", h.thread, "ongoing"))["type"] == "spawn.pending_ruling"
+            # So does a reopening that asks to go past a limit.
+            assert (await start("limit", closed, "open it again", "--pool-override-reason", "Needed", "--pool-authority-ref",
+                                "none"))["type"] == "spawn.pending_ruling"
+            assert (await start("cap", closed, "open it again", "--wip-override", "Needed", role="lead"))[
+                "error_code"] == "wip_override_not_blocked"
+            # An advisor chosen between the check and the reservation stops the start.
+            with monkeypatch.context() as patch:
+                asked = ctl.start_threads.reopens
+
+                async def meanwhile(msg):
+                    answer = await asked(msg)
+                    await change(CHOSEN["lost"])
+                    return answer
+                patch.setattr(ctl.start_threads, "reopens", meanwhile)
+                late = await start("late", closed, "open it again")
+                assert late.get("error_code") == "spawn_advisor_chosen", late
+            await change("DELETE FROM kv WHERE k='assistant.authority.stream_id'")
             assert pane.created == 0
             started = await start("again", closed, "open it again")
             assert started["type"] == "spawn.ok" and pane.created == 1, started
-            assert [r["request_key"] for r in await query(h, "SELECT request_key FROM v2_assistant_lane_rulings")] == ["spawn:ordinary"]
+            held = await query(h, "SELECT request_key FROM v2_assistant_lane_rulings")
+            assert {row["request_key"] for row in held} == {"spawn:ordinary", "spawn:limit"}
             revision = (await rpc(h, "thread.show", h.desk, thread_id=closed))["revision"]
             shown = await command("thread-ledger", "thread", "reopen", closed, "--lead", started["stream_id"], "--json",
                                   "--expected-revision", revision,

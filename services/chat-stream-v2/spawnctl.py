@@ -2631,7 +2631,7 @@ class SpawnCtl:
         # Capability/provenance metadata must not break a pre-hotfix explicit retry.
         msg = msg.get("_routing_wire", msg)
         volatile = {"request_id", "idempotency_key", "objective_supported", "objective_source", "_verified_continuation",
-                    "_start_thread", "_thread_operation", "_handoff_source_generation"}
+                    "_start_thread", "_thread_operation", "_handoff_source_generation", "_without_advisor"}
         canonical = {k: msg[k] for k in sorted(msg) if k not in volatile}
         if isinstance(canonical.get("_auth_context"), dict):
             canonical["_auth_context"] = {key: value for key, value in canonical["_auth_context"].items()

@@ -1703,8 +1703,10 @@ after the thread was closed. The thread keeps its lane unless `--home-lane`
 names another one.
 
 Unless the advisor is disabled, other new starts by the desk wait for a ruling,
-also where nobody can give one. This one starts at once if no advisor was ever
-chosen. After any earlier choice of an advisor it waits like the others.
+also where nobody can give one. This one starts at once if the installation has
+no stored trace of an advisor. With one, or with an override of a limit, it does
+not. A start that is already held stays held when it is repeated word for word.
+It needs a new key.
 
 ```sh
 agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID --role planner --objective "..." --initial-prompt "..."

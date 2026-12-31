@@ -208,6 +208,15 @@ def _commission_digest(intent: dict[str, Any]) -> str:
     return _digest({key: value for key, value in intent.items() if key not in excluded})
 
 
+def advisor_never_chosen_conn(conn: sqlite3.Connection) -> bool:
+    """No stored trace of an advisor, also not of one that was taken back. The first loss notice only says that there is none."""
+    return not conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM kv WHERE k='assistant.guidelines.advisor' "
+        "OR k GLOB 'assistant.authority.*' AND NOT (k=? AND v=?)) "
+        "OR EXISTS (SELECT 1 FROM v2_assistant_lane_rulings WHERE authority_stream_id!='')",
+        (_AUTHORITY_LOSS_KEY, _canonical({"state": "unconfigured", "epoch": 1, "open": True}))).fetchone()[0]
+
+
 def _spawn_intent(row, expected=None):
     identity = ("request_key", "intent_digest", "requester_stream_id", "requester_generation", "target_stream_id")
     if not row or row["action"] != "spawn" or not row["covered"] or expected and any(row[k] != expected[k] for k in identity):
@@ -391,15 +400,6 @@ class AssistantLaneRulings:
                          and generation)
         return {"state": "ready" if available else "unavailable", "source": source,
                 "stream_id": selected, "generation": generation}
-
-    @staticmethod
-    def _advisor_never_chosen_conn(conn) -> bool:
-        """No trace of a choice, also not of one that was taken back. The first loss notice only says that there is none."""
-        return not conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM kv WHERE k='assistant.guidelines.advisor' "
-            "OR k GLOB 'assistant.authority.*' AND NOT (k=? AND v=?)) "
-            "OR EXISTS (SELECT 1 FROM v2_assistant_lane_rulings WHERE authority_stream_id!='')",
-            (_AUTHORITY_LOSS_KEY, _canonical({"state": "unconfigured", "epoch": 1, "open": True}))).fetchone()[0]
 
     async def record_dead_shape(self, stream: str, generation: str, seat: dict, brief_file: str,
                                 *, recorded_by: str = '') -> None:
@@ -915,13 +915,16 @@ class AssistantLaneRulings:
         starts = getattr(self.server.spawnctl, "start_threads", None)
         if not known and starts is not None and (refusal := await starts.refusal(msg)):
             raise refusal
-        # Nobody could ever rule here. The start is checked again under the reservation lock.
-        if (not known and starts is not None and binding["state"] == "unconfigured"
-                and await self.store.submit(self._advisor_never_chosen_conn) and await starts.reopens(msg)):
-            return None
         decision = auth.get("wip_decision")
         if decision and (not known or prior["state"] not in ("release_blocked", "approved", "done")):
             raise VerbError("wip_override_not_blocked", "Retry the approved WIP refusal with the original key.")
+        # Nobody could rule here. A start past a limit waits all the same. The mark repeats the
+        # advisor check under the reservation lock, where the origin is checked again too.
+        from account_runtime import pool_override_requested
+        if (not known and starts is not None and binding["state"] == "unconfigured" and not pool_override_requested(msg)
+                and await self.store.submit(advisor_never_chosen_conn) and await starts.reopens(msg)):
+            msg["_without_advisor"] = True
+            return None
         spawnctl = self.server.spawnctl
         spec_id = str(message.get("spec_id") or "")
         item = None
