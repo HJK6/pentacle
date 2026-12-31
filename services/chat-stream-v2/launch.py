@@ -170,6 +170,7 @@ VISIBLE_SESSION_METADATA_INSTRUCTION = (
     "and assigned to you: move it if needed, then run `agent-orch spec assign <stream_id> <spec_id>` with your own "
     "stream_id (PENTACLE_STREAM_ID). Questions, planning, review and memory work need no start. "
     "Execute these commands; do not merely describe them. "
+    "If you are only taking over a thread being reopened, work silently and end your first turn with exactly this line: Nothing new. "
     f"{THREAD_OUTCOME_INSTRUCTION}"
 )
 

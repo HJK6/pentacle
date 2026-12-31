@@ -427,3 +427,40 @@ def test_a_reopened_thread_gives_its_lead_the_chat(tmp_path, monkeypatch, known)
             assert saved["changed"] == 2
     monkeypatch.chdir(tmp_path)
     _run(tmp_path, run, front_desk=True)
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_reopening_start_is_private_in_chat_and_after_another_lead(tmp_path, monkeypatch, delivered):
+    from unittest.mock import AsyncMock
+    from test_thread_registry import desk_reopen
+    from start_threads import StartThreads
+    from thread_turns import mark_private_line
+
+    async def body(h, client, read, hand_over):
+        tid, agent = h.first["thread_id"], "fixture:reopened"
+        await command(h, "finish", tid)
+        await h.store.open_session("fixture", "reopened", provider="claude", pane_status="pane_alive")
+        h.store.mark_last_line = mark_private_line
+        h.store.on_spawn_delivered = StartThreads.launched
+        brief = SpawnCtl._compose_spawn_brief("a" * 512, parent_stream_id="fixture:assistant-backend-123", spawn_id="spawn-abc")
+        wire, receipt = await h.server.spawnctl._prepare_brief(brief, AsyncMock(), stage_host="fixture", delivery_receipt={})
+        if delivered:
+            await h.store.set_spawn_outcome("fixture", "reopened", "delivered", request_id="spawn-abc",
+                start_thread=dict(front_desk=True, thread_id=tid), delivery_evidence="staged_pointer", delivery_receipt=receipt)
+        await says(h, agent, wire, "start", role="user")
+        await desk_reopen(h, tid, "again", lead=agent)
+        await says(h, agent, "Nothing new.", "quiet")
+        await says(h, agent, "What can you report?", "question", role="user")
+        await says(h, agent, "A real result.", "result")
+        await says(h, agent, wire, "copy", role="user")
+        await says(h, agent, "Nothing new.", "literal")
+        await read()
+        await command(h, "lead.set", tid, stream=SEAT_B, caller=seat(h, SEAT_A))
+        expected = ([] if delivered else ["Nothing new."]) + ["A real result.", "Nothing new."]
+        assert [text for who, text in spoken(await read()) if who == agent] == expected
+        rows = await h.store.fetch_session_event_tail(agent, limit=30)
+        prompt, reply, *rest = await h.store.project_session_events(rows)
+        assert prompt["raw"].get("private_thread_start", False) is delivered
+        assert reply["raw"].get("private_last_line", False) is delivered
+        assert all(not ({"private_thread_start", "private_last_line"} & row["raw"].keys()) for row in rest)
+    journey(tmp_path, monkeypatch, body)

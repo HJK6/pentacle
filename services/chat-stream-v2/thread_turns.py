@@ -25,6 +25,7 @@ SPOKEN = """CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.kin
     AND COALESCE(json_extract(event_json,'$.raw.is_sidechain'),0)=0
     AND trim(COALESCE(json_extract(event_json,'$.text'),''))<>'' END"""
 # The live Chat hides these last lines by the same rule (privateTurns.ts). A test compares both files.
+START_REPLY = "Nothing new."
 LAST_LINE = re.compile(r"nothing new|next update in [0-9]{1,5} minutes?|that was the complete result")
 PRIVATE_NOTICE = re.compile(r"\[pentacle-notice:(?:thread_status_reminder:|plus-lane-|plus-title-|home-question:)")
 TURN_START = f"""CASE WHEN json_valid(event_json) THEN {boundary.INPUT} OR {boundary.FINAL}
@@ -163,8 +164,29 @@ def _fixed(text):
     return LAST_LINE.fullmatch(" ".join(re.sub(r"[*_`>\"“”]", "", text).split()).rstrip(".!").lower())
 
 
+def _thread_start(conn, row, event):
+    """Only the first input of this run can be the staged pointer the desk actually delivered."""
+    from store import _nonempty_client_binding
+    from tell_proof import delivery_wire
+    key = (event.get("raw") or {}).get("tell_id")
+    if not isinstance(key, str) or not key.startswith("spawn-") or _nonempty_client_binding(event):
+        return False
+    host, _, name = row["stream_id"].partition(":")
+    if not conn.execute("""SELECT 1 FROM v2_spawn_outcomes o JOIN v2_start_threads USING(host,session_name,request_id)
+            JOIN sessions s USING(host,session_name)
+            WHERE o.host=? AND o.session_name=? AND o.request_id=? AND s.created_at=?
+              AND front_desk=1 AND thread_id IS NOT NULL AND o.state='delivered'
+              AND json_extract(o.delivery_receipt,'$.transport')='staged'
+              AND json_extract(o.delivery_receipt,'$.pointer')=?""",
+            (host, name, key, row["session_created_at"], delivery_wire(event))).fetchone():
+        return False
+    with closing(boundary.events(conn, row["stream_id"], row["session_created_at"], boundary.INPUT, 1,
+                                 through=row["event_id"] - 1)) as previous:
+        return next(previous, None) is None
+
+
 def _private_last_line(conn, row):
-    """The fixed last line of a turn that a private notice or the lead's own timer or helper began. Nobody asked for it."""
+    """Check the final line against what began its turn, both for display and for filing."""
     event = json.loads(row["event_json"])
     if not _fixed(event["text"]) or not tags.is_turn_final(event):
         return False
@@ -174,7 +196,8 @@ def _private_last_line(conn, row):
         for found in earlier:
             start = json.loads(found["event_json"])
             if start["kind"] in ("USER", "TELL"):
-                return start["kind"] == "USER" and PRIVATE_NOTICE.match(start.get("text") or "") is not None
+                return (start["kind"] == "USER" and PRIVATE_NOTICE.match(start.get("text") or "") is not None
+                        or event["text"] == START_REPLY and not event.get("attachments") and _thread_start(conn, found, start))
             if start["kind"] == "ASSIST_TEXT":
                 return woken
             woken = True
@@ -182,16 +205,19 @@ def _private_last_line(conn, row):
 
 
 def mark_private_line(conn, event):
-    """Tells every page which last line it hides. A page can begin inside the turn and then not see what began it."""
+    """Mark the start and final line independently so a page may begin inside the turn."""
     text = event.get("text")
-    if event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text):
+    start = event.get("kind") in ("USER", "TELL") and str((event.get("raw") or {}).get("tell_id", "")).startswith("spawn-")
+    if not start and (event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text)):
         return event
     try:
-        if not (row := tags.bound_event(conn, event.get("daemon_seq"))) or not _private_last_line(conn, row):
+        row = tags.bound_event(conn, event.get("daemon_seq"))
+        if not row or not (_thread_start(conn, row, event) if start else _private_last_line(conn, row)):
             return event
     except (RetentionError, sqlite3.Error, ValueError):
         return event  # The mark is only a hint. A lost archive must not stop the message.
-    return {**event, "raw": {**(event.get("raw") or {}), "private_last_line": True}}
+    mark = "private_thread_start" if start else "private_last_line"
+    return {**event, "raw": {**(event.get("raw") or {}), mark: True}}
 
 
 def _file(conn, period):

@@ -945,7 +945,8 @@ class ThreadLedger:
                 asked = shlex.quote(str(args.get("ruling_message_id") or "MESSAGE_ID"))
                 raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent with agent-orch "
                                  f"spawn --thread {args['thread_id']} --home-message-id={asked} and its role and "
-                                 "objective. Its brief names the thread and lets it wait for the reopening. Then repeat "
+                                 "objective. Name the thread in the brief and tell the agent to wait silently for the "
+                                 "reopening and end its first turn with exactly this line: Nothing new. Then repeat "
                                  "this command with --lead and the agent's stream" if again else
                                  "thread_open_lead_required: hand the message over with places, which opens the thread "
                                  "with its lead, or open it with --lead and --home-lane")
