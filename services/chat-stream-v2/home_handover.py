@@ -446,14 +446,26 @@ def _answer(conn, part, source, receipt):
 
 
 def _said_before(conn, source, final):
-    """A fixed line is for the service. A person gets the lead's last words before it in the same turn."""
-    with closing(boundary.events(conn, final["stream_id"], final["session_created_at"], thread_turns.SPOKEN,
-                                 thread_turns.PAGE, through=final["event_id"] - 1)) as earlier:
+    """A fixed line is for the service. A person gets the lead's last words before it in the same turn.
+
+    They count only with the transcript and the time of the turn, and before anything else woke the lead.
+    In doubt the desk answers."""
+    start, end = tags.instant(source["event_ts"]), tags.instant(final["event_ts"])
+    words, woken = None, None
+    with closing(boundary.events(conn, final["stream_id"], final["session_created_at"],
+                                 f"{thread_turns.SPOKEN} OR {thread_turns.TURN_START}", thread_turns.PAGE,
+                                 through=final["event_id"] - 1)) as earlier:
         for found in earlier:
             if found["event_id"] <= source["event_id"]:
+                if words and (woken is None or tags.instant(words["event_ts"]) < woken):
+                    return words
                 break
-            if not thread_turns._fixed(json.loads(found["event_json"])["text"]):
-                return found
+            event, at = json.loads(found["event_json"]), found["event_ts"] and tags.instant(found["event_ts"])
+            if event["kind"] != "ASSIST_TEXT":
+                words, woken = None, min(woken or end, at or start)
+            elif (not words and at and start <= at <= end and boundary._transcript(found) == boundary._transcript(final)
+                    and not thread_turns._fixed(event["text"])):
+                words = found
     raise ValueError("home_answer_unverified")
 
 
