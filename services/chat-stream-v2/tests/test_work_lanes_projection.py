@@ -272,7 +272,8 @@ def test_members_working_red_caps_and_surfaces(beyond):
         else:
             member = inventory["lanes"][0]["members"][0]
             assert member["seats_total"] == 9 and len(member["seats"]) == 8
-            assert all(s["stream_id"] != "host-a:z-eligible" for s in member["seats"])
+            assert member["seats"][0]["stream_id"] == "host-a:z-eligible"
+            assert member["seats"][0]["activity"] == "working"
         for projection in (inventory["lanes"][0], listed["lanes"][0], shown["projection"]):
             _assert_working(projection)
     run(body)

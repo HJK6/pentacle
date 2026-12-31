@@ -41,6 +41,22 @@ def test_dead_pane_seat_is_offline_even_if_last_seen_working():
     assert row["seats"][0]["activity"] == "offline"
 
 
+def test_working_seats_can_fill_preview_without_changing_lead():
+    live = {"online": True, "session_generation": "g1", "pane_status": "pane_alive"}
+    sessions = {
+        "host-a:lead": seat("lead", **live, busy=True, busy_reasons=["child_seat"]),
+        "host-a:nexus": seat("nexus", **live, busy=True, busy_reasons=["background"]),
+        **{f"host-a:w{i}": seat("worker", working=True) for i in reversed(range(6))},
+        "host-a:qa": seat("qa", busy=True, busy_reasons=["generating"]),
+    }
+    (row,) = attribute_members([MEMBER], sessions, None)
+    assert row["seats_total"] == 9
+    assert [s["stream_id"] for s in row["seats"]] == [
+        "host-a:nexus", *(f"host-a:w{i}" for i in range(6)), "host-a:qa"]
+    assert row["lead_seat"]["stream_id"] == "host-a:lead"
+    assert row["lead_seat"]["activity"] == "idle"
+
+
 def test_seat_cap_and_signature_ignores_last_activity():
     sessions = {f"host-a:w{i}": seat("worker", last_activity=str(i)) for i in range(10)}
     (row,) = attribute_members([MEMBER], sessions, None)

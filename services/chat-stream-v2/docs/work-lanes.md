@@ -758,7 +758,7 @@ Spec: lane tracking minimal (D1–D2).
 
 Each projected member (inventory, list and `show --members`) adds:
 
-- `seats` (≤ 8, ordered lead, nexus, planner, worker, qa, other, then by stream), each `{stream_id, role, host, visibility, parent_stream_id, activity: working|idle|offline|unknown, last_activity}`, and `seats_total`. Attribution requires a qualifying open seat on the item through its effective assignment or an explicit grant. Context tags alone confer no attendance.
+- `seats` lists up to eight agents, working agents first. Within each group, seats are ordered by role (lead, nexus, planner, worker, qa, other), then by stream. Each seat has `{stream_id, role, host, visibility, parent_stream_id, activity: working|idle|offline|unknown, last_activity}`. `seats_total` counts all attributed seats. Attribution requires a qualifying open seat on the item through its effective assignment or an explicit grant. Context tags alone confer no attendance.
 - `lead_seat` identifies the qualifying live lead or nexus on the item, or is null. The front desk is excluded from item attendance and ownership. Clients show the item's own stored stage, with or without a lead. Without `seats_total` the number of seats is unknown, not zero.
 - `open_questions {count, first_question_id}` counts matching open operator cards that are due for an answer. The oldest due question supplies `first_question_id`. When every question for an item is snoozed, the count is zero and the ID is null. The underlying question snapshot still includes the item while any question for it is open. Counts may lag by one refresh pass.
 
