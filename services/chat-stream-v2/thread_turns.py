@@ -114,7 +114,9 @@ def _periods(conn, parent):
         FROM v2_thread_events e JOIN v2_thread_lead_events l USING(sequence) JOIN v2_threads t USING(thread_id)
         WHERE t.stream_id=? AND e.operation='lead_set' AND l.lead_stream_id<>'' AND l.lead_generation<>''
           AND NOT EXISTS (SELECT 1 FROM v2_thread_turn_periods p WHERE p.assignment_sequence=e.sequence)
-          AND (home OR EXISTS (SELECT 1 FROM v2_thread_chats c WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*'))
+          AND (home OR EXISTS (SELECT 1 FROM (SELECT thread_id,spawn_key FROM v2_thread_chats
+              UNION ALL SELECT thread_id,spawn_key FROM v2_thread_former_chats) c
+              WHERE c.thread_id=e.thread_id AND c.spawn_key GLOB 'thread-chat-*'))
         ORDER BY e.sequence""", (parent,)) if row["home"] or thread_chat.operator_opened(conn, row["thread_id"])]
 
 

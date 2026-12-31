@@ -1,5 +1,5 @@
 """A continuing Home request keeps its first answer. The service asks the same lead for the result once it is due."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 from pathlib import Path
@@ -525,3 +525,96 @@ def test_the_private_hint_is_hidden_and_has_no_command(tmp_path, monkeypatch):
     name, note = HOME_NAME_HINT + '"A ] title".]', HOME_WAKE_HINT + "example.]"
     assert has_home_hint("User words" + name) and has_home_hint("User words" + note)
     assert {name.strip(), note.strip()} <= _private_provider_spans(["User words" + name + note])
+
+
+async def spoken(h, text, identity, *, final=True, session=None, at=None):
+    """One text of the lead's turn. Only the last one ends it."""
+    from claude_jsonl_norm import normalize_claude_jsonl_record
+    host, name = SEAT_B.split(":", 1)
+    event, = normalize_claude_jsonl_record({
+        "type": "assistant", "sessionId": session or "native-" + name, "uuid": identity,
+        "timestamp": at or thread_tags.timestamp(),
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}],
+                    "stop_reason": "end_turn" if final else "tool_use"}}, host=host, session_name=name)
+    await h.store.append_session_event(SEAT_B, event, identity=identity, limit=100)
+
+
+@pytest.mark.parametrize("line", ["Nothing new.", "**Next update in 60 minutes.**", "That was the complete result."])
+@pytest.mark.parametrize("before", [["I look first.", "The lane is requested."], []])
+def test_a_fixed_line_is_no_answer_to_a_person(tmp_path, monkeypatch, line, before):
+    """The words before it in the same turn are the answer. Without any the desk answers."""
+    async def body(h, client):
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        await spoken(h, "Words of an earlier turn", "earlier")
+        row, _ = await deliver(h, client, monkeypatch)
+        for number, text in enumerate(before):
+            await spoken(h, text, f"before-{number}", final=False)
+        await spoken(h, line, "line")
+        await ThreadLedgerFiling(h.ledger).tick()
+        for _ in range(2):
+            await pump(h)
+        assert await linked(client) == before[-1:]
+        part, = (await pending(h, row))["home_parts"]
+        assert part["state"] == ("result_open" if before else "returned") and len(await returns(h)) == (not before)
+        if before:
+            await ask(h, monkeypatch)
+            question, = await questions(h)
+            assert json.dumps(before[-1]) in question["body"] and "Nothing you said later reached them" in question["body"]
+            await answer(h, "The lane is ready", "result", time.time())
+            await ask(h, monkeypatch)
+            assert await linked(client) == [before[-1], "The lane is ready"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("case", ["before the message", "after the line", "other transcript"])
+def test_words_saved_late_from_outside_the_turn_are_no_answer(tmp_path, monkeypatch, case, real):
+    async def body(h, client):
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        now = datetime.now(timezone.utc)
+        at = {"before the message": now - timedelta(seconds=1), "after the line": now + timedelta(hours=1)}.get(case)
+        row, _ = await deliver(h, client, monkeypatch, ongoing=False)
+        if real:
+            await spoken(h, "The lane is requested.", "real", final=False)
+        await spoken(h, "Words of another request", "late", final=False, at=at and thread_tags.timestamp(at),
+                     session="other" if case == "other transcript" else None)
+        await spoken(h, "Nothing new.", "line")
+        await ThreadLedgerFiling(h.ledger).tick()
+        for _ in range(2):
+            await pump(h)
+        assert await linked(client) == ["The lane is requested."] * real
+        assert (await pending(h, row))["home_parts"][0]["state"] == ("answered" if real else "returned")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("saved", ["in order", "late"])
+def test_words_after_another_wake_are_no_answer(tmp_path, monkeypatch, saved):
+    """They can belong to what woke the lead. Words before it still answer the person."""
+    from test_thread_new_agent_history import WAKE
+
+    async def body(h, client):
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        row, _ = await deliver(h, client, monkeypatch, ongoing=False)
+        if saved == "in order":
+            await spoken(h, "The lane is requested.", "real", final=False)
+            await native_event(h, SEAT_B, WAKE, "user", "wake")
+            await spoken(h, "The helper is done.", "other", final=False)
+        else:
+            at = thread_tags.timestamp(datetime.now(timezone.utc) + timedelta(milliseconds=50))
+            await native_event(h, SEAT_B, WAKE, "user", "wake")
+            await spoken(h, "The helper is done.", "other", final=False, at=at)
+
+            def swap(conn):
+                """The wake was saved after the words about it."""
+                with conn:
+                    first, last = [r[0] for r in conn.execute("""SELECT event_id FROM session_event_tail
+                        WHERE stream_id=? ORDER BY event_id DESC LIMIT 2""", (SEAT_B,))][::-1]
+                    for old, new in ((first, -1), (last, first), (-1, last)):
+                        conn.execute("UPDATE session_event_tail SET event_id=? WHERE event_id=?", (new, old))
+            await h.store.submit(swap)
+        await spoken(h, "Nothing new.", "line", at=thread_tags.timestamp(datetime.now(timezone.utc) + timedelta(seconds=1)))
+        await ThreadLedgerFiling(h.ledger).tick()
+        for _ in range(2):
+            await pump(h)
+        assert await linked(client) == (["The lane is requested."] if saved == "in order" else [])
+    journey_of(tmp_path, monkeypatch, body)

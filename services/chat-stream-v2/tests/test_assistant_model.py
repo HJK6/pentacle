@@ -8,12 +8,14 @@ import pytest
 
 import assistant_model
 import handoff
+from provider_accounts import AccountError
 from sessions import VerbError
 from store import Store
 import store_host_transfer
+from test_account_rotation import binding
 import test_send_semantics
 from test_assistant_composite_addressing import COMPOSITE_CHAT, HOST, SEAT_A, _run
-from test_thread_account_handoff import PromptPane
+from test_thread_account_handoff import PromptPane, named_accounts
 from test_thread_spawn import SpawnCtl, _native_machine
 import thread_registry
 
@@ -785,5 +787,74 @@ def test_the_tick_overtakes_no_message_that_the_worker_has_in_hand(tmp_path, mon
         await h.model.tick()
         await landed(h, "second")
         assert h.dispatched[2:] == [("first", new), ("second", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+async def on_account(h, alias):
+    """The assistant runs on an account of its own. The default is another one."""
+    await named_accounts(h, h.model.ctl)
+    bound = binding(alias, host=HOST, provider="claude").public()
+    await h.store.submit(lambda conn: (conn.execute(
+        "UPDATE sessions SET account_binding=? WHERE session_name=?", (json.dumps(bound), SEAT_A.split(":")[1])), conn.commit()))
+    await h.sessions.refresh()
+    return dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+
+
+@pytest.mark.parametrize("who", ["assistant", "owner"])
+def test_the_change_keeps_the_account_of_the_assistant(tmp_path, monkeypatch, who):
+    async def body(h):
+        own = await on_account(h, "spare")
+        done = await settled(h, SECOND, own if who == "assistant" else OWNER)
+        assert done["change"]["state"] == "complete", done
+        row = await h.store.fetch_session(*done["stream_id"].split(":"))
+        assert (row["effective_model"], row["account_binding"]["alias"]) == ("claude-sonnet-5-6", "spare")
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_the_assistant_gets_no_right_to_choose_an_account(tmp_path, monkeypatch):
+    async def body(h):
+        own = {**await on_account(h, "spare"), "service_authenticated": True}
+        kept = dict(_assistant_model=True, _account_carried=True, account="spare", handoff=True,
+                    handoff_from_stream_id=SEAT_A, idempotency_key="assistant-model:x", _auth_context=own)
+        await h.model.ctl.account_runtime.authorize_choice(kept)
+        for other in (dict(account="primary"), dict(handoff_from_stream_id="localhost:seat-b"), dict(_assistant_model=False),
+                      dict(_auth_context={**own, "session_generation": "earlier"}),
+                      dict(_auth_context={**own, "token_verified": False})):
+            with pytest.raises(AccountError) as refused:
+                await h.model.ctl.account_runtime.authorize_choice({**kept, **other})
+            assert str(refused.value) == "account_control_unauthorized"
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_what_can_be_known_before_is_refused_in_the_answer_to_the_order(tmp_path, monkeypatch):
+    async def body(h):
+        own = await on_account(h, "spare")
+        runtime, folder = h.model.ctl.account_runtime, h.pane.folder
+
+        async def refused(code):
+            with pytest.raises(VerbError) as error:
+                await order(h, SECOND, own)
+            assert error.value.code == code and h.model.change is None
+
+        choose = runtime.choose_launch
+        with monkeypatch.context() as patch:
+            async def blocked(**kwargs):
+                assert kwargs["message"]["account"] == "spare"
+                raise AccountError("account_pool_blocked")
+
+            patch.setattr(runtime, "choose_launch", blocked)
+            await refused("account_pool_blocked")
+        assert runtime.choose_launch == choose
+        (tmp_path / "assistant-receipt.json").write_text("{}")
+        await refused("assistant_instructions_unavailable")
+        (tmp_path / "assistant-receipt.json").unlink()
+        h.pane.folder = None
+        await refused("assistant_model_unavailable")
+        h.pane.folder = folder
+        assert await open_assistants(h) == [SEAT_A]
+        assert (await settled(h, SECOND, own))["change"]["state"] == "complete"
 
     journey(tmp_path, monkeypatch, body)

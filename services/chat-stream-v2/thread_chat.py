@@ -89,10 +89,10 @@ def visible_seat(conn, parent, binding):
             and thread_leads.seat_active(conn, sid, generation))
 
 
-def _plus_opening(conn, identity):
+def _plus_opening(conn, identity, *, table="v2_thread_chats"):
     # Plus is the operator's atomic open + initial lead, never a desk registration.
-    return conn.execute("""SELECT c.*, o.sequence, o.created_at, o.actor,
-        l.lead_generation AS initial_generation FROM v2_thread_chats c
+    return conn.execute(f"""SELECT c.*, o.sequence, o.created_at, o.actor,
+        l.lead_generation AS initial_generation FROM {table} c
         JOIN v2_thread_events o ON o.thread_id=c.thread_id AND o.operation='opened'
         JOIN v2_thread_events a ON a.thread_id=c.thread_id AND a.sequence=o.sequence+1
         JOIN v2_thread_lead_events l ON l.sequence=a.sequence
@@ -106,7 +106,7 @@ def _plus_opening(conn, identity):
 
 def operator_opened(conn, identity):
     """The saved opening makes the thread the operator's for good, whoever leads it now or later."""
-    chat = _plus_opening(conn, identity)
+    chat = _plus_opening(conn, identity) or _plus_opening(conn, identity, table="v2_thread_former_chats")
     return (chat is not None and not thread_direct.reserved_name(chat["stream_id"])
             and thread_direct.membership(conn, chat["stream_id"]) is None)
 
@@ -116,6 +116,13 @@ def _plus(conn, identity):
     if row and thread_resume.continues(conn, identity, row["stream_id"], row["sequence"] + 1,
                                        row["initial_generation"], row["generation"]):
         return row
+
+
+def _gave_way(conn, identity):
+    """The Plus Chat of a thread that reopened with its next lead. Its last answers can still be filed."""
+    return (conn.execute("SELECT 1 FROM v2_thread_chats WHERE thread_id=? AND spawn_key=?",
+                         (identity, DESK_CHAT + identity)).fetchone() is not None
+            and _plus_opening(conn, identity, table="v2_thread_former_chats") is not None)
 
 
 def _human_operator(actor) -> bool | None:
@@ -129,7 +136,7 @@ def _human_operator(actor) -> bool | None:
 def plus_operator(conn, identity, actor) -> bool | None:
     # The opener and sender may be different credentials of the same operator.
     # Authentication and receipt ownership stay bound to the sending device.
-    return _human_operator(actor) and _plus(conn, identity) is not None
+    return _human_operator(actor) and (_plus(conn, identity) is not None or _gave_way(conn, identity))
 
 
 def history_chat(conn, identity, stream):
@@ -414,11 +421,12 @@ def register_existing(conn, item, binding):
         DO UPDATE SET position=excluded.position""", (sid, identity, tags.send_receipt_high_water(conn)))
 
 
-def register_lead(conn, item):
+def register_lead(conn, item, *, reopened=False):
     """Give the desk's lead its Chat on the thread in the step that sets the lead.
 
     Best effort: a hidden, private or otherwise registered lead leads without one. A former lead's
-    Chat gives way at once and keeps the messages it has already received."""
+    Chat gives way at once and keeps the messages it has already received. The operator's own Plus Chat
+    gives way only when the thread reopens, and its former row still says who opened the thread."""
     identity, lead = item["thread_id"], item["lead"]
     if item["state"] != "open" or not _visible_lead(conn, item["stream_id"], identity, lead):
         return
@@ -427,11 +435,18 @@ def register_lead(conn, item):
         return
     prior = conn.execute("SELECT * FROM v2_thread_chats WHERE thread_id=?", (identity,)).fetchone()
     if prior:
-        if prior["spawn_key"] != DESK_CHAT + identity:
+        plus = prior["spawn_key"] != DESK_CHAT + identity
+        if plus and not reopened:
             return
-        conn.execute(f"""INSERT OR IGNORE INTO v2_thread_former_chats
+        if plus:
+            file_replaced(conn, identity)  # It reads the registration that goes now.
+        ceiling = tags.send_receipt_high_water(conn)
+        moved = conn.execute(f"""INSERT OR IGNORE INTO v2_thread_former_chats
             SELECT thread_id,spawn_key,stream_id,generation,floor,? FROM {SERVED} WHERE thread_id=? AND ceiling IS NULL""",
-            (tags.send_receipt_high_water(conn), identity))
+            (ceiling, identity)).rowcount
+        if plus and not moved:  # An older one without a start claims no receipt.
+            conn.execute("INSERT INTO v2_thread_former_chats VALUES (?,?,?,?,?,?)", (*prior, ceiling, ceiling))
+        conn.execute("DELETE FROM v2_thread_filing_state WHERE source='plus_started' AND subject_id=?", (identity,))
         conn.execute("DELETE FROM v2_thread_chats WHERE thread_id=?", (identity,))
     register_existing(conn, item, lead)
 

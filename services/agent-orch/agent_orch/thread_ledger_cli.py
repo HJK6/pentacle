@@ -147,7 +147,9 @@ def register(subparsers, handler):
             command.add_argument("--reason", help="Operator's cleanup reason")
             command.add_argument("--ruling-message-id", help="Original operator message authorizing desk cleanup")
         if action == "reopen":
-            command.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread from now on")
+            command.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread from now on. Start it first with "
+                                      "agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID, the message "
+                                      "that asks for the thread")
             command.add_argument("--home-lane", help="Another lane for the thread. Without it the thread stays in its lane")
         if action == "finish":
             command.add_argument("--operator-source", metavar="ID",

@@ -7,7 +7,8 @@ def add_arguments(parser) -> None:
     parser.add_argument("--thread", dest="start_thread_id", metavar="THREAD_ID",
                         help="Ordinary thread this start belongs to, stored with it. Give this or --no-thread.")
     parser.add_argument("--home-message-id", metavar="MESSAGE_ID",
-                        help="Original Home message for this work. Use with --thread for its open discussion.")
+                        help="Original Home message for this work. Use with --thread for its open discussion, "
+                             "or for a closed thread that this message asks to reopen.")
     parser.add_argument("--no-thread", dest="no_thread_reason", metavar="REASON",
                         help="This start belongs to no thread, and why (at most 1024 characters). A front desk start "
                              "is then listed in 'thread-ledger audit'.")

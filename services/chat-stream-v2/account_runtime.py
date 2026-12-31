@@ -383,6 +383,14 @@ class AccountRuntime:
         actor=auth.get("service_actor")
         alias=message["account"]
         key=message.get("idempotency_key")
+        if message.get("_assistant_model") is True and message.get("_account_carried") is True:
+            # The successor of the assistant stays on the assistant's present account. Nobody chooses one here.
+            source=str(message.get("handoff_from_stream_id") or "")
+            if auth.get("token_verified") is not True or source!=auth.get("stream_id") or ":" not in source:
+                return False
+            row=await self.store.fetch_session(*self.sessions.split(source))
+            return bool(row and row.get("session_generation")==auth.get("session_generation")
+                and (row.get("account_binding") or {}).get("alias")==alias)
         if actor == "daemon:home-discussion":
             import home_discussion
             return await self.store.submit(lambda c: home_discussion.check_launch(c, self.server, message))

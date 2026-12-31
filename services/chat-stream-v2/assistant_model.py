@@ -19,6 +19,7 @@ import handoff as handoffs
 import store_host_transfer
 import thread_replace
 from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
+from provider_accounts import AccountError
 from sessions import VerbError
 from v2_runtime import primary_assistant_name
 
@@ -63,7 +64,7 @@ class AssistantModel:
         if msg.get("choice") is not None:
             if not (operator or own):
                 raise VerbError("assistant_model_unauthorized", "Only the owner or the assistant changes this model")
-            self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator)
+            await self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator)
         shown = dict(self.change) if self.change else None
         if shown:
             shown["elapsed_ms"] = int(((shown.pop("ended") or time.monotonic()) - shown.pop("began")) * 1000)
@@ -94,22 +95,55 @@ class AssistantModel:
             raise VerbError(exc.code, str(exc)) from exc
         return {key: resolved[key] for key in ("provider", "model", "effort")}
 
-    def _begin(self, binding, seat, target, auth, operator):
-        if self._task is not None and not self._task.done():
-            if self.change["target"] != target:
-                raise VerbError(CHANGING, "The model of the assistant is already changing")
+    async def _begin(self, binding, seat, target, auth, operator):
+        if self._joined(target):
             return
         if _tuple(seat) == target:
             self.change = None
             return
         if seat["status"] != "open" or seat.get("presumed_dead_at") or seat.get("bootstrap_state") != "ready":
             raise VerbError(UNAVAILABLE, "The assistant is not running")
-        self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
         kept = ("operator_authenticated", "operator_principal") if operator else ()
         owner = {key: auth[key] for key in (*kept, "token_verified", "stream_id", "session_generation") if key in auth}
         if not operator:
             owner["service_authenticated"] = True  # The service carries the order out after the assistant's turn.
+        await self._known_before(binding, seat, target, owner)
+        if self._joined(target):  # Another order came first meanwhile.
+            return
+        self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
         self._task = asyncio.create_task(self._run(binding, seat, target, owner), name="assistant-model")
+
+    def _joined(self, target):
+        if self._task is None or self._task.done():
+            return False
+        if self.change["target"] != target:
+            raise VerbError(CHANGING, "The model of the assistant is already changing")
+        return True
+
+    async def _known_before(self, binding, seat, target, owner):
+        """What can be known before the change is refused in the answer to the order. Nothing starts here."""
+        self._instructions(await self._folder(seat))
+        runtime = getattr(self.ctl, "account_runtime", None)
+        if runtime is None or target["provider"] == "cursor":
+            return
+        order = await self.ctl._retain_handoff_account(self._order(binding, seat, target, owner, "assistant-model:check"))
+        try:
+            await runtime.choose_launch(host=seat["host"], **target, message=order)
+        except AccountError as exc:
+            raise VerbError(str(exc), exc.detail, **exc.context) from exc
+
+    async def _folder(self, seat):
+        folder = await self.sessions.tmux.session_path(seat["session_name"])
+        if not folder:
+            raise VerbError(UNAVAILABLE, "The assistant is not running")
+        return folder
+
+    @staticmethod
+    def _order(binding, seat, target, owner, key):
+        return {"type": "spawn", "host": seat["host"], **target, "role": seat["role"], "title": seat["title"],
+                "handoff": True, "handoff_from_stream_id": binding["stream_id"], "confirm_model_change": True,
+                "_handoff_source_generation": binding["generation"], "_assistant_model": True,
+                "request_id": key, "idempotency_key": key, "_auth_context": owner}
 
     # -- one change ---------------------------------------------------------------
 
@@ -125,6 +159,7 @@ class AssistantModel:
             raise
         except VerbError as exc:
             self._unsettled = exc.code == UNCONFIRMED
+            log.warning("assistant model change failed source=%s code=%s", binding["stream_id"], exc.code)
             self._end("failed", error=exc.code)
         except Exception:  # noqa: BLE001 - the present assistant keeps the chat unless the handoff moved it
             self._unsettled = True
@@ -182,9 +217,7 @@ class AssistantModel:
         source, generation = binding["stream_id"], binding["generation"]
         if (await self.composite.binding())["generation"] != generation:
             raise VerbError(CHANGING, "Another agent took the assistant over")
-        folder = await self.sessions.tmux.session_path(seat["session_name"])
-        if not folder:
-            raise VerbError(UNAVAILABLE, "The assistant is not running")
+        folder = await self._folder(seat)
         await self._tidy()
         instructions = self._instructions(folder)
         self.change["instructions"] = instructions is not None
@@ -192,12 +225,8 @@ class AssistantModel:
         claim_of = dict(source_stream=source, source_generation=generation, spawn_key=key)
         refused = None
         try:
-            await self.ctl.spawn({
-                "type": "spawn", "host": seat["host"], **target, "role": seat["role"], "cwd": folder,
-                "title": seat["title"], "handoff": True, "handoff_from_stream_id": source,
-                "confirm_model_change": True, "_handoff_source_generation": generation, "_assistant_model": True,
-                "request_id": key, "idempotency_key": key, "_auth_context": owner,
-                "initial_prompt": await self._first_input(instructions)}, self.sessions.local_host)
+            await self.ctl.spawn({**self._order(binding, seat, target, owner, key), "cwd": folder,
+                                  "initial_prompt": await self._first_input(instructions)}, self.sessions.local_host)
         except VerbError as exc:
             refused = exc
         end = time.monotonic() + START_WAIT.total_seconds()

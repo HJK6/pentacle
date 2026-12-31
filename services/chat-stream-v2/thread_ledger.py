@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack, ExitStack, nullcontext
 import json
 import logging
 import re
+import shlex
 import sqlite3
 from typing import Any
 
@@ -941,8 +942,11 @@ class ThreadLedger:
         lead, again = args.get("lead"), "thread_id" in args
         if lead is None:
             if args.get("home_lane") is not None or thread_home_route.one_way(conn):
-                raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent for it, then "
-                                 "reopen the thread with --lead and the agent's stream" if again else
+                asked = shlex.quote(str(args.get("ruling_message_id") or "MESSAGE_ID"))
+                raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent with agent-orch "
+                                 f"spawn --thread {args['thread_id']} --home-message-id={asked} and its role and "
+                                 "objective. Its brief names the thread and lets it wait for the reopening. Then repeat "
+                                 "this command with --lead and the agent's stream" if again else
                                  "thread_open_lead_required: hand the message over with places, which opens the thread "
                                  "with its lead, or open it with --lead and --home-lane")
             return opened
@@ -952,7 +956,7 @@ class ThreadLedger:
         lane = lane or organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
                                         actor, generation, front_desk=front_desk_spec(self.composite))
-        thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream))
+        thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream), reopened=again)
         if lane != filed["home_lane"]:
             organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1",
                                                          expected_filing=filed["sequence"], home_lane=lane),
