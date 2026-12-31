@@ -18,6 +18,15 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+### Chats and threads
+
+- Retrying the same direct message from two tabs no longer sends it twice after a minute. If the service stops before input begins, you can retry after restart. If input may have begun, the service avoids repeating it.
+- When you change a thread’s agent, the request you enter appears once in the conversation after the new agent takes over. Pending replies follow the confirmed lead.
+- A thread opening can finish across an update or a change of default agent. If no lane fits, your assistant can leave the thread outside the existing lanes.
+- A reply to a private reminder stays hidden even when delivery confirmation arrives late. Pasting the reminder yourself keeps the reply visible.
+- A shared answer stays linked to both questions if the clock moves back. A lead saving an outdated completion gets the current message reference.
+- Calculating time worked on lanes no longer pauses the service. A thread with a lead keeps its discussion separate from published updates.
+
 ## 2026-12-31
 
 ### Chats and threads
