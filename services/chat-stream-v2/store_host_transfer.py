@@ -732,7 +732,7 @@ _UNANSWERED_ROUTES_SQL='''SELECT * FROM v2_assistant_composite_routes r
     ORDER BY r.created_at, r.rowid'''
 
 
-def _carry_routes(conn,cid,sid,gen,target,tgen):
+def _carry_routes(conn,cid,sid,gen,target,tgen,composite=None):
     """Move custody of every unanswered route from the outgoing seat to its successor.
 
     Current target/generation are mutable custody; route_id, dispatch_id,
@@ -743,7 +743,8 @@ def _carry_routes(conn,cid,sid,gen,target,tgen):
     """
     from assistant_composite import carry_direct_envelope
     import thread_reply_duty
-    composite=load(conn,cid)['composite']
+    transfer=composite is None
+    composite=composite or load(conn,cid)['composite']
     carried=[]
     for route in conn.execute(_UNANSWERED_ROUTES_SQL,(composite,sid,gen)).fetchall():
         payload=json.loads(route['route_json'] or '{}')
@@ -751,8 +752,12 @@ def _carry_routes(conn,cid,sid,gen,target,tgen):
         if isinstance(envelope,dict):
             payload['direct_envelope']=carry_direct_envelope(envelope,target=target,generation=tgen,
                                                              predecessor=sid,predecessor_generation=gen)
-        payload.setdefault('carry',[]).append({'command_id':cid,'from_stream_id':sid,'from_generation':gen,
-            'prior_delivery_state':route['delivery_state'],'carried_at':stamp()})
+        if transfer:
+            payload.setdefault('carry',[]).append({'command_id':cid,'from_stream_id':sid,'from_generation':gen,
+                'prior_delivery_state':route['delivery_state'],'carried_at':stamp()})
+        else:  # The new assistant owns the message itself, not on behalf of the old one.
+            payload.pop('carry',None)
+            payload['moved_by']=cid
         delegated = thread_reply_duty.held(conn, composite, route['input_identity'])
         if not delegated:
             notice = conn.execute(_UNATTEMPTED_NOTICES + ' AND notice_id=?',
@@ -767,21 +772,32 @@ def _carry_routes(conn,cid,sid,gen,target,tgen):
                 json.dumps(payload,sort_keys=True,separators=(',',':')),stamp(),route['route_id']))
         carried.append({'route_id':route['route_id'],'dispatch_id':route['dispatch_id'],
                         'prior_delivery_state':route['delivery_state']})
-    if carried:
+    if carried and transfer:
         audit(conn,cid,'routes_carried',sid,gen,target=target,target_generation=tgen,routes=carried)
     return carried
 
 
-def carried_routes_pending(conn,cid,target,tgen):
+def move_unanswered(conn,key,composite,sid,gen,target,tgen):
+    """Another assistant takes the chat over. Its open messages and their classification are its own from now on."""
+    _carry_routes(conn,key,sid,gen,target,tgen,composite)
+    for row in conn.execute("""SELECT rowid,owner_stream_id,owner_generation FROM v2_assistant_classification_passes
+            WHERE stream_id=? AND state!='final'""",(composite,)).fetchall():
+        if successor(conn,row['owner_stream_id'],row['owner_generation'])==(sid,gen):
+            conn.execute('''UPDATE v2_assistant_classification_passes SET owner_stream_id=?,owner_generation=?
+                WHERE rowid=?''',(target,tgen,row['rowid']))
+
+
+def carried_routes_pending(conn,cid,target,tgen,composite=None):
     """Carried routes of one commit still owed a physical delivery by the driver."""
-    composite=load(conn,cid)['composite']
+    composite=composite or load(conn,cid)['composite']
     rows=[]
     for route in conn.execute('''SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND route_target=?
             AND route_target_generation=? AND routing_state='resolved'
             AND (delivery_state='intent' OR (delivery_state='uncertain' AND error_code='recovery_delivery_evidence_required'))
             ORDER BY created_at, rowid''',(composite,target,tgen)).fetchall():
-        carry=json.loads(route['route_json'] or '{}').get('carry') or []
-        if carry and carry[-1].get('command_id')==cid:
+        payload=json.loads(route['route_json'] or '{}')
+        carry=payload.get('carry') or []
+        if payload.get('moved_by')==cid or carry and carry[-1].get('command_id')==cid:
             rows.append(dict(route))
     return rows
 

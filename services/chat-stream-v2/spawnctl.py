@@ -489,6 +489,7 @@ class SpawnCtl:
         self.start_threads = None
         #: thread_replace.Gate, wired by main.
         self.thread_gate = None
+        self.assistant_model = None
         self.tmux = tmux or tmux_transport.Tmux(
             host=getattr(sessions, "local_host", ""), agents=getattr(store, "agents", None))
         self.default_command = default_command
@@ -4888,7 +4889,7 @@ class SpawnCtl:
         source_id = str(msg.get("handoff_from_stream_id") or "")
         source = await self.store.fetch_session(*source_id.split(":", 1)) if ":" in source_id else None
         alias = ((source or {}).get("account_binding") or {}).get("alias")
-        if not alias:
+        if not alias or msg.get("_assistant_model") and msg["provider"] != source["provider"]:
             return msg
         return {**msg, "account": alias, "_account_carried": True}
 

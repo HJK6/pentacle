@@ -1043,6 +1043,7 @@ class Server:
         self.reconciler = reconciler
         #: Owner of the primary composite's bound-seat restore (wired by main).
         self.assistant_restore: Any = None
+        self.assistant_model: Any = None
         self.authority_restore: Any = None
         #: Assigned by `main.py` after construction — the ledger needs
         #: `broadcast`, which only exists once the server does.
@@ -1333,6 +1334,7 @@ class Server:
             "work_lanes.lane_id": self._on_work_lanes_lane_id,
             "assistant.binding": self._on_assistant_binding,
             "assistant.restore": self._on_assistant_restore,
+            "assistant.model": self._on_assistant_model,
             "assistant.rebind": self._on_assistant_rebind,
             "assistant.authority": self._on_assistant_authority,
             "assistant.advise": self._on_assistant_advice,
@@ -6949,6 +6951,12 @@ class Server:
             raise VerbError(result["error_code"], result["error_code"])
         return {"type": "assistant.restore.ok", "request_id": request_id,
                 "duplicate": bool(result.get("duplicate")), "restore": result["restore"]}
+
+    async def _on_assistant_model(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """The present model of the assistant, or the owner's order to change it."""
+        if self.assistant_model is None:
+            raise VerbError("assistant_model_unavailable", "This service has no assistant")
+        return await self.assistant_model.request(msg, msg.get("_auth_context") or {})
 
     async def _on_assistant_rebind(self, msg: dict[str, Any]) -> dict[str, Any]:
         composite = self._composite_for_message(msg)

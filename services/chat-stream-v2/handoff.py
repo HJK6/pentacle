@@ -58,6 +58,7 @@ def pending(msg, source, successor, generation, *, daemon, request_id, key, payl
         kind = "internal"
     return {
         **({"operation": msg["_thread_operation"]} if msg.get("_thread_operation") else {}),
+        **({"assistant": True} if msg.get("_assistant_model") else {}),
         "state": "pending",
         "stage": "post_steps",
         "revision": 0,
@@ -400,6 +401,13 @@ class Operation:
 
     async def move(self, source, target):
         """All writers select current source ownership, including late arrivals."""
+        if self.receipt.get("assistant") and self.receipt["steps"].get("assistant") != "done":
+            # The chat moves first. A refusal here leaves everything with the present assistant.
+            self.stage = "assistant"
+            async with self.sessions._graph_lock:
+                await self.store.work_lane_handoff(self.source, self.target, check_only=True, **self.thread_guard())
+            await self.ctl.assistant_model.move(self.receipt)
+            await self.record_step("assistant", "children")
         r = self.receipt
         if self.durable:
             self.stage = "inventory"
@@ -529,6 +537,10 @@ class Operation:
         policy = getattr(self.sessions, "assistant", None)
         held = self.ctl._handoff_fences.get(asyncio.current_task())
         async with AsyncExitStack() as locks:
+            if self.receipt.get("assistant"):
+                # Writers of the binding take this gate first. A host transfer can hold it and wait for this start.
+                async with asyncio.timeout(30):
+                    await locks.enter_async_context(self.store.front_desk_fence())
             if not held and policy:
                 await locks.enter_async_context(policy.authority_lock)
             for sid in sorted({self.source, self.target}):
@@ -616,8 +628,11 @@ class Operation:
                 return await self.failure(exc)
             if decision is False:
                 return {**self.receipt, "stage": "confirm"}
-            self.decided = decision is True
-            return await self.execute(msg)
+            self.decided = decision is True or bool(self.receipt.get("assistant"))
+            result = await self.execute(msg)
+            if result.get("assistant") and result["steps"].get("assistant") == "done":
+                await self.ctl.assistant_model.moved(result)
+            return result
         except LostClaim:
             return await self.current()
         except Exception as exc:
