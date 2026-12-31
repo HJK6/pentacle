@@ -2015,6 +2015,12 @@ class ThreadLedger:
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")
+                local_host = getattr(self.server, "local_host", None)
+                if args.get("only_if_unset") is True:
+                    # Setup offers the assistant's own model. A saved choice stays, and threads start on this host only.
+                    current = tags.setting(conn, name)
+                    if args.get("host") != local_host or conn.execute("SELECT 1 FROM kv WHERE k=?", (name,)).fetchone():
+                        return {"name": name, "value": current, "text": f"{name} {current}"}
                 operator_settings = (tags.APPEND_V2, tags.ASSET_WRITES, tags.LANE_OWNERSHIP,
                                      tags.LEGACY_CUTOFF, tags.PROTECTED_HOME, tags.SHARED_HOME_HISTORY,
                                      *DESK_SETTINGS)
@@ -2041,7 +2047,7 @@ class ThreadLedger:
                 if name == tags.HOME_ROUTE:
                     thread_home_route.set_mode(conn, self, args, role, actor)
                 activating_review = name == tags.ROLLING and value == "on" and not thread_review_events.enabled(conn)
-                value = tags.set_setting(conn, name, value, host=getattr(self.server, "local_host", None))
+                value = tags.set_setting(conn, name, value, host=local_host)
                 if activating_review:
                     count = thread_review_events.activate(
                         conn, self, args.get("expected_review"), require_preview=role != "desk" or "expected_review" in args)

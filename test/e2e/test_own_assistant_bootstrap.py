@@ -88,6 +88,7 @@ class Service:
         self.steps, self.spawns, self.sessions, self.ready = list(steps), [], list(sessions), True
         self.cut = self.busy = False
         self.full, self.runs = {'opus': 'claude-opus-5-6'}, None
+        self.new_threads, self.unsaved = None, None
 
         @contextmanager
         def connection(*_):
@@ -119,6 +120,15 @@ class Service:
             return {'type': 'assistant.binding.ok', 'stream_id': '', 'generation': ''}
         if payload['type'] == 'assistant.lifecycle':
             return {'target': {'eligible': True, 'session_generation': 'generation'}}
+        if payload['type'] == 'thread_ledger.setting.set':
+            assert payload['name'] == 'thread.new_idea.planner' and payload['only_if_unset'] is True
+            assert payload['host'] == 'local'
+            if self.unsaved == 'refused':
+                return {'type': 'thread_ledger.setting.set.error', 'error_code': 'thread_setting_invalid'}
+            if self.unsaved == 'lost':
+                raise ConnectionError('connection lost')
+            self.new_threads = self.new_threads or payload['value']
+            return {'type': 'thread_ledger.setting.set.ok', 'name': payload['name'], 'value': self.new_threads}
         if payload['type'] == 'inspect_stream':
             return {'session': next((s for s in self.sessions if s['stream_id'] == payload['stream_id']), None)}
         self.spawns.append(payload)
@@ -252,6 +262,54 @@ def test_a_mistyped_model_or_effort_names_itself(tmp_path, monkeypatch, code, wo
         bootstrap.bootstrap(arguments)
     assert 'agent-orch models' in str(refused.value) and 'signed in' not in str(refused.value)
     assert list(arguments.private_workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize('provider,model,choice', [('claude', 'opus', 'claude/claude-opus-5-6/medium'),
+                                                   ('codex', 'gpt-6-sol', 'codex/gpt-6-sol/medium')])
+def test_new_threads_start_with_the_model_of_the_new_assistant(tmp_path, monkeypatch, provider, model, choice):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    arguments.provider, arguments.model = provider, model
+    assert bootstrap.bootstrap(arguments)['new_threads'] == service.new_threads == choice
+
+
+def test_a_saved_choice_for_new_threads_stays(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    service.new_threads = 'claude/claude-fable-5-2/high'
+    assert bootstrap.bootstrap(args(tmp_path))['new_threads'] == service.new_threads == 'claude/claude-fable-5-2/high'
+
+
+@pytest.mark.parametrize('first', ['spawn_model_unsupported', 'codex_sign_in_required', 'other model', 'lost', 'cut'])
+def test_only_the_try_that_succeeds_chooses_for_new_threads(tmp_path, monkeypatch, first):
+    service = Service(monkeypatch, *(() if first == 'other model' else (first,)))
+    service.runs = 'gpt-6-astra' if first == 'other model' else None
+    arguments = args(tmp_path)
+    with pytest.raises((bootstrap.SetupError, ConnectionError)):
+        bootstrap.bootstrap(arguments)
+    assert service.new_threads is None
+    service.runs, service.cut, arguments.model = None, False, 'gpt-6-luna'
+    assert bootstrap.bootstrap(arguments)['new_threads'] == service.new_threads == 'codex/gpt-6-luna/medium'
+
+
+def test_a_finished_setup_never_chooses_again(tmp_path, monkeypatch):
+    service = Service(monkeypatch)
+    arguments = args(tmp_path)
+    bootstrap.bootstrap(arguments)
+    service.new_threads = None
+    with pytest.raises(bootstrap.SetupError, match='already set up'):
+        bootstrap.bootstrap(arguments)
+    assert service.new_threads is None
+
+
+@pytest.mark.parametrize('why', ['refused', 'lost'])
+def test_an_unsaved_choice_for_new_threads_never_undoes_the_setup(tmp_path, monkeypatch, capsys, why):
+    service = Service(monkeypatch)
+    service.unsaved = why
+    arguments = args(tmp_path)
+    receipt = bootstrap.bootstrap(arguments)
+    assert receipt['bootstrap_state'] == 'ready' and receipt['new_threads'] is None
+    assert (arguments.private_workspace / 'assistant-receipt.json').is_file() and service.sessions[0]['status'] == 'open'
+    assert 'setting set thread.new_idea.planner codex/gpt-6-sol/medium' in capsys.readouterr().err
 
 
 def test_configured_name_is_shell_data_not_a_command(tmp_path):

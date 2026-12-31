@@ -77,6 +77,32 @@ def test_cli_write(tmp_path):
             assert query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,)) == [{"v": value}]
 
 
+def test_setup_saves_the_model_of_the_assistant_only_without_a_choice(tmp_path, capsys):
+    """The setup command against a real daemon and its operator login."""
+    from test_home_setup import tool
+    setup = tool("bootstrap_assistant")
+    credential = tmp_path / "operator.token"
+
+    def remember(args, model, effort="high"):
+        return setup.remember_model(args, credential, dict(provider="claude", model=model, effort=effort))
+    with daemon(tmp_path) as (state, cli):
+        credential.write_text(state["credential"])
+        credential.chmod(0o600)
+        args = SimpleNamespace(url=f"ws://127.0.0.1:{state['port']}", timeout=90, physical_host="another-host")
+        saved = lambda: [row["v"] for row in query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,))]
+        # Threads start on the computer of the service, so an assistant elsewhere does not choose for them.
+        remember(args, "claude-opus-5-6")
+        assert saved() == []
+        args.physical_host = "fixture-host"
+        assert remember(args, "unknown") is None and saved() == []
+        assert "could not be saved" in capsys.readouterr().err
+        assert remember(args, "claude-opus-5-6", "medium") == "claude/claude-opus-5-6/medium"
+        assert saved() == [cli("thread-ledger", "setting", "get", KEY, "--json")["value"]] == ["claude/claude-opus-5-6/medium"]
+        assert remember(args, "claude-sonnet-5-6") == "claude/claude-opus-5-6/medium"
+        assert cli("thread-ledger", "setting", "set", KEY, FOUR, "--json")["value"] == FOUR
+        assert remember(args, "claude-opus-5-6") == FOUR and saved() == [FOUR]
+
+
 @pytest.fixture
 def local_launchers(monkeypatch):
     monkeypatch.setenv("PENTACLE_MACHINES_JSON", '[{"name":"fixture","claude_bin":"/bin/echo","codex_bin":"/bin/echo"}]')
