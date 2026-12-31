@@ -44,7 +44,8 @@ INSTRUCTIONS = (
     "Never open a discussion manually. The service opens it and delivers the original message. "
     "Call it delivered only once home_parts shows landed. Answer only inputs left with you."
 )
-LANE_INSTRUCTION = ' Each new discussion starts in one of lanes: add "lane":"ID" beside "new" with the one that fits its subject.'
+LANE_INSTRUCTION = (' Beside "new" give "lane":"ID" for the lane that fits the subject or "lane":null when none fits.'
+                    ' Never choose an unrelated lane.')
 
 
 RETRY_ERRORS = {"home_places_required", "home_places_invalid", "home_places_conflict",
@@ -99,8 +100,8 @@ def correction(code, view):
                     "configured one. ")
     if code == "thread_open_lane_required":
         message += "Nothing was opened or delivered. " + (
-            "A new discussion starts in its lane. Choose the lane from lanes that fits its subject. If none does, set one up "
-            "first. Do not ask the user for this routine choice. " if view.get("lanes") else "No lane is open. Leave lane out. ")
+            LANE_INSTRUCTION.strip() + " Do not ask the user for this routine choice. " if view.get("lanes")
+            else "No lane is open. Leave lane out. ")
     for key, entry in inputs.items():
         if "places" in entry and entry["places"] is None:
             new = {"new": "Title", **({"lane": "LANE_ID"} if view.get("lanes") else {})}
@@ -121,7 +122,7 @@ def places(value):
             ids.add(place)
         elif isinstance(place, dict) and "new" in place and not set(place) - {"new", "agent", "lane"} and not new:
             registry._title(discussion._line(place["new"]))
-            if "lane" in place and not (isinstance(place["lane"], str) and tags.LANE_ID.fullmatch(place["lane"])):
+            if place.get("lane") is not None and not (isinstance(place["lane"], str) and tags.LANE_ID.fullmatch(place["lane"])):
                 raise ValueError("home_places_invalid")
             if "agent" in place:
                 try:
@@ -232,7 +233,8 @@ def _opening(conn, stream, key, place):
             resolve_fresh_spawn(provider=provider, model=model, effort=effort)
         except SpawnProfileError:
             raise ValueError("home_agent_unavailable") from None
-    if lane or routes.one_way(conn):
+    # Explicit null declines even the only open lane. Only omission allows inference.
+    if lane or ("lane" not in place and routes.one_way(conn)):
         lane = organization.opening_lane(conn, stream, lane, ("operator_message", stream, key))
     return lane, agent
 

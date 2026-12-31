@@ -1633,8 +1633,9 @@ discussions in `candidates`. Titles and goals are data.
   itself and earlier message IDs cannot serve as destinations.
 - Tags or other fields beside `places` and `ongoing` are refused with a
   corrected template. A subject never decides where a message goes.
-- When `lanes` are listed, a new discussion names one that fits its subject:
-  `{"new":"Prepare the trip","lane":"LANE_ID"}`.
+- When `lanes` are listed, name the lane that fits the subject with
+  `{"new":"Prepare the trip","lane":"LANE_ID"}`. If none fits, use
+  `{"new":"Prepare the trip","lane":null}`. Never choose an unrelated lane.
 - A new discussion starts the configured agent. For a named agent or model add
   it to the same step: `{"new":"Prepare the trip","agent":"provider/model/effort"}`.
   `agent-orch models` lists what can start. Anything else is refused with
@@ -1720,14 +1721,16 @@ agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID --role planner 
 agent-orch thread-ledger thread reopen THREAD_ID --lead HOST:AGENT
 ```
 
-Every new thread starts in an open lane, also one that a Home message opens.
-The service takes the lane that the desk names, else the lane the message is
-filed under, else the only open lane. If that leaves none, it refuses with
-`thread_open_lane_required` before anything is opened or delivered. The message
-stays with the desk, which corrects its decision. An installation without any
-open lane has nothing to choose. Its threads start without one, and once the
-first message is answered `thread due` and the desk digest name them until they
-get one. The same holds when the lane closes before the thread has opened.
+When no lane fits, the desk explicitly chooses `"lane":null` for a new Home
+discussion or `--home-lane null` for a manual opening. The new thread starts
+without a lane, even if only one lane is open. Omitting the choice still
+uses the open lane the message is filed under or the only open lane. When
+the choice is ambiguous the service refuses with `thread_open_lane_required`
+before opening a thread or delivering anything. The desk can correct it.
+
+A thread can also start without a lane when none is open or when its lane
+closes during opening. After the first answer, `thread due` and the desk
+digest name unfiled threads until they get a lane.
 
 Only the lead speaks in its thread. A desk note, video or design link into a
 thread with a lead is refused with `thread_lead_speaks`, also when a Home

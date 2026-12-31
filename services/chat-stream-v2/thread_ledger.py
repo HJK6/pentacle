@@ -954,7 +954,9 @@ class ThreadLedger:
         identity, filed = opened["thread_id"], organization.filing(conn, opened["thread_id"])
         # A thread that comes back stays in its lane unless the desk names another one.
         lane = filed["home_lane"] if again and args.get("home_lane") is None else None
-        lane = lane or organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
+        declined = not again and "home_lane" in args and args["home_lane"] is None
+        if not lane and not declined:
+            lane = organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
                                         actor, generation, front_desk=front_desk_spec(self.composite))
         thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream), reopened=again)

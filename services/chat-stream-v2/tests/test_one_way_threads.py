@@ -443,6 +443,44 @@ async def opened_now(h):
     return (await query(h, "SELECT count(*) AS n FROM v2_threads"))[0]["n"]
 
 
+@pytest.mark.parametrize("known", [(LANE,), (LANE, OTHER)])
+def test_the_desk_can_explicitly_decline_the_lanes(tmp_path, monkeypatch, known):
+    async def body(h, client):
+        from message_envelopes import match_message_envelope
+
+        await h.store.submit(lanes(*known))
+        await open_seat(h, "fixture:named")
+        for _ in range(2):
+            made = await rpc(h, "thread.open", h.desk, title="Unrelated", request_id="once",
+                             lead="fixture:named", home_lane=None)
+        identity = made["thread_id"]
+        assert (await filed(h, identity))[1] is None
+        label = f"Unrelated ({identity}): no lane"
+        assert label in (await rpc(h, "thread.due", h.desk))["text"]
+        digest = h.composite.front_desk_digest
+        digest.thread_ledger, digest.mode = h.ledger, "on"
+        await digest.ingress(target_stream_id=SEAT_A, body="Routine context", msg={"tell_id": "due"}, verb="tell")
+        await digest.tick()
+        offer, = digest.offers.values()
+        assert label in match_message_envelope(offer["body"])["due_threads"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("known", [(LANE,), (LANE, OTHER)])
+def test_a_new_discussion_fits_none_of_the_lanes(tmp_path, monkeypatch, known):
+    async def body(h, client):
+        row, own = await opening(h, tmp_path, monkeypatch, client, *known)
+        view = await pending(h, row)
+        await classify(h, row, own, {"places": [{"new": "Panels", "lane": None}]})
+        await pump(h)
+        await pump(h)
+        item, = await query(h, "SELECT * FROM v2_home_discussions")
+        assert (await filed(h, item["thread_id"]))[1] is None
+        assert item["receipt_id"] and h.inputs_at(item["target"]) == 1
+        assert '"lane":null' in view["classification_instructions"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_a_new_discussion_opens_in_its_lane_or_stays_with_the_desk(tmp_path, monkeypatch):
     async def body(h, client):
         row, own = await opening(h, tmp_path, monkeypatch, client, LANE, OTHER)
@@ -451,7 +489,7 @@ def test_a_new_discussion_opens_in_its_lane_or_stays_with_the_desk(tmp_path, mon
         assert '"lane":"ID"' in view["classification_instructions"]
         for wrong in ({}, {"lane": "wl-unknown"}):
             refused = await classify(h, row, own, {"places": [{"new": "Panels", **wrong}]}, error="thread_open_lane_required")
-            assert "Nothing was opened or delivered" in refused["error"], refused
+            assert "Nothing was opened or delivered" in refused["error"] and '"lane":null' in refused["error"], refused
             assert refused["lanes"] == view["lanes"] and refused["classification_template"] == {"new": {"places": None}}
         await classify(h, row, own, {"places": [{"new": "Panels", "lane": 5}]}, error="home_places_invalid")
         # Another message's mistake keeps this valid decision.
