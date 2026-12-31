@@ -9,7 +9,8 @@ transcript the daemon recorded for this seat (held open, as Claude does).
 
 Control is file based so the harness can drive each stage deterministically:
 
-  $RESTART_STUB_CONTROL/mode       normal | hold_ready | withhold_user | busy_user | exit_at_launch | stall
+  $RESTART_STUB_CONTROL/mode       normal | hold_ready | withhold_user | busy_user | exit_at_launch | stall | answer
+  $RESTART_STUB_CONTROL/answer_s   how long a turn lasts in mode `answer`, which ends every turn like Claude
   $RESTART_STUB_CONTROL/release    created by the harness to end a hold
   $RESTART_STUB_CONTROL/<session>.booting   written while holding readiness
   $RESTART_STUB_CONTROL/<session>.pasted    written when a submission is held
@@ -147,6 +148,13 @@ def main() -> int:
                           message={"role": "assistant", "content": [{"type": "text", "text": "Held turn finished"}]})
         transcript.write(json.dumps(record) + "\n")
         transcript.flush()
+        if _mode() == "answer":
+            time.sleep(float((CONTROL / "answer_s").read_text()))
+            transcript.write(json.dumps({**record, "type": "assistant", "uuid": str(uuid.uuid4()),
+                "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "message": {"role": "assistant", "stop_reason": "end_turn",
+                            "content": [{"type": "text", "text": "Turn finished"}]}}) + "\n")
+            transcript.flush()
         sys.stdout.write(f"> {text[:60]}\n")
         _chrome()
     while True:  # keep the seat alive like an idle TUI after stdin closes

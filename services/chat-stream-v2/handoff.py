@@ -58,6 +58,7 @@ def pending(msg, source, successor, generation, *, daemon, request_id, key, payl
         kind = "internal"
     return {
         **({"operation": msg["_thread_operation"]} if msg.get("_thread_operation") else {}),
+        **({"assistant": True} if msg.get("_assistant_model") else {}),
         "state": "pending",
         "stage": "post_steps",
         "revision": 0,
@@ -400,6 +401,7 @@ class Operation:
 
     async def move(self, source, target):
         """All writers select current source ownership, including late arrivals."""
+        await self.move_chat("children")
         r = self.receipt
         if self.durable:
             self.stage = "inventory"
@@ -497,8 +499,18 @@ class Operation:
                 if not self.receipt.get("closed_at"):
                     raise Stop("handoff_retirement_unproved")
 
+    async def move_chat(self, next_stage):
+        """The chat of the assistant moves first. A refusal here leaves everything with the present assistant."""
+        if self.receipt.get("assistant") and self.receipt["steps"].get("assistant") != "done":
+            self.stage = "assistant"
+            async with self.sessions._graph_lock:
+                await self.store.work_lane_handoff(self.source, self.target, check_only=True, **self.thread_guard())
+            await self.ctl.assistant_model.move(self.receipt)
+            await self.record_step("assistant", next_stage)
+
     async def adopt(self):
         """The predecessor died before its replacement. Its thread and waiting notices still move once."""
+        await self.move_chat("work_lanes")
         self.stage = "work_lanes"
         await self.store.work_lane_handoff(self.source, self.target, **self.thread_guard())
         self.stage = "custody"
@@ -529,6 +541,10 @@ class Operation:
         policy = getattr(self.sessions, "assistant", None)
         held = self.ctl._handoff_fences.get(asyncio.current_task())
         async with AsyncExitStack() as locks:
+            if self.receipt.get("assistant"):
+                # Writers of the binding take this gate first. A host transfer can hold it and wait for this start.
+                async with asyncio.timeout(30):
+                    await locks.enter_async_context(self.store.front_desk_fence())
             if not held and policy:
                 await locks.enter_async_context(policy.authority_lock)
             for sid in sorted({self.source, self.target}):
@@ -606,6 +622,13 @@ class Operation:
         return await self.publish(**result)
 
     async def run(self, msg=None):
+        result = await self._run(msg)
+        if result.get("assistant") and self.ctl.assistant_model is not None:
+            # The binding says whether the chat moved, also when a step after it could not be recorded.
+            await self.ctl.assistant_model.moved(result)
+        return result
+
+    async def _run(self, msg):
         gate = getattr(self.ctl, "thread_gate", None)
         try:
             # A thread's lead moves only after its successor has confirmed.
@@ -616,7 +639,7 @@ class Operation:
                 return await self.failure(exc)
             if decision is False:
                 return {**self.receipt, "stage": "confirm"}
-            self.decided = decision is True
+            self.decided = decision is True or bool(self.receipt.get("assistant"))
             return await self.execute(msg)
         except LostClaim:
             return await self.current()

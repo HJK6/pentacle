@@ -57,6 +57,8 @@ For later Home inputs with places, follow the same service instructions above. O
 21. Track promises with `--owes` and `--owes-due`, a lane wait or a timed wake. Use `--closes` on delivery. Keep lane state in the work summary.
 22. On each digest [check for stalled work and finished seats](assistant_conversation_baseline.md#incremental-coordination). Read each child report once. Recheck incoming holds before a production write.
 
+23. If the operator asks for another model for you, choose the name from `agent-orch models`. Tell the operator that a new agent takes over with the same chat. Then run `agent-orch assistant model provider/model/effort` and end your turn. Without a name the command shows your present model. The model of new threads is a separate setting, `agent-orch thread-ledger setting set thread.new_idea.planner provider/model/effort`.
+
 ## When the operator corrects you
 
 25. Apply every part of the correction now. Update priorities for timing or rank. Send exact product feedback to its owner for the spec. Do both when both change. For lasting workflow changes forward the exact words and message ID once to the advisor under [editing the rules](assistant_authority_baseline.md#editing-the-rules). Report the result.

@@ -182,6 +182,82 @@ def test_a_worker_that_was_always_hidden_stays_private(tmp_path, monkeypatch, up
     journey(tmp_path, monkeypatch, body)
 
 
+EARLY = "I look at the map first. " + ANSWER
+
+
+@pytest.mark.parametrize("final,updated", [(False, False), (True, False), (False, True)])
+def test_words_before_the_thread_was_recorded_stay(tmp_path, monkeypatch, final, updated):
+    """The first agent gets its message before the thread exists, so it can speak before that too."""
+    open_planner, start = planner, thread_turns._start
+
+    def speaks_early(h, *args):
+        pane, expose = open_planner(h, *args), h.server.sessions.expose_chat
+
+        async def exposed(stream, commit):
+            await says(h, stream, EARLY, "early", final=final)
+            return await expose(stream, commit)
+
+        monkeypatch.setattr(h.server.sessions, "expose_chat", exposed)
+        return pane
+
+    monkeypatch.setitem(globals(), "planner", speaks_early)
+    if updated:
+        # The service as it was: the time of the thread's record.
+        monkeypatch.setattr(thread_turns, "_start", lambda conn, sequence: conn.execute(
+            "SELECT created_at FROM v2_thread_events WHERE sequence=?", (sequence,)).fetchone()[0])
+
+    def restart(conn, *, update=False):
+        """Only the first start after the update reads the old periods again."""
+        with conn:
+            if update:
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source=?", (thread_turns.FROM_BIRTH,))
+            thread_turns.initialize(conn)
+        return [row[0] for row in conn.execute("SELECT cursor FROM v2_thread_turn_periods ORDER BY assignment_sequence")]
+
+    async def body(h, client, pane, tid, lead):
+        async def read():
+            return [text for full, text in spoken(await client.rpc("thread_ledger.timeline", thread=tid, full=True)) if full]
+
+        assert "error_code" not in await ask(client, tid, lead, target=another())
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        assert (" ".join(EARLY.split()) in " ".join(pane.handoff.split())) is not updated
+        await pane.reply()
+        await reach(h, tid, "complete")
+        await h.filing.tick()
+        if updated:
+            monkeypatch.setattr(thread_turns, "_start", start)
+            await h.filing.tick()
+            assert EARLY not in await read()
+            cursors = await h.store.submit(lambda conn: restart(conn, update=True))
+            assert cursors[0] == 0 and all(cursors[1:])
+            await h.filing.tick()
+        for _ in range(2):
+            assert (await read()).count(EARLY) == 1
+            assert all(await h.store.submit(restart))
+            await h.filing.tick()
+        page = await rpc(h, "timeline", seat(h, fresh["stream_id"]), thread=tid, full=True)
+        assert (True, EARLY) in spoken(page)
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_the_start_of_a_run_is_found_without_reading_every_thread(tmp_path, monkeypatch):
+    async def body(h, client, pane, tid, lead):
+        def look(conn):
+            asked, sequence = [], conn.execute("SELECT assignment_sequence FROM v2_home_discussions").fetchone()[0]
+            conn.set_trace_callback(asked.append)
+            start = thread_turns._start(conn, sequence)
+            conn.set_trace_callback(None)
+            return start, [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + asked[0])]
+
+        start, plan = await h.store.submit(look)
+        assert start == (await h.store.fetch_session(*lead["stream_id"].split(":")))["created_at"]
+        assert not [step for step in plan if step.startswith("SCAN")], plan
+
+    journey(tmp_path, monkeypatch, body)
+
+
 LATER = "The export is ready now. " + ANSWER
 WAKE = "<task-notification>\n<status>completed</status>\n</task-notification>"
 NOTICE = "[pentacle-notice:home-question:one]\nThe result of this earlier request is due."

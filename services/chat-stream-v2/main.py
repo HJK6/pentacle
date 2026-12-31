@@ -40,6 +40,7 @@ from alerts import Alerts
 from loop_watchdog import LoopWatchdog
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from v2_runtime import primary_assistant_name
+from assistant_model import AssistantModel
 from assistant_router import AssistantRouterAdapter
 import launch
 from assets import DEFAULT_ASSETS_DB, DEFAULT_DASHBOARD_CATALOG_SPEC_ID, Assets
@@ -1510,6 +1511,7 @@ async def run(args: argparse.Namespace) -> int:
             notify=notify,
         )
         assistant_composite.input_death_proof = server.assistant_restore.input_death_proof
+        server.assistant_model = AssistantModel(server)
 
     usage_state_path = (
         Path(args.db).with_name("usage_state.json")
@@ -1787,6 +1789,8 @@ async def run(args: argparse.Namespace) -> int:
                          account_runtime.tick, queued_send_now.tick]
             if server.assistant_restore is not None:
                 callbacks.append(server.assistant_restore.tick)
+            if server.assistant_model is not None:
+                callbacks.append(server.assistant_model.tick)
             while True:
                 await run_reconcile_callbacks(*callbacks)
                 await asyncio.sleep(rcfg.interval_s)

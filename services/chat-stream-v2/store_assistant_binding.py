@@ -513,7 +513,9 @@ class AssistantBindingStoreMixin:
         target_stream_id: str | None, target_generation: str | None,
         request_id: str, expected_revision: int, clear: bool = False,
         authorized_spec_ids: frozenset[str] = frozenset(), name: str | None = None,
+        also: Any = None,
     ) -> dict[str, Any]:
+        """``also(conn)`` writes what must change together with the binding, in the same transaction."""
         name = name or primary_assistant_name()
         # The revision is a compare-and-swap observation, not caller intent.
         # A retry after a lost reply may observe the newly committed revision.
@@ -635,9 +637,14 @@ class AssistantBindingStoreMixin:
                         actor_identity=actor_stream_id, actor_generation=actor_generation,
                         reason="managed handoff" if handoff_proved else "assistant rebind",
                         request_id=request_id)
+                if also is not None:
+                    also(conn)
                 conn.commit()
                 return receipt
             except ValueError as exc:
+                # A refusal after the first write keeps none of it, only its audit row.
+                conn.rollback()
+                conn.execute("BEGIN IMMEDIATE")
                 code = str(exc)
                 stamp = _stamp()
                 conn.execute(

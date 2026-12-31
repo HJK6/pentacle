@@ -3763,5 +3763,15 @@
     "handler": "agent_orch.agent_stop_cli.run",
     "network_entry": "coordination_once",
     "not_applicable": null
+  },
+  {
+    "command": "assistant model",
+    "argv": [
+      "assistant",
+      "model"
+    ],
+    "handler": "agent_orch.cli.assistant_model",
+    "network_entry": "assistant_once",
+    "not_applicable": null
   }
 ]

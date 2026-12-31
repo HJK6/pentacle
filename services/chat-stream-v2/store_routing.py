@@ -3061,7 +3061,7 @@ class _RoutingStoreMixin:
             SET routing_state='queued', delivery_state=NULL, dispatch_id=NULL,
                 route_target=NULL, route_target_generation=NULL, batched_into_dispatch_id=NULL,
                 route_json=json_remove(route_json,'$.direct_envelope','$.home_reply','$.timings.routed_at',
-                    '$.schema_version','$.disposition','$.reason','$.lane_id','$.depends_on_message_id'),
+                    '$.schema_version','$.disposition','$.reason','$.lane_id','$.depends_on_message_id','$.moved_by'),
                 error_code=NULL, updated_at=?
             WHERE route_id=? AND dispatch_id=? AND route_target=? AND route_target_generation=?
               AND routing_state='resolved' AND delivery_state='intent' AND answered_by_event_id IS NULL

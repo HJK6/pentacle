@@ -534,6 +534,11 @@ class Tmux:
         rc, out = await self.run("list-panes", "-t", _target(name), "-F", "#{pane_pid}")
         return out.strip().splitlines()[0] if rc == 0 and out.strip() else ""
 
+    async def session_path(self, name: str) -> str:
+        """The folder that the session was started in."""
+        rc, out = await self.run("list-panes", "-t", _target(name), "-F", "#{session_path}")
+        return out.strip().splitlines()[0] if rc == 0 and out.strip() else ""
+
     async def pane_identity(self, name: str) -> dict[str, str] | None:
         """Read the pane binding used for process-instance reaping proofs."""
         rc, out = await self.run(

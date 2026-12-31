@@ -2598,6 +2598,19 @@ def assistant_binding(args: argparse.Namespace) -> int:
     })
 
 
+def assistant_model(args: argparse.Namespace) -> int:
+    from .assistant_model_cli import run
+    try:
+        return run(args, load_config=load_config, assistant_once=assistant_once)
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("assistant.model", None, exc)
+        _print_response(response)
+        print(f"agent-orch assistant: {message}", file=sys.stderr)
+        return exit_code
+
+
 def assistant_rebind(args: argparse.Namespace) -> int:
     expected_revision = args.expected_revision
     if expected_revision is None:
@@ -7598,6 +7611,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     assistant_binding_parser.add_argument("--timeout", type=float, default=30.0)
     assistant_binding_parser.set_defaults(func=assistant_binding)
+    assistant_model_parser = assistant_sub.add_parser(
+        "model", help="show the model of the assistant, or change it",
+    )
+    assistant_model_parser.add_argument("choice", nargs="?", metavar="provider/model/effort")
+    assistant_model_parser.add_argument("--timeout", type=float, default=30.0)
+    assistant_model_parser.set_defaults(func=assistant_model)
     assistant_rebind_parser = assistant_sub.add_parser(
         "rebind", help="atomically change the authenticated direct-primary binding",
     )
