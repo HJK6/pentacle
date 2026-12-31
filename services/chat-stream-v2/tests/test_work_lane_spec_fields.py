@@ -389,3 +389,69 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
         assert missing.values == {SPEC: None}
         await missing.stop()
     asyncio.run(body())
+
+
+def test_worked_pass_reads_ledger_in_its_own_process(tmp_path, monkeypatch):
+    fx = Fx(tmp_path)
+    try:
+        fx.seat("host-a:lead", created="2026-09-01T00:00:00Z", specs=(SPEC,))
+        for n in range(2):
+            fx.rec("host-a:lead", out(n + 1), observed=f"2026-09-01T00:0{n}:00Z", host="host-a")
+        fx.conn.commit()
+        launch = asyncio.create_subprocess_exec
+        children = []
+
+        async def capture(*args, **kwargs):
+            child = await launch(*args, **kwargs)
+            children.append(child)
+            return child
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+        ids = {SPEC, "spec_demo__absent"}
+        now = ur.parse_ts(NOW)
+        expected = read_worked(ids, fx.data, fx.work, now)
+
+        async def run_pass():
+            changes = []
+            cache = WorkedCache(fx.data, fx.work, changed=lambda: changes.append(cache.values),
+                                wall_clock=lambda: now, initial_delay_s=0)
+            cache.refresh(ids)
+            await cache._task
+            assert [child.returncode for child in children] == [0]
+            assert changes == [expected] and expected[SPEC]["active_h"] == 0.0167
+            await cache.stop()
+        asyncio.run(run_pass())
+    finally:
+        fx.conn.close()
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["timeout", "shutdown"])
+def test_worked_pass_reaps_slow_child_and_keeps_last_result(tmp_path, monkeypatch, stop):
+    launch = asyncio.create_subprocess_exec
+
+    async def body():
+        started = asyncio.Event()
+        children = []
+
+        async def slow(python, *args, **kwargs):
+            child = await launch(python, "-I", "-c", "import time; time.sleep(60)", **kwargs)
+            children.append(child)
+            started.set()
+            return child
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", slow)
+        cache = WorkedCache(tmp_path, tmp_path, changed=lambda: None, initial_delay_s=0,
+                            timeout_s=None if stop else 0.5)
+        cached = {SPEC: {"elapsed_h": 2}}
+        cache.values = cached.copy()
+        cache.refresh({SPEC})
+        await asyncio.wait_for(started.wait(), 5)
+        assert cache.values == cached
+        if stop:
+            await cache.stop()
+        else:
+            await cache._task
+        assert len(children) == 1 and children[0].returncode is not None
+        assert cache.values == cached
+    asyncio.run(body())
