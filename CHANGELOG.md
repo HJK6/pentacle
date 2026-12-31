@@ -22,6 +22,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - Your assistant can send a message to one or two threads, including a new one. Each lead sees the whole message. Each lead’s answer and any requested result link back to your message in the main chat. If the result is still missing 24 hours after the first answer, your assistant takes over. Automatic handover is on by default for new installations. [Check your settings](docs/assistant.md#3-check-automatic-threads) or use [New thread](docs/thread-ledger.md#start-one-yourself).
 - With automatic handover on, your assistant opens a new thread only together with its lead agent and, if you have open lanes, its [lane](docs/web_work_lanes.md). To choose the agent or model, name an available one in your message.
 - In that mode, only the lead agent writes back to you in its thread. Your assistant no longer adds its own notes there or repeats the lead’s progress in the main chat. Lane updates still appear in the thread.
+- In new chats and threads, agents are now asked to give every answer they can in their first reply, unless you ask for something separately or later.
 - Threads no longer show “Nothing new.” and two other fixed lines after a private reminder or an agent’s own timer.
 - Your assistant’s reminders now name up to five threads that have a lead but lack a lane, an objective or both.
 - Look in the thread for updates posted by its lead. Standalone posts appear in the thread’s chat or, if it has none, its history. This also applies when automatic handover is off.
