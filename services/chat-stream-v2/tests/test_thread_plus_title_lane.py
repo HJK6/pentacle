@@ -1111,3 +1111,34 @@ def test_unproved_reminder_or_operator_words_keep_turn_open(tmp_path, monkeypatc
             assert await c.blocked()
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind", ["thread_lane", "thread_plus_title"])
+def test_a_late_private_notice_still_hides_its_answer(tmp_path, monkeypatch, kind):
+    import comms
+    import test_thread_direct
+    from test_shared_answering import file_store
+
+    file_store(tmp_path, monkeypatch)
+
+    async def journey(h):
+        async with unanswered_turn(h, tmp_path, monkeypatch, kind) as (c, first):
+            assert await c.final("second-final")
+            await c.filing.tick()
+            job, queue, _ = job_for(h, c.chat)
+            job.config.engaged_window_s = 0
+            with monkeypatch.context() as late:
+                late.setattr(test_thread_direct, "native_event", AsyncMock())
+                late.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", .05)
+                await job.run_pass()
+            await native_event(h, c.sid, h.tmux.inputs[-1][1], "user", "late-echo")
+            await native_event(h, c.sid, "Nothing new.", "assistant", "private-answer")
+            await c.filing.tick()
+            await queue.drain_once(force=True)
+            notice, = (await notices(h, c.chat)).values()
+            assert notice["delivered_at"]
+            await c.filing.tick()
+            assert not await h.store.submit(lambda conn: conn.execute(
+                "SELECT 1 FROM v2_thread_turns WHERE opening_words='Nothing new.'").fetchone())
+
+    _run(tmp_path, journey, front_desk=True)

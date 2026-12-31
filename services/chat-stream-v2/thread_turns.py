@@ -196,8 +196,13 @@ def _private_last_line(conn, row):
         for found in earlier:
             start = json.loads(found["event_json"])
             if start["kind"] in ("USER", "TELL"):
-                return (start["kind"] == "USER" and PRIVATE_NOTICE.match(start.get("text") or "") is not None
-                        or event["text"] == START_REPLY and not event.get("attachments") and _thread_start(conn, found, start))
+                if event["text"] == START_REPLY and not event.get("attachments") and _thread_start(conn, found, start):
+                    return True
+                if start["kind"] != "USER" or not PRIVATE_NOTICE.match(start.get("text") or ""):
+                    return False
+                # A notice may still be waiting for delivery proof. Only exempt a verified operator input.
+                from tell_proof import input_origin
+                return input_origin(conn, start, found["event_id"], indexed_tells=True)["kind"] != "operator"
             if start["kind"] == "ASSIST_TEXT":
                 return woken
             woken = True
