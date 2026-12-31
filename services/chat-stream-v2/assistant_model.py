@@ -19,10 +19,8 @@ import handoff as handoffs
 import store_host_transfer
 import thread_replace
 from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
-from outbound_notices import ASSISTANT_AUTHORITY_REQUEST_TOKEN
 from provider_accounts import AccountError
 from sessions import VerbError
-from store_assistant_binding import _binding_conn
 from v2_runtime import primary_assistant_name
 
 log = logging.getLogger("chat_streamd_v2.assistant_model")
@@ -40,8 +38,6 @@ AFTER = "binding", "lanes", "tells"
 
 class AssistantModel:
     def __init__(self, server):
-        self._line = None  # The newest failure that the assistant still has to learn: who, number and words.
-        self._began = False
         self.server, self.store, self.sessions = server, server.store, server.sessions
         self.composite, self.ctl = server.assistant_composite, server.spawnctl
         self.ctl.assistant_model = self
@@ -68,7 +64,7 @@ class AssistantModel:
         if msg.get("choice") is not None:
             if not (operator or own):
                 raise VerbError("assistant_model_unauthorized", "Only the owner or the assistant changes this model")
-            await self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator, own)
+            await self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator)
         shown = dict(self.change) if self.change else None
         if shown:
             shown["elapsed_ms"] = int(((shown.pop("ended") or time.monotonic()) - shown.pop("began")) * 1000)
@@ -99,7 +95,7 @@ class AssistantModel:
             raise VerbError(exc.code, str(exc)) from exc
         return {key: resolved[key] for key in ("provider", "model", "effort")}
 
-    async def _begin(self, binding, seat, target, auth, operator, own):
+    async def _begin(self, binding, seat, target, auth, operator):
         if self._joined(target):
             return
         if _tuple(seat) == target:
@@ -114,9 +110,8 @@ class AssistantModel:
         await self._known_before(binding, seat, target, owner)
         if self._joined(target):  # Another order came first meanwhile.
             return
-        self._line, self._began = None, True  # What comes now is newer.
         self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
-        self._task = asyncio.create_task(self._run(binding, seat, target, owner, own), name="assistant-model")
+        self._task = asyncio.create_task(self._run(binding, seat, target, owner), name="assistant-model")
 
     def _joined(self, target):
         if self._task is None or self._task.done():
@@ -152,8 +147,7 @@ class AssistantModel:
 
     # -- one change ---------------------------------------------------------------
 
-    async def _run(self, binding, seat, target, owner, own):
-        reason = "unexpected fault, see the log of the service"
+    async def _run(self, binding, seat, target, owner):
         try:
             # The one worker that hands messages to the assistant waits for this lock, so new ones keep their order.
             async with self.composite._worker_lock:
@@ -167,58 +161,12 @@ class AssistantModel:
             self._unsettled = exc.code == UNCONFIRMED
             log.warning("assistant model change failed source=%s code=%s", binding["stream_id"], exc.code)
             self._end("failed", error=exc.code)
-            reason = str(exc)
         except Exception:  # noqa: BLE001 - the present assistant keeps the chat unless the handoff moved it
             self._unsettled = True
             log.exception("assistant model change failed source=%s", binding["stream_id"])
             await self._failed(binding)
         finally:
             self.composite.wake_route_worker()
-        if own and self.change["state"] == "failed":  # The owner's own command shows it. The assistant waits for nobody.
-            self._note(binding, _tuple(seat), f"to {'/'.join(target.values())} failed: {reason} ({self.change['error']})")
-            await self._send_line()
-
-    def _note(self, binding, present, what):
-        """The assistant said that it changes. Now it has to say that it did not, in its own words."""
-        key = "assistant-model-notice:" + uuid.uuid4().hex
-        self._line = (binding["stream_id"], binding["generation"]), key, (
-            f"BLOCKER: The change of your model {what}. You stay on {'/'.join(present.values())} and keep the chat. "
-            "Tell the operator now, in your own words, that you stayed on this model and why. Use agent-orch assistant publish "
-            f"--proactive --note-type problem --ref tell:{key}. Do not order the change again unless the operator asks for it. "
-            f"This line is only for {binding['stream_id']}.")
-
-    async def _send_line(self):
-        """Best effort, only to the agent that had the chat at the failure. The send path checks that again right before
-        the pane. tick repeats it under the same number and drops it when another agent has the chat."""
-        line = self._line
-        if line is None:
-            return
-        to, key, text = line
-        env, name = self.composite._env_binding(), self.composite.env_config.name
-
-        def has_chat(conn, **_):
-            binding = _binding_conn(conn, env, name=name, include_target=False)
-            return (binding["stream_id"], binding["generation"]) == to
-
-        arrived = gone = False
-        try:
-            gone = await self._holder() != to or not await self.store.read_feature(has_chat)
-            if not gone:
-                reply = await self.server.comms.tell({
-                    "type": "tell", "stream_id": to[0], "to_stream_id": to[0], "from_stream_id": "daemon:assistant-model",
-                    "message": text, "tell_id": key, "_auth_context": {}, "_assistant_composite_backend_dispatch": True,
-                    "_assistant_authority_request_token": ASSISTANT_AUTHORITY_REQUEST_TOKEN,
-                    "_assistant_authority_request_generation": to[1], "_assistant_lane_ruling_overdue_check": has_chat,
-                    "_assistant_lane_ruling": True})  # Its receiver is named here, not by the router of an assistant.
-                arrived = self.server._composite_tell_committed(reply)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("assistant model change: the assistant is not told yet (%s)", getattr(exc, "code", type(exc).__name__))
-            try:
-                gone = await self._holder() != to
-            except Exception:  # noqa: BLE001 - tick looks again
-                return
-        if (arrived or gone) and self._line is line:
-            self._line = None
 
     async def _failed(self, binding):
         """Only the binding says who has the chat now."""
@@ -315,24 +263,18 @@ class AssistantModel:
             await self._settle()
         if self._waits:
             self.composite.wake_route_worker()
-        await self._send_line()
         if self._unsettled:
-            self._unsettled, ended = await self._tidy()
-            if ended and not self._began:  # An earlier process began that change.
-                self._note(ended, {key: ended["effective_" + key] for key in ("provider", "model", "effort")},
-                           "was ended by a restart of the service")
-                await self._send_line()
+            self._unsettled = await self._tidy()
 
     async def _tidy(self):
-        """Close and forget a successor of the present assistant that never got the chat. Says whether one still settles,
-        and names the assistant that kept the chat if one was ended."""
+        """Close and forget a successor of the present assistant that never got the chat. True while one still settles."""
         def left(conn):
             return [dict(row) for row in conn.execute("""SELECT h.*, s.status, EXISTS (SELECT 1 FROM v2_stream_reservations r
                 WHERE r.host=h.host AND r.session_name=h.session_name) AS starting FROM v2_handoff_successors h
                 LEFT JOIN sessions s USING(host,session_name) WHERE h.idempotency_key LIKE 'assistant-model:%'
                 AND h.source_stream_id=? AND h.source_generation=?""", (binding["stream_id"], binding["generation"]))]
 
-        waiting, ended, binding = False, None, await self.composite.binding()
+        waiting, binding = False, await self.composite.binding()
         for claim in await self.store.read_feature(left):
             successor = f"{claim['host']}:{claim['session_name']}"
             outcome = await self.store.get_spawn_outcome(claim["host"], claim["session_name"])
@@ -344,11 +286,9 @@ class AssistantModel:
             if claim["status"] == "open":
                 if await self._close(claim_of, claim, successor, receipt or {}):
                     log.info("assistant model change ended by a restart successor=%s", successor)
-                    ended = binding
             else:
                 await self._release(claim_of, claim)
-                ended = binding
-        return waiting, ended
+        return waiting
 
     async def _release(self, claim_of, claim):
         """This attempt moved nothing and its seat is gone. The same assistant may be replaced again."""
