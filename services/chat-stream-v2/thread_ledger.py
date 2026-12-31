@@ -1969,9 +1969,7 @@ class ThreadLedger:
                 target = tags.parse_tag(args.get("tag"), kinds)
                 if target[0] == "thread":
                     thread_home.require_ordinary(conn, target[1])
-                    # Only a lead's own post can be filed elsewhere. A former desk and a lane update speak for the desk too.
-                    if role == "desk" and action == "tag.add" and entry.subject[0] == "publication" and (
-                            entry.author == actor or not thread_leads.has_led(conn, entry.author)):
+                    if role == "desk" and action == "tag.add" and entry.subject[0] == "publication":
                         thread_home_route.leave_to_lead(conn, target[1])
                 if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
                         not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):

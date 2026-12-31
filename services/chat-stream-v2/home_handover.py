@@ -617,17 +617,18 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
             from thread_filing import REPLY_WINDOW
             if now >= (tags.instant(part["landed_at"]) + REPLY_WINDOW).timestamp():
                 _stop(conn, stream, key, part, "timeout")
-        elif (part["new"] and (delivery_expired or failed == part["request_id"])
-              and (opening := discussion._opening(conn, stream, key)) and opening["claimed_at"]
-              and discussion._confirmed(conn, opening)):
-            if failed == part["request_id"]:
-                # Registration failed after proven input. Defer to a later pass.
-                raise RuntimeError("home_discussion_registration_pending")
-            # The receipt preceded a crash in registration. The claimed
-            # branch of open_auto can only expose this proven input.
-            sends.append(part)
         elif delivery_expired or failed == part["request_id"]:
-            _stop(conn, stream, key, part, "timeout" if delivery_expired else "unconfirmed")
+            opening = discussion._opening(conn, stream, key) if part["new"] else None
+            if opening and opening["claimed_at"] and discussion._confirmed(conn, opening):
+                if failed == part["request_id"]:
+                    # Registration failed after proven input. Defer to a later pass.
+                    raise RuntimeError("home_discussion_registration_pending")
+                # Only reconcile this proven input after a crash in registration.
+                sends.append(part)
+            else:
+                # Before a target exists the stored service code explains why the launch failed.
+                reason = opening["failure"] if opening and not opening["target"] else None
+                _stop(conn, stream, key, part, reason or ("timeout" if delivery_expired else "unconfirmed"))
         elif part["new"] and part["state"] == "sending":
             # A claimed planner may have landed after a restart. Only reconcile.
             sends.append(part)

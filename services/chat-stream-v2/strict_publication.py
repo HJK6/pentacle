@@ -45,14 +45,22 @@ def _lead_speaks(conn, stream_id, kind, record_id, note_type):
     if note_type not in PROGRESS | {"result"} or kind not in {"tell", "report", "message"} or not thread_home_route.one_way(conn):
         return False
     if kind != "message":
-        row = conn.execute("SELECT from_stream_id FROM v2_reports WHERE report_id=?" if kind == "report" else
-                           "SELECT json_extract(reply,'$.delivery.from_stream_id') FROM v2_tell_deliveries WHERE tell_id=?",
-                           (record_id,)).fetchone()
-        sender = row and row[0]
-        thread = sender and thread_leads.lead_thread_of(conn, sender)
-        if not thread or not thread_home_route.speaking_lead(conn, thread):
-            return False
-        return note_type in PROGRESS or home_results.owes(conn, stream_id, thread)
+        if kind == "report":
+            senders = conn.execute("SELECT from_stream_id FROM v2_reports WHERE report_id=?", (record_id,))
+        else:
+            # A collected tell has no single sender. Follow its saved members, never its rendered text.
+            senders = conn.execute("""SELECT json_extract(reply,'$.delivery.from_stream_id')
+                FROM v2_tell_deliveries WHERE tell_id=?
+                UNION SELECT member.source_stream_id FROM v2_outbound_notices digest
+                CROSS JOIN json_each(digest.metadata,'$.member_notice_ids') ids
+                CROSS JOIN v2_outbound_notices member ON member.notice_id=ids.value
+                WHERE digest.tell_id=? AND digest.kind='lane_digest'""", (record_id, record_id))
+        for sender, in senders:
+            thread = sender and thread_leads.lead_thread_of(conn, sender)
+            if thread and thread_home_route.speaking_lead(conn, thread):
+                if note_type in PROGRESS or home_results.owes(conn, stream_id, thread):
+                    return True
+        return False
     row = conn.execute("SELECT input_identity FROM v2_assistant_composite_routes WHERE stream_id=? AND dispatch_id=?",
                        (stream_id, record_id)).fetchone()
     data = home_handover.read(conn, stream_id, row[0] if row else record_id)

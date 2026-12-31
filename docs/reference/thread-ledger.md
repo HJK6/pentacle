@@ -1732,8 +1732,10 @@ get one. The same holds when the lane closes before the thread has opened.
 Only the lead speaks in its thread. A desk note, video or design link into a
 thread with a lead is refused with `thread_lead_speaks`, also when a Home
 publication would appear there through `--about-thread-id`, a corrected link or
-a later thread tag. So is a `relay`, `started` or `change` note in Home whose reference is a
-message that went to a lead or a tell or report from a thread's lead, and a
+a later thread tag. The desk cannot tag any publication into a led thread,
+even a post written by a lead. Home refuses a `relay`, `started` or `change`
+note about a message sent to a lead, a tell or report from a thread's lead,
+or a digest containing such a tell. The same rule applies to a
 `result` note while that lead still owes the answer or result. Once the message
 returns to the desk or the lead is gone, the note is accepted. A `problem` note
 stays in Home and answers nothing. An update of a lane that belongs to the thread
