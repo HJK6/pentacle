@@ -3107,6 +3107,16 @@ class Comms:
                     await self._send_failure(plan, request_id, receipt_id, exc)
                 except Exception as secondary:
                     log.warning("Cancelled thread receipt failed: %s", type(secondary).__name__)
+            elif "_input_proof" not in plan.meta and plan.optimistic_id and (
+                    plan.message.get("_auth_context") or {}).get("operator_authenticated"):
+                # Cancelled while waiting for the recipient. Nothing could have been typed.
+                try:
+                    await self._send_result(
+                        plan, request_id=request_id, receipt_id=receipt_id,
+                        state="not_landed", delivery="not_landed", submission_confirmed=False,
+                        reason="cancelled_before_submission")
+                except Exception as secondary:
+                    log.warning("Cancelled send receipt failed: %s", type(secondary).__name__)
             raise
         except Exception as exc:
             return await self._send_failure(plan, request_id, receipt_id, exc)

@@ -61,10 +61,10 @@ class StagingBarrier(FakeTmux):
         await super().stage_text(path, data)
 
 
-def _file_comms(tmp_path: Path, remote: FakeTmux) -> tuple[Comms, Store, Sessions]:
+def _file_comms(tmp_path: Path, remote: FakeTmux, *, daemon_start=False) -> tuple[Comms, Store, Sessions]:
     """File-backed equivalent of test_send_semantics._new_comms, also on reopen."""
     local = FakeTmux()
-    store = Store(str(tmp_path / "send.sqlite3"))
+    store = Store(str(tmp_path / "send.sqlite3"), daemon_start=daemon_start)
     store.start()
     sessions = assemble_sessions(store, tmux=local, local_host=HOST)
     comms = Comms(

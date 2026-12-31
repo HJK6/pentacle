@@ -1678,8 +1678,10 @@ def _project_send_receipt_row(
     return result
 
 
-def _read_send_receipt(conn, target, request, **options):
+def _read_send_receipt(conn, target, request, *, recover=None, **options):
     history = _send_receipt_history(conn, target, request, receipt_stream=target)
+    if recover:
+        history = recover(conn, history)
     current = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
     row = current if current is not None else history[-1] if history else None
     if row is None:
@@ -3551,6 +3553,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.no_reply_final_suffix = ""
         self.summary_rule = None
         self._daemon_start = daemon_start
+        self._prior_send_rowid = 0
         # Process-local; stamped only inside a tell preparation's stored delivery
         # so a later boot can tell an abandoned preparation from live custody.
         self.boot_id = uuid.uuid4().hex
@@ -4232,6 +4235,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             prepare_history_schema(conn, fresh=fresh_history, archive_path=history_path)
             if self._daemon_start:
                 self._invalidate_satellite_runtime(conn)
+                # Receipt numbers increase across restarts. Check only the requested
+                # message on first use, without scanning the history during startup.
+                self._prior_send_rowid = conn.execute(
+                    "SELECT COALESCE(MAX(rowid),0) FROM v2_send_receipts").fetchone()[0]
             self.model_routing = ModelRoutingHooks(self, conn)
             self.schedule_schema_health = "ok"
             conn.commit()
@@ -9714,6 +9721,46 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         receipt = await self.submit(_op)
         return receipt
 
+    def _recover_interrupted_send(self, conn, rows):
+        """Settle only a previous daemon's operator claim that never reached input."""
+        if not rows:
+            return rows
+        last = rows[-1]
+        if (last["receipt_rowid"] > self._prior_send_rowid or not _operator_send(last)
+                or not last["optimistic_id"] or last["state"] != "accepted" or last["delivery"] != "accepted"
+                or last["reason"] is not None or last["attempts"] is not None):
+            return rows
+        target, request = last["to_stream_id"], last["request_id"]
+        # A retry can find an older attempt by message id. Never supersede a later outcome.
+        history = _send_receipt_history(conn, target, request, receipt_stream=target)
+        if history[-1]["receipt_rowid"] != last["receipt_rowid"]:
+            return rows
+        attempt = [r for r in history if r["receipt_id"] == last["receipt_id"]]
+        claim = _send_metadata(attempt[0]) or {}
+        if ("_thread_public_append" in claim
+                or _send_lifecycle_marker(claim) != _history_lifecycle_conn(conn, target, None)):
+            return rows
+        # File staging can add another accepted row. The final wire and _input_proof
+        # are committed together before any paste. An ambiguous attempt stays closed.
+        for row in attempt:
+            meta = _send_metadata(row)
+            if (meta is None or "_input_proof" in meta or row["reason"] is not None
+                    or row["attempts"] is not None or row["submission_confirmed"]
+                    or (row["state"], row["delivery"]) != ("accepted", "accepted")
+                    or _send_logical_identity(row) != _send_logical_identity(last)):
+                return rows
+        saved = _insert_send_receipt_row(
+            conn, to_stream_id=target, request_id=request, receipt_id=last["receipt_id"],
+            state="not_landed", delivery="not_landed", submission_confirmed=False,
+            reason="cancelled_before_submission", attempts=None, created_at=iso_now(),
+            optimistic_id=last["optimistic_id"], wire_digest=last["wire_digest"], display_text=last["display_text"],
+            content_kind=last["content_kind"], attachments_json=last["attachments_json"],
+            from_stream_id=last["from_stream_id"], actor_stream_id=last["actor_stream_id"],
+            actor_trusted=True, meta_json=last["meta_json"], commit=not conn.in_transaction)
+        settled = conn.execute("SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
+                               (saved["receipt_rowid"],)).fetchone()
+        return [*rows, settled]
+
     async def get_send_receipt(self, to_stream_id: str, request_id: str, *, include_display_text: bool = False, include_submission_identity: bool = False) -> dict[str, Any] | None:
         """Project latest outcome, preserving same-attempt confirmed delivery."""
         target = str(to_stream_id or "").strip()
@@ -9722,7 +9769,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row, result = _read_send_receipt(conn, target, request, include_display_text=include_display_text)
+            row, result = _read_send_receipt(conn, target, request, include_display_text=include_display_text,
+                                             recover=self._recover_interrupted_send)
             if row is None:
                 return None
             if include_submission_identity:
@@ -9770,7 +9818,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return await self.get_send_receipt(target, request)
 
         def rows_for(conn):
-            history = _send_receipt_history(conn, target, request)
+            history = self._recover_interrupted_send(conn, _send_receipt_history(conn, target, request))
             rows = list(_eligible_send_receipt_rows(conn, history))
             if not rows or _send_is_alias(rows[-1]):
                 return []
@@ -10085,6 +10133,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         raise ValueError("thread_chat_request_conflict")
 
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            if operator_chat:
+                history = self._recover_interrupted_send(conn, history)
             if self.chat_videos is not None and (video_message is not None or history or opt and actor_trusted):
                 self.chat_videos.operator.guard_claim(conn, video_message, target, request, opt,
                                                       display_text, normalized_attachments, history, actor)
@@ -10145,6 +10195,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             or _send_attempt_lifecycle(conn, physical) != scope):
                         continue
                     visited.add(source)
+                    if operator_chat:
+                        physical = self._recover_interrupted_send(conn, physical)
                     current = _select_send_receipt_row(conn, target, [
                         row for row in physical if _retained_send_landing_is_valid(conn, row)
                     ])
