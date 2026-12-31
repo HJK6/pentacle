@@ -421,16 +421,23 @@ remain available.
 
 Every input keeps its dispatch ID, delivery and deadline. On an ordinary direct
 dispatch with first-reply enforcement enabled, classify the pending messages
-before publishing. For [a new idea](thread-ledger.md#start-a-new-idea-with-a-planner),
-the assistant replies first and then assigns a planner. Acknowledge or answer
-each input the assistant owns within 60 seconds of landing.
+before publishing. Acknowledge or answer each input the assistant owns
+within 60 seconds of landing.
 
-With `thread.home.route.mode` at `observe` or `on`, give every Home member
-[its mark](thread-ledger.md#hand-a-home-message-to-its-threads-lead). In `on`
-a message about one thread goes to that thread's lead. In both modes
-[a reply to a thread's line](thread-ledger.md#reply-to-a-line-in-home) does.
+For [automatic handover](thread-ledger.md#hand-a-home-message-to-its-threads-lead),
+follow the classification template for each Home input. For new messages
+in protected Home with routing `on`, choose `places`. Include
+`"ongoing": true` when a result is due after the first answer. When `lanes`
+are listed, name the one that fits beside a new discussion.
+The service adds the tags and links each lead’s answer to the original
+message. Use `{}` for each returned input.
+With routing set to `observe`, use the [earlier mark protocol](thread-ledger.md#earlier-mark-and-duty-protocol).
+A [reply to a thread’s line](thread-ledger.md#reply-to-a-line-in-home)
+can still go to its lead.
 
 Skip every input listed under `delegated`, including on a mixed pass.
+For earlier deliveries without automatic handover, the following
+acknowledgment rules apply.
 The [thread lead](thread-ledger.md#answer-a-delegated-message) posts and
 replies in the same chat and should acknowledge or answer within 60 seconds
 of receiving the copy. After 300 seconds of silence from the original
@@ -440,16 +447,10 @@ the [return notice](thread-ledger.md#return-a-message-to-the-assistant)
 before answering. An acknowledgment removes the silence deadline.
 
 1. Run `agent-orch assistant pending-replies --dispatch-id D`. Recover an
-   unfinished pass first. Follow `classification_instructions` for each
-   subject, including both `issue` and `idea` when applicable. Keep any
-   matching work and thread tags. For two established discussions the desk
-   answers and each eligible lead receives a copy. For a new discussion
-   alongside an existing issue in Home, name the existing thread in the
-   acknowledgment and let its lead post the issue answer there. Use only
-   the planner's exact final for the idea. Use the returned `classify_command` with a
-   JSON map on stdin, such as `{"one":{"tags":["issue"]},"two":{"tags":["issue"]}}`.
-   Include every pending input with its exact enabled tags. On a mismatch,
-   refresh the list and fix the missing or stale entries.
+   unfinished pass first. Use the returned `classify_command` with a JSON
+   map on stdin. Include every pending input. For entries that request
+   tags, follow `classification_instructions` and include all applicable
+   subjects. On a mismatch, refresh the list and correct stale entries.
 2. Use one returned `ack_command` or `final_command` per exact tag set,
    replacing the message placeholder. For `none` and `general_question` only,
    add `--reply-subset ID ...` to select up to 16 members including the anchor.
@@ -539,7 +540,9 @@ The current bound seat may publish a `prose` or `status` note with
 `tell`. A reminder refers to a wake or message; a relay refers to a tell or
 message; a started note refers to a tell, message or lane. An `other` note
 requires `--why` (stored as `note_reason`, 1–200 characters after trimming);
-any other type refuses it, both with `assistant_publish_reason_required`. The
+any other type refuses it, both with `assistant_publish_reason_required`. With
+automatic handover on, [notes that speak for a thread’s lead](thread-ledger.md#hand-a-home-message-to-its-threads-lead)
+or would appear in its thread are refused with `thread_lead_speaks`. The
 publication and chat event retain these fields; clients do not render them.
 After commit, the daemon broadcasts the note before refreshing activity. Retrying
 the same proactive publication replays its stored `chat.event` with the same

@@ -4,6 +4,8 @@ Use a [thread](thread-ledger.md) to discuss an idea. When you agree on work,
 a lane lets you follow it across conversations. A lane groups goals for one
 area of work. Open a goal to see the individual tasks and their owners.
 
+**New to lanes?** They need a [one-time setup](#set-up-lanes) first.
+
 ## Opening a lane
 
 1. Open **Atlas** on Web or the lanes screen on your phone.
@@ -56,10 +58,78 @@ visible and completion still requires a **Retro** section.
 
 ## Lane organization
 
+### Set up lanes
+
+You need an [assistant](assistant.md#bootstrap-your-own-assistant). It keeps
+your work records in a private Git folder on this computer. This block adds
+them to the folder that already holds its rules, normally
+`~/.config/pentacle/memory`. Run it once in your Pentacle checkout. It needs
+the internet, usually takes less than a minute and ends with **Ready**. If it
+stops before that, fix the problem it shows and run it again. If it fails at the
+very end, [finish it by hand](#if-the-last-step-fails).
+
+```sh
+LANES="${AGENT_ORCH_MEMORY_REPO:-$HOME/.config/pentacle/memory}"
+if test -e "$LANES/.git" ||
+   find "$LANES/work" -mindepth 1 -type d 2>/dev/null | grep -q . ||
+   { test -e "$LANES/README.md" && ! cmp -s process/README.md "$LANES/README.md"; } ||
+   { test -e "$LANES/MEMORY.md" && ! cmp -s process/MEMORY.md "$LANES/MEMORY.md"; }; then
+  echo "This folder is already in use for your own records. Nothing was changed." >&2
+else
+  mkdir -p "$LANES/work" "$LANES/catalog" &&
+  cp -R process/MEMORY.md process/README.md process/requirements.txt \
+    process/docs process/schema process/scripts process/templates "$LANES/" &&
+  cp process/work/statuses.json "$LANES/work/" &&
+  printf "%s\n" .venv/ __pycache__/ > "$LANES/.gitignore" &&
+  python3 -m venv "$LANES/.venv" &&
+  "$LANES/.venv/bin/python" -m pip install -q -r "$LANES/requirements.txt" &&
+  "$LANES/.venv/bin/python" "$LANES/scripts/generate_catalog.py" &&
+  git init -q -b main "$LANES" &&
+  git -C "$LANES" add -A &&
+  git -C "$LANES" -c user.name=Pentacle -c user.email=pentacle@localhost commit -q -m "Start my work records" &&
+  echo "Ready: $LANES"
+fi
+```
+
+Then stop the daemon. In the terminal where you start it,
+run these two lines, then start it with the same command and settings as before.
+
+```sh
+export AGENT_ORCH_MEMORY_REPO="${AGENT_ORCH_MEMORY_REPO:-$HOME/.config/pentacle/memory}"
+export PENTACLE_MEMORY_ROOT="$AGENT_ORCH_MEMORY_REPO"
+```
+
+Both settings must name the same folder. Set them every time you start the
+daemon. If it runs as a service, add both to the service’s environment.
+If the block says that the folder is already in use, it changed nothing. Compare
+that folder with the [process guide](../process/README.md) before you use it for lanes.
+
+#### If the last step fails
+
+If saving the first version in Git fails, a second run only says that the folder
+is already in use. Fix the Git problem first. If the folder had no Git history
+before you ran the block, then run:
+
+```sh
+LANES="${AGENT_ORCH_MEMORY_REPO:-$HOME/.config/pentacle/memory}"
+git -C "$LANES" add -A &&
+  git -C "$LANES" -c user.name=Pentacle -c user.email=pentacle@localhost commit -q -m "Start my work records" &&
+  echo "Ready: $LANES"
+```
+
+### Create your first lane
+
 If you have no lanes yet, ask your assistant to organize work you’ve already
 agreed on. For example, “Group the help center work into one lane. Use
 publishing the setup guide as its first goal.” Each new lane needs a goal.
+In 3.1, the process guide’s check `validate_memory_v2.py` rejects the `lane_id`
+in a goal and reports errors for its work items. Keep the `lane_id`. The service
+needs it to create the lane.
 Use the same lane for later work in that area.
+
+A new lane can stay paused at first because no agent leads its work yet. You can
+already open it and its goal in Atlas. To get it going, ask your assistant to
+start the first task.
 
 A project groups related lanes. Open a different project to switch the map,
 or close the current project to return to the overview. The assistant manages
