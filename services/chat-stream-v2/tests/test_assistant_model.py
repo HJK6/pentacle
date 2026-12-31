@@ -1004,3 +1004,26 @@ def test_computer_restart_repeats_at_each_handoff_step(tmp_path, monkeypatch, cu
         assert not await h.store.read_feature(lambda c: list(handoff.candidates(c, HOST)))
 
     journey(tmp_path, monkeypatch, body)
+
+
+def test_shutdown_during_handoff_leaves_new_input_unclaimed(tmp_path, monkeypatch):
+    async def body(h):
+        starting = asyncio.Event()
+
+        async def booting(*_):
+            starting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(h.model, "_replace", booting)
+        await order(h, SECOND)
+        await asyncio.wait_for(starting.wait(), 20)
+        await send(h, "next")
+        h.server.begin_stopping()
+        h.model._task.cancel()
+        await asyncio.gather(h.model._task, return_exceptions=True)
+        await asyncio.wait_for(h.composite._worker, 10)
+        waiting = await route(h, "next")
+        assert waiting["routing_state"] == "queued" and not waiting["dispatch_id"]
+        assert not h.dispatched
+
+    journey(tmp_path, monkeypatch, body)

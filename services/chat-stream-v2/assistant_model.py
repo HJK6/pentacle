@@ -461,6 +461,10 @@ class AssistantModel:
         """Every message goes out in its place in the chat, whatever its state. Only the worker calls this, before it
         claims, so nobody else has a message in hand. True: the next one in line is in the queue, or nothing waits.
         False: a moved one is first and must wait."""
+        # Shutdown cancels the spawn before the worker. Releasing the handoff lock must
+        # not start a delivery whose outcome this service can no longer record.
+        if self.change and self.change["ended"] is None and self.server.stopping:
+            return False
         tried = None
         self._waits = True
         try:
