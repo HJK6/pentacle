@@ -51,7 +51,7 @@ def asked_back(conn, stream, key, thread_id):
         return False
     last = conn.execute(f"""SELECT operation,created_at FROM v2_thread_events WHERE thread_id=?
         AND operation IN ({thread_lifecycle.STATE_EVENTS}) ORDER BY sequence DESC LIMIT 1""", (thread_id,)).fetchone()
-    return last["operation"] in ("finished", "parked") and asked > last["created_at"]
+    return last["operation"] in ("finished", "parked", "merge_undo_finished") and asked > last["created_at"]
 
 
 def project(row):

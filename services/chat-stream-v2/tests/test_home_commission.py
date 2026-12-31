@@ -128,12 +128,15 @@ async def test_invalid_origin_precedes_advisor_ruling(env):
 
 
 @pytest.mark.usefixtures("virtual_submission_clock")
-@pytest.mark.parametrize("ended", ["finish", "park"])
+@pytest.mark.parametrize("ended", ["finish", "park", "finish and undo a merge"])
 def test_an_agent_starts_for_a_closed_thread_that_the_operator_wants_back(tmp_path, monkeypatch, ended):
     async def body(h, client):
         from test_one_way_threads import LANE, lanes
+        from test_thread_direct import OPERATOR
+        from test_thread_home_exchanges import merge
         from test_thread_home_route import rpc
         from test_thread_leads import seat as open_seat
+        from test_thread_merge_work import split
         starts = StartThreads(h.ledger)
         await h.store.submit(lanes(LANE))
         await open_seat(h, "fixture:first")
@@ -159,9 +162,16 @@ def test_an_agent_starts_for_a_closed_thread_that_the_operator_wants_back(tmp_pa
             return claimed
 
         await say(h, client, "close it")
-        await change(ended, "close it", **({"due_at": "2099-01-01T00:00:00Z"} if ended == "park" else {}))
+        await change(ended.split()[0], "close it", **({"due_at": "2099-01-01T00:00:00Z"} if ended == "park" else {}))
+        if "undo" in ended:
+            other = h.thread
+            await merge(h, thread, other)
+            await say(h, client, "open the merged one")
+            assert await start("open the merged one") == DENIED
+            h.thread = thread
+            await rpc(h, "thread.merge.undo", OPERATOR, **await split(h, other, "split", OPERATOR))
         await say(h, client, "open it again")
-        with pytest.raises(VerbError, match=f"--thread {thread} --home-message-id 'open it again'.*--lead"):
+        with pytest.raises(VerbError, match=f"--thread {thread} --home-message-id='open it again'.*--lead"):
             await change("reopen", "open it again")
         assert await start("open it again") is None
         # Only a message that came after the closing can ask for the thread.
