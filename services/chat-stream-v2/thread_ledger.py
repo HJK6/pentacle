@@ -956,7 +956,7 @@ class ThreadLedger:
         lane = lane or organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
                                         actor, generation, front_desk=front_desk_spec(self.composite))
-        thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream))
+        thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream), reopened=again)
         if lane != filed["home_lane"]:
             organization.file_home_lane(conn, self, dict(thread_id=identity, filing_mode="home_lane_v1",
                                                          expected_filing=filed["sequence"], home_lane=lane),

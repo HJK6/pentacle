@@ -16,6 +16,8 @@ from test_thread_plus_manual import Pane, seat, show
 from test_thread_record import rpc
 from test_thread_registry import command
 from test_thread_spawn import SPAWN, SpawnCtl, _native_machine, choice, clients, enable, operator, prepare
+import thread_chat
+import thread_native
 import thread_tags as tags
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -361,3 +363,67 @@ def test_filed_turns_outlive_their_run_and_follow_an_ordinary_filing(tmp_path, m
             assert spoken(page) == h.said
 
     journey(tmp_path, monkeypatch, body, timed=True)
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_reopened_thread_gives_its_lead_the_chat(tmp_path, monkeypatch, known):
+    """The operator opened it with Plus. The woken agent or a new one answers in its own Chat, and only once."""
+    async def run(h):
+        from test_assistant_composite_addressing import COMPOSITE_CHAT
+        h.ledger, filing = await prepare(h)
+        h.composite.thread_ledger = h.ledger
+        monkeypatch.setattr(h.server, "spawnctl", SpawnCtl(h.store, h.sessions, tmux=Pane(), machine=_native_machine(tmp_path)))
+        async with clients(h, tmp_path) as devices, operator(h, devices[1][1]) as client:
+            await enable(h)
+            first = await client.rpc(SPAWN, request_id="open", **choice())
+            tid, old, desk = first["thread_id"], first["chat"], seat(h, SEAT_A)
+            install_transcript(h, monkeypatch)
+
+            async def talk(lead, key, text, reply):
+                time.sleep(1.05)
+                sent = await client.rpc("send", to_stream_id=lead["stream_id"], request_id=key, optimistic_id=key, text=text)
+                assert sent["submission_confirmed"], sent
+                await says(h, lead["stream_id"], reply, "reply-" + key)
+                for _ in range(2):
+                    await filing.tick()
+                return (await client.rpc("thread_ledger.timeline", thread=tid, full=True))["entries"]
+
+            async def change(action, message, **fields):
+                await client.rpc("send", stream_id=COMPOSITE_CHAT, msg_id=message, message=message)
+                return await rpc(h, "thread." + action, desk, thread_id=tid, request_id=message, reason=message,
+                                 ruling_message_id=message, expected_revision=(await show(client, tid))["revision"], **fields)
+            await talk(old, "before", "Which colour?", "Sage")
+
+            def admitted(conn):
+                """What a late answer of the first run needs to be filed."""
+                rows = tags.receipt_rows(conn, "before", old["stream_id"]).fetchall()
+                return thread_native.admission(conn, old["stream_id"], rows, for_filing=True)
+            earlier = await h.ledger.write(admitted)
+            await change("finish", "Close it")
+            host, name = old["stream_id"].split(":", 1)
+            await h.store.mark_closed(host, name, closed_at=tags.timestamp(), pane_status="pane_dead",
+                                      expected_generation=old["generation"])
+            name = name if known else "next"
+            row = await h.sessions.open(host, name, provider="claude", pane_status="pane_alive", bootstrap_state="ready")
+            lead = dict(stream_id=f"{host}:{name}", generation=row["session_generation"])
+            h.gen[lead["stream_id"]] = lead["generation"]
+            await change("reopen", "Open it again", lead=lead["stream_id"])
+            shown = await show(client, tid)
+            assert (shown["state"], shown["lead"], shown.get("chat")) == ("open", lead, lead)
+            assert earlier and await h.ledger.write(admitted) == earlier
+            # The thread stays the operator's.
+            assert await h.store.read_feature(lambda conn: thread_chat.operator_opened(conn, tid))
+            entries = await talk(lead, "after", "And the door?", "White")
+            said = [(r["subject_kind"], r.get("text") or r["opening_words"]) for r in reversed(entries)
+                    if r["subject_kind"] in ("direct_message", "direct_reply", "operator_message")]
+            assert said == [("direct_message", "Which colour?"), ("direct_reply", "Sage"),
+                            ("direct_message", "And the door?"), ("direct_reply", "White")]
+            # The live Chat shows its own transcript. The thread adds no second copy.
+            assert not any(r.get("full_text") for r in entries if r["subject_id"] and r.get("opening_words") == "White")
+            source = dict(subject_kind="direct_message", subject_stream=lead["stream_id"], subject_id="after")
+            saved = await rpc(h, "thread.update", seat(h, lead["stream_id"]), thread_id=tid, key="saved", changes=[
+                dict(kind="objective", text="Choose the colours", source=source),
+                dict(kind="progress", outcome="White door", done=True, source=source)])
+            assert saved["changed"] == 2
+    monkeypatch.chdir(tmp_path)
+    _run(tmp_path, run, front_desk=True)
