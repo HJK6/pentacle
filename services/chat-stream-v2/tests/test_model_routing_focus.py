@@ -420,3 +420,80 @@ async def test_same_refusal_on_different_pools_is_a_difference(journey):
     for side, alias in (("actual", "primary"), ("proposed", "spare")):
         assert entry[side] == dict(**choice, provider="codex", error_code=err.value.code,
                                    account=alias, pool_id="pool-" + alias)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["account_unavailable", "provider_cli_pin_mismatch"])
+@pytest.mark.parametrize("mode,default", [("off", "spare"), ("compare", "primary"), ("compare", "spare")])
+async def test_refusal_before_quota_check_compares_the_attempted_accounts(journey, code, mode, default):
+    from provider_cli_fixtures import release_pair, seed_pin
+    from test_account_rotation import binding
+    from test_account_schedule_journey import SPEC
+
+    _, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    if default != "primary":
+        await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias=default))
+    data = await synthetic_policy(ctl, mode)
+    if code == "account_unavailable":
+        for alias in ("primary", "spare"):
+            key = binding(alias, host=HOST).key
+            await runtime.run(lambda a: a.failure(key, "identity", now=runtime.clock()))
+    else:
+        pin = release_pair()
+        pin["providers"]["codex"]["version"] = "0.161.0"
+        await seed_pin(runtime, pin)
+
+    choice = data["roles"]["worker"]["choices"]["codex"]
+    msg = message("spawn", spec_id=SPEC, provider="codex", **choice, initial_prompt="native user prompt",
+                  objective="Compare refused starts", idempotency_key="before-quota")
+    with pytest.raises(VerbError) as err:
+        await ctl._spawn_guarded(msg, HOST)
+    assert err.value.code == code and err.value.extra["account"] == default
+    assert "pool_id" not in err.value.extra and pane.launches == 0
+    rows = (await call(ctl, "differences"))["differences"]
+    if mode == "off" or default == "primary":
+        assert rows == []
+        return
+    [entry] = rows
+    assert entry["differences"] == ["account"]
+    for side, alias in (("actual", default), ("proposed", "primary")):
+        assert entry[side] == dict(**choice, provider="codex", error_code=code,
+                                   account=alias, pool_id="pool-" + alias)
+
+
+@pytest.mark.parametrize("mode", ["off", "compare"])
+def test_assistant_model_change_keeps_the_requested_choice(tmp_path, monkeypatch, mode):
+    from test_assistant_model import SECOND, SEAT_A, journey as assistant_journey, open_assistants, settled
+
+    async def change(h):
+        ctl = h.server.spawnctl
+        await synthetic_policy(ctl, mode)
+        done = await settled(h, SECOND)
+        assert done["change"]["state"] == "complete"
+        assert [done[k] for k in ("provider", "model", "effort")] == SECOND.split("/")
+        assert done["stream_id"] != SEAT_A
+        assert await open_assistants(h) == [done["stream_id"]]
+        rows = (await call(ctl, "differences"))["differences"]
+        if mode == "compare":
+            [entry] = rows
+            assert [entry["actual"][k] for k in ("provider", "model", "effort")] == SECOND.split("/")
+        else:
+            assert rows == []
+
+    assistant_journey(tmp_path, monkeypatch, change)
+
+
+def test_missing_fallback_does_not_inherit_the_primary_pool():
+    from model_routing import ordered_account
+    from test_account_rotation import NOW, inventory
+
+    accounts = inventory()
+    pool(accounts, "primary", 50, 50)
+    policy = profile()
+    policy["assignment_rules"]["account"]["codex"] = ["primary", "absent"]
+    attempt = {}
+    with pytest.raises(VerbError) as err:
+        ordered_account(accounts.conn, policy, "host-a", "codex", now=NOW, attempt=attempt)
+    assert err.value.code == "account_unconfigured"
+    assert attempt == dict(alias="absent", pool_id=None)

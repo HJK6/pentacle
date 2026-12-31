@@ -174,7 +174,13 @@ class AccountStore:
 
     def available_alias(self, host, provider, alias):
         """Read a specific active cell in the caller's snapshot, without resolving defaults."""
-        return self._available(self._cell(host, provider, alias))
+        row = self._cell(host, provider, alias)
+        try:
+            return self._available(row)
+        except AccountError as exc:
+            # Keep the attempted alias even if no active binding exists.
+            exc.attempted_account = dict(account=alias, pool_id=row["pool_id"] if row is not None else None)
+            raise
 
     def select(self,*,host,provider,alias=None):
         try:
