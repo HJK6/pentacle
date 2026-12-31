@@ -128,6 +128,7 @@ def test_the_chat_and_its_open_messages_move_to_one_successor(tmp_path, monkeypa
         assert new != SEAT_A and await open_assistants(h) == [new]
         assert (await h.store.fetch_session(*SEAT_A.split(":")))["close_kind"] == "handed_off"
         assert h.composite.config.direct_primary_stream_id == new
+        await landed(h, "open")
         moved = await route(h, "open")
         assert (moved["route_target"], moved["delivery_state"]) == (new, "landed")
         assert h.dispatched == [("open", SEAT_A), ("open", new)]
@@ -199,6 +200,7 @@ def test_a_stopped_service_finishes_the_change_after_its_restart(tmp_path, monke
         assert result["state"] == "complete", result
         assert await open_assistants(h) == [result["successor"]]
         assert h.composite.config.direct_primary_stream_id == result["successor"]
+        await landed(h, "open")
         assert h.dispatched == [("open", SEAT_A), ("open", result["successor"])]
 
     journey(tmp_path, monkeypatch, body)
@@ -275,6 +277,7 @@ def test_the_chat_moves_together_with_its_messages_or_not_at_all(tmp_path, monke
         done = await settled(h, SECOND)
         new = done["stream_id"]
         assert done["change"]["state"] == "complete" and await open_assistants(h) == [new]
+        await landed(h, "next")
         assert h.dispatched[2:] == [("open", new), ("next", new)]
 
     journey(tmp_path, monkeypatch, body)
@@ -413,6 +416,7 @@ def test_a_moved_message_that_has_its_answer_is_not_delivered_again(tmp_path, mo
     async def body(h):
         await ask(h, "open")
         new = (await settled(h, SECOND))["stream_id"]
+        await landed(h, "open")
 
         def waiting(conn):
             return [row["input_identity"] for row in store_host_transfer.moved_routes_pending(
@@ -518,6 +522,7 @@ def test_a_restart_during_the_change_keeps_the_order_whichever_recovery_runs_fir
         async def handoffs():
             for _, receipt in await h.store.read_feature(lambda conn: list(handoff.candidates(conn, HOST))):
                 assert (await handoff.recover(h.model.ctl, receipt))["state"] == "complete"
+                await h.composite._worker  # First means to its end, with what the worker delivers for it.
 
         async def messages():
             await h.composite.recover()
@@ -554,6 +559,7 @@ async def resumed(h, first):
     async def handoffs():
         for _, receipt in await h.store.read_feature(lambda conn: list(handoff.candidates(conn, HOST))):
             assert (await handoff.recover(h.model.ctl, receipt))["state"] == "complete"
+            await h.composite._worker
 
     for step in (h.composite.recover, handoffs) if first == "messages" else (handoffs, h.composite.recover):
         await step()
@@ -662,6 +668,7 @@ def test_the_chat_moves_when_the_old_assistant_is_gone_already(tmp_path, monkeyp
         done = await settled(h, SECOND)
         new = done["stream_id"]
         assert done["change"]["state"] == "complete" and new != SEAT_A and await open_assistants(h) == [new]
+        await landed(h, "open")
         assert h.dispatched == [("open", SEAT_A), ("open", new)]
 
     journey(tmp_path, monkeypatch, body)
@@ -719,5 +726,64 @@ def test_a_choice_that_opens_after_a_restart_loses_no_moved_message(tmp_path, mo
         moved = await h.store.submit(lambda conn: [json.loads(row[0]).get("moved_by") for row in conn.execute(
             "SELECT route_json FROM v2_assistant_composite_routes ORDER BY created_at")])
         assert moved[0] is None and moved[1]  # Back in the queue it is an ordinary message.
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("stage", ["before the send", "claimed", "claim ran out", "choice stays open"])
+def test_the_tick_overtakes_no_message_that_the_worker_has_in_hand(tmp_path, monkeypatch, stage):
+    async def body(h):
+        await ask(h, "first")
+        await ask(h, "second")
+        dispatch, classify, attempts = h.composite.dispatch, h.composite._classify_one, []
+        reached, go_on = asyncio.Event(), asyncio.Event()
+
+        async def pause():
+            reached.set()
+            await asyncio.wait_for(go_on.wait(), 30)
+
+        async def in_hand(route):
+            if route["input_identity"] == "first" and stage.startswith("claim"):
+                if stage == "claim ran out":
+                    await h.store.submit(lambda conn: (conn.execute(
+                        "UPDATE v2_assistant_composite_routes SET lease_until=lease_until-61 WHERE input_identity='first'"),
+                        conn.commit()))
+                await pause()
+            return await classify(route)
+
+        async def choice_first(route):
+            attempts.append(route["input_identity"])
+            if len(attempts) == 1:
+                await h.store.append_send_receipt(
+                    to_stream_id=route["route_target"], request_id=route["dispatch_id"], receipt_id="choice",
+                    state="not_landed", wire_text="first", display_text="first", attachments=[], delivery="not_landed",
+                    submission_confirmed=False, reason="choice_list_open",
+                    choice_route=(route["route_id"], route["route_target_generation"]))
+                return {"delivery": "not_landed", "reason": "choice_list_open"}
+            if route["input_identity"] == "first" and stage == "before the send":
+                await pause()
+            return await dispatch(route)
+
+        async def choice_open(name):
+            return stage == "choice stays open" and bool(attempts) and not go_on.is_set()
+
+        monkeypatch.setattr(h.composite, "dispatch", choice_first)
+        monkeypatch.setattr(h.composite, "_classify_one", in_hand)
+        monkeypatch.setattr(h.pane, "input_choice_open", choice_open, raising=False)
+        monkeypatch.setattr(h.composite, "sessions", h.sessions)  # As in main. Without it nobody looks for a choice.
+        new = (await settled(h, SECOND))["stream_id"]
+        if stage == "choice stays open":
+            for _ in range(3):
+                await h.model.tick()
+                await h.composite._worker
+            assert attempts == ["first"]
+        else:
+            await asyncio.wait_for(reached.wait(), 30)
+            await h.model.tick()
+        assert h.dispatched[2:] == []
+        go_on.set()
+        await h.model.tick()
+        await landed(h, "second")
+        assert h.dispatched[2:] == [("first", new), ("second", new)]
 
     journey(tmp_path, monkeypatch, body)

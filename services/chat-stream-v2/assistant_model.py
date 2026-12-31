@@ -32,7 +32,7 @@ IDLE_WAIT = timedelta(minutes=10)
 START_WAIT = timedelta(minutes=10)
 FRESH = timedelta(seconds=60)
 MESSAGES, TEXT = 20, 1500
-AFTER = "binding", "messages", "lanes", "tells"
+AFTER = "binding", "lanes", "tells"
 
 
 class AssistantModel:
@@ -45,7 +45,7 @@ class AssistantModel:
         self._unsettled = True
         self._told, self._owed = None, set()
         self._clear = None  # The assistant for whom no moved message waits. Only another change moves more.
-        self._delivery = asyncio.Lock()
+        self._waits = False  # A moved message still waits. tick wakes the worker for it.
         if self.composite is not None:
             self.composite.assistant_model = self
 
@@ -232,6 +232,8 @@ class AssistantModel:
             return
         if self._owed:
             await self._settle()
+        if self._waits:
+            self.composite.wake_route_worker()
         if self._unsettled:
             self._unsettled = await self._tidy()
 
@@ -347,7 +349,7 @@ class AssistantModel:
             raise handoffs.Stop("assistant_model_superseded")
 
     async def moved(self, receipt):
-        """After the handoff released its locks: publish the new assistant and deliver what followed the chat."""
+        """After the handoff released its locks: publish the new assistant and wake the worker for what followed the chat."""
         successor = receipt["successor"], receipt["successor_generation"]
         try:
             if await self._holder() != successor:
@@ -360,9 +362,10 @@ class AssistantModel:
         await self._settle()
 
     async def _settle(self):
-        """No part that fails holds up another one. tick repeats it."""
+        """No part that fails holds up another one or the messages. tick repeats it."""
         composite = self.composite
-        steps = dict(zip(AFTER, (self._announce, self.deliver_moved, composite.work_lanes_changed,
+        composite.wake_route_worker()
+        steps = dict(zip(AFTER, (self._announce, composite.work_lanes_changed,
                                  lambda: self.server._flush_composite_tells(composite))))
         for name in AFTER:
             if name not in self._owed:
@@ -370,11 +373,9 @@ class AssistantModel:
             try:
                 if steps[name] is not None:
                     await steps[name]()
-                if name != "messages":  # deliver_moved keeps its own account.
-                    self._owed.discard(name)
+                self._owed.discard(name)
             except Exception:  # noqa: BLE001
                 log.exception("assistant model change: %s failed", name)
-        composite.wake_route_worker()
 
     async def _announce(self):
         binding = await self.composite.load_binding()
@@ -384,33 +385,33 @@ class AssistantModel:
     # -- the messages that followed the chat ------------------------------------------
 
     async def deliver_moved(self):
-        """Every message goes out in its place in the chat, whatever its state. The worker calls this before it claims.
-        True: the next one in line is in the queue, or nothing waits. False: a moved one is first and must wait."""
+        """Every message goes out in its place in the chat, whatever its state. Only the worker calls this, before it
+        claims, so nobody else has a message in hand. True: the next one in line is in the queue, or nothing waits.
+        False: a moved one is first and must wait."""
         tried = None
-        self._owed.add("messages")
+        self._waits = True
         try:
-            async with self._delivery:
-                while True:
-                    try:
-                        binding = await self.composite.binding()
-                    except ValueError:
-                        return True  # A damaged binding. The claimed message reports it.
-                    route, ahead = await self._next(binding)
-                    if route is None:
-                        self._clear = binding["stream_id"], binding["generation"]
-                        self._owed.discard("messages")
-                        return True
-                    if ahead or route["route_id"] == tried:
-                        return ahead == "queued"
-                    await self.composite._target_generation(binding["stream_id"])  # A dead one waits for its restore.
-                    if route["delivery_state"] != "intent":  # Only an intent can go back into the queue at an open choice.
-                        route = await self.store.update_assistant_composite_route(
-                            route["route_id"], routing_state="resolved", delivery_state="intent",
-                            expected_dispatch_id=route["dispatch_id"], expected_delivery_state=route["delivery_state"],
-                            expected_route_target=binding["stream_id"],
-                            expected_route_target_generation=binding["generation"]) or route
-                    await self.composite.redeliver_carried(route)
-                    tried = route["route_id"]
+            while True:
+                try:
+                    binding = await self.composite.binding()
+                except ValueError:
+                    return True  # A damaged binding. The claimed message reports it.
+                route, ahead = await self._next(binding)
+                if route is None:
+                    self._clear = binding["stream_id"], binding["generation"]
+                    self._waits = False
+                    return True
+                if ahead or route["route_id"] == tried:
+                    return ahead == "queued"
+                await self.composite._target_generation(binding["stream_id"])  # A dead one waits for its restore.
+                if route["delivery_state"] != "intent":  # Only an intent can go back into the queue at an open choice.
+                    route = await self.store.update_assistant_composite_route(
+                        route["route_id"], routing_state="resolved", delivery_state="intent",
+                        expected_dispatch_id=route["dispatch_id"], expected_delivery_state=route["delivery_state"],
+                        expected_route_target=binding["stream_id"],
+                        expected_route_target_generation=binding["generation"]) or route
+                await self.composite.redeliver_carried(route)
+                tried = route["route_id"]
         except Exception as exc:  # noqa: BLE001 - the message keeps its place
             log.warning("a moved message still waits for its delivery (%s)", type(exc).__name__)
             return False
@@ -424,7 +425,7 @@ class AssistantModel:
             log.warning("moved messages unreadable (%s)", type(exc).__name__)
             waits = True
         if waits:
-            self._owed.add("messages")
+            self._waits = True
         return waits
 
     async def _next(self, binding):
@@ -438,14 +439,17 @@ class AssistantModel:
                 conn, config.stream_id, binding["stream_id"], binding["generation"])
             if not moved:
                 return None, None
-            route, now = moved[0], time.time()
+            route = moved[0]
             # Only what the worker can claim now stands before it, or the two would wait for each other.
-            head = self.store._next_assistant_route(conn, config.stream_id, now, config.name == primary_assistant_name())
+            head = self.store._next_assistant_route(
+                conn, config.stream_id, time.time(), config.name == primary_assistant_name())
             if head and store_host_transfer.place(head) < store_host_transfer.place(route):
                 return route, "queued"
+            # A claim of an earlier process goes back into the queue when the recovery of the messages runs.
             claimed = conn.execute(
                 "SELECT created_at,route_id FROM v2_assistant_composite_routes WHERE stream_id=? "
-                "AND routing_state='classifying' AND lease_until>?", (config.stream_id, now)).fetchall()
+                "AND routing_state='classifying' AND lease_owner IS NOT ?",
+                (config.stream_id, self.composite._owner)).fetchall()
             return route, "claimed" if any(
                 store_host_transfer.place(row) < store_host_transfer.place(route) for row in claimed) else None
 
