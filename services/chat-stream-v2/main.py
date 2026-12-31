@@ -654,6 +654,7 @@ def assemble_server(**kwargs) -> Server:
     from start_threads import StartThreads
     from thread_replace import Gate
     import thread_chat
+    import thread_turns
     from thread_delivery_cutover import attachment_allowed, role_binding
     from thread_delivery_shadow import DeliveryShadow
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
@@ -702,6 +703,7 @@ def assemble_server(**kwargs) -> Server:
         server.store.attachment_intent_check = attachment_allowed
         server.store.subscriber_role_binding = role_binding
         server.store.registered_chat = thread_chat
+        server.store.mark_last_line = thread_turns.mark_private_line
         server.store.on_spawn_delivered = StartThreads.launched
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
