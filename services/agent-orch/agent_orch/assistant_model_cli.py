@@ -32,7 +32,7 @@ def _name(shown):
 def _refused(code, target):
     if code in UNSURE:
         print("Whether the new assistant started is not confirmed. New messages go to the present one. "
-              "Look at agent-orch inventory before you try again.", file=sys.stderr)
+              "Look at agent-orch list before you try again.", file=sys.stderr)
     else:
         words = REFUSALS.get(code) or (
             f"The assistant could not start ({code}). Check that {target.split('/')[0]} starts and is signed in: run it in a "
