@@ -232,7 +232,7 @@ def test_new_agent_takes_the_thread_after_its_answer(tmp_path, monkeypatch, chan
         await deliver(h)
         await reach(h, tid, "confirming")
         fresh = await successor(h, tid)
-        assert tid in pane.handoff and all(text in pane.handoff for text in extra.values())
+        assert tid in pane.handoff and all(text not in pane.handoff for text in extra.values())
 
         # The old agent still leads. Neither agent receives thread input until the new one has confirmed.
         during = await show(client, tid)
@@ -260,12 +260,124 @@ def test_new_agent_takes_the_thread_after_its_answer(tmp_path, monkeypatch, chan
         await one_delivery(h, tid, fresh, [lead], before)
         assert (await send(client, tid))["dispatch_id"] == saved["dispatch_id"]
         told = [n for n in await notices(h) if n["recipient_stream_id"] == fresh["stream_id"]]
-        assert [n["notice_id"].split(":")[0] for n in told] == ["thread-replace", "thread-work"]
+        assert [n["notice_id"].split(":")[0] for n in told] == ["thread-replace"] + ["thread-work"] * (2 if extra else 1)
+        if extra:
+            first = next(k for k, text in await operator_messages(client, tid) if text == extra["prompt"])
+            requests = [text.split(f"thread read {tid} ", 1)[1].split()[0] for name, text in h.tmux.inputs
+                        if f"{HOST}:{name}" == fresh["stream_id"] and f"thread read {tid} " in text]
+            assert requests == [first, "held"]
         assert thread_lifecycle.lead_words(tid) in told[0]["body"]  # How it closes both, before anybody tells it to.
         await send(client, tid, "next")
         await one_delivery(h, tid, fresh, [lead], before, "next")
 
     journey(tmp_path, monkeypatch, body, accounts="account" in change)
+
+
+async def operator_messages(client, tid):
+    page = await client.rpc("thread_ledger.timeline", thread=tid, full=True)
+    return [(e["subject_id"], e["text"]) for e in page["entries"] if e["subject_kind"] == "operator_message"]
+
+
+@pytest.mark.parametrize("handover", [False, True])
+def test_switch_prompt_is_one_ordinary_message_across_restart(tmp_path, monkeypatch, handover):
+    from test_thread_overlap import restart
+
+    async def body(h, client, pane, filing, tid, lead):
+        if handover:
+            await enable_handover(h)
+        words = "  Finish the legend.\nKeep the colours.  "
+        held, release = await halt(h, monkeypatch, "moving")
+        asked = await ask(client, tid, lead, prompt=words)
+        assert asked["replacement"]["prompt"] == words
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        assert await operator_messages(client, tid) == []
+        await pane.reply()
+        await asyncio.wait_for(held.wait(), 20)
+        await stop_worker(h)
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        await release()
+        done = await reach(h, tid, "complete")
+        assert done["operation_id"] == asked["replacement"]["operation_id"]
+        assert [text for _, text in await operator_messages(client, tid)] == [words]
+        assert words not in pane.handoff
+        await stop_worker(h)
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        again = await ask(client, tid, lead, prompt=words)
+        assert again["replacement"]["operation_id"] == done["operation_id"]
+        await replace.tick(h.ledger)
+        [(key, text)] = await operator_messages(client, tid)
+        assert text == words
+        await one_delivery(h, tid, fresh, [lead], {}, key)
+        assert (await work(h, tid, fresh, {"request_id": key}))["input"] == words
+        saved = await client.rpc("thread_ledger.thread.append.status.v2", thread_id=tid, original_request_id=key,
+                                 request_id="verify")
+        assert saved["state"] == "saved"
+        assert (await work(h, tid, fresh, dict(saved, request_id=key), "answer"))["state"] in ("answered", "final")
+        await deliver(h)
+        assert await operator_messages(client, tid) == [(key, words)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_an_upgrade_keeps_an_existing_prompt_in_the_handoff(tmp_path, monkeypatch):
+    from test_thread_overlap import restart
+
+    async def body(h, client, pane, filing, tid, lead):
+        words = "Finish the old request."
+        held, release = await halt(h, monkeypatch, "starting")
+        await ask(client, tid, lead, prompt=words)
+        await asyncio.wait_for(held.wait(), 20)
+        await stop_worker(h)
+
+        def previous_schema(conn):
+            with conn:
+                if "prompt_request_id" in {r[1] for r in conn.execute("PRAGMA table_info(v2_thread_replacements)")}:
+                    conn.execute("ALTER TABLE v2_thread_replacements DROP COLUMN prompt_request_id")
+
+        await h.store.submit(previous_schema)
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        await release()
+        await reach(h, tid, "confirming")
+        assert pane.handoff.count(words) == 1
+        await pane.reply()
+        await reach(h, tid, "complete")
+        assert await operator_messages(client, tid) == []
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_switch_message_and_takeover_roll_back_together(tmp_path, monkeypatch):
+    import thread_work_notice
+
+    async def body(h, client, pane, filing, tid, lead):
+        attempted = asyncio.Event()
+        original = thread_work_notice.schedule
+
+        def interrupt(*args):
+            original(*args)
+            attempted.set()
+            raise RuntimeError("stop before commit")
+
+        words = "Finish the map."
+        await ask(client, tid, lead, prompt=words)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        with monkeypatch.context() as fault:
+            fault.setattr(thread_work_notice, "schedule", interrupt)
+            await pane.reply()
+            await asyncio.wait_for(attempted.wait(), 20)
+            await stop_worker(h)
+        assert (await row(h, tid))["state"] == "moving"
+        assert await operator_messages(client, tid) == []
+        assert not [n for n in await notices(h) if n["recipient_stream_id"] == fresh["stream_id"]]
+        await replace.tick(h.ledger)
+        await reach(h, tid, "complete")
+        [(key, text)] = await operator_messages(client, tid)
+        assert text == words
+        await one_delivery(h, tid, fresh, [lead], {}, key)
+
+    journey(tmp_path, monkeypatch, body)
 
 
 @pytest.mark.parametrize("failure", ["silent", "error", "gone", "refused"])
@@ -278,7 +390,7 @@ def test_failed_replacement_changes_nothing(tmp_path, monkeypatch, failure):
                 raise VerbError("account_pool_unavailable", "No capacity")
             monkeypatch.setattr(h.server.spawnctl, "_resolve_launch", refuse)
         before = {lead["stream_id"]: h.inputs_at(lead["stream_id"])}
-        asked = await ask(client, tid, lead)
+        asked = await ask(client, tid, lead, prompt="For the successor only.")
         assert "error_code" not in asked, asked
         await send(client, tid)
         await deliver(h)
@@ -303,6 +415,7 @@ def test_failed_replacement_changes_nothing(tmp_path, monkeypatch, failure):
         after = await show(client, tid)
         assert after["lead"] == after["chat"] == lead and after["replacement"]["state"] == "failed"
         await one_delivery(h, tid, lead, others, before)
+        assert await operator_messages(client, tid) == [("held", "Which label comes next?")]
         dismissed = await client.rpc("thread_ledger." + replace.DISMISS, request_id="dismiss", thread_id=tid,
                                      operation_id=failed["operation_id"])
         assert dismissed["type"].endswith(".ok") and "replacement" not in await show(client, tid)
@@ -463,6 +576,7 @@ def test_a_lead_replaces_itself_with_its_own_notes(tmp_path, monkeypatch, accoun
         await filing.tick()
         done = await reach(h, tid, "complete")
         assert done["started_at"] == waiting["started_at"]
+        assert await operator_messages(client, tid) == []
         fresh = await successor(h, tid)
         assert (await show(client, tid))["lead"] == fresh
         old, new = [await h.store.fetch_session(*agent["stream_id"].split(":")) for agent in (lead, fresh)]

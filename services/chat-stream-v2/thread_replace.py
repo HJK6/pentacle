@@ -52,7 +52,10 @@ def initialize(conn):
         spawn_host TEXT, spawn_key TEXT NOT NULL, source_stream TEXT NOT NULL, source_generation TEXT NOT NULL,
         target_json TEXT NOT NULL, prompt TEXT, state TEXT NOT NULL, started_at TEXT NOT NULL, deadline TEXT NOT NULL,
         input_cursor INTEGER NOT NULL, successor_stream TEXT, successor_generation TEXT, error TEXT,
-        settled_at TEXT, dismissed_at TEXT, UNIQUE(actor,request_id))""")
+        settled_at TEXT, dismissed_at TEXT, prompt_request_id TEXT, UNIQUE(actor,request_id))""")
+    # Older operations carry their prompt in the handoff, even when they finish after an upgrade.
+    if "prompt_request_id" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_thread_replacements)")}:
+        conn.execute("ALTER TABLE v2_thread_replacements ADD COLUMN prompt_request_id TEXT")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_replacement_open
         ON v2_thread_replacements(thread_id) WHERE settled_at IS NULL""")
 
@@ -309,12 +312,13 @@ def _admit(conn, ledger, args, auth, key, digest):
     if not thread_leads.current_lead(conn, identity):
         thread_leads.write_lead_return(conn, identity, source, actor, generation)
     operation, now = uuid.uuid4().hex, datetime.now(timezone.utc)
+    prompt_request = "switch-" + operation if not generation and actor.startswith("operator:") and args.get("prompt") else None
     conn.execute("""INSERT INTO v2_thread_replacements
         (operation_id,thread_id,actor,actor_generation,request_id,payload_hash,spawn_host,spawn_key,source_stream,
-         source_generation,target_json,prompt,input_cursor,state,started_at,deadline)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pausing',?,?)""",
+         source_generation,target_json,prompt,prompt_request_id,input_cursor,state,started_at,deadline)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pausing',?,?)""",
         (operation, identity, actor, generation, key, digest, target["host"], NOTICE + operation, *source.values(),
-         json.dumps(target, sort_keys=True), args.get("prompt"), _cursor(conn), tags.timestamp(now),
+         json.dumps(target, sort_keys=True), args.get("prompt"), prompt_request, _cursor(conn), tags.timestamp(now),
          tags.timestamp(now + PAUSE_LIMIT)))
     if actor.startswith("operator:"):  # Whoever changes the agent wants the thread to go on, also when the change fails.
         thread_registry.lifecycle.later_word(conn, identity, ledger.questions_path)
@@ -670,13 +674,15 @@ async def _start(ledger, row):
         if _late(row):
             await _recover(ledger, row, "thread_replacement_start_unconfirmed")
         return False
+    # An operator request becomes ordinary work only after confirmation. Notes from a lead stay in the handoff.
+    notes = None if row["prompt_request_id"] else row["prompt"]
     try:
         await ledger.server.spawnctl.spawn({
             "type": "spawn", "schema": SCHEMA_VERSION, "spawn_profile": "desktop_manual", **json.loads(row["target_json"]),
             "handoff": True, "handoff_from_stream_id": row["source_stream"], "confirm_model_change": True,
             "_handoff_source_generation": row["source_generation"], "_thread_operation": row["operation_id"],
             "request_id": row["spawn_key"], "idempotency_key": row["spawn_key"],
-            "initial_prompt": row["prompt"] or "Continue this conversation. Wait for the operator if nothing is open.",
+            "initial_prompt": notes or "Continue this conversation. Wait for the operator if nothing is open.",
             "_auth_context": _actor(ledger, row)}, ledger.server.sessions.local_host)
     except (VerbError, ValueError) as exc:
         error = getattr(exc, "code", str(exc))
@@ -728,12 +734,61 @@ async def _finish(ledger, row):
     if receipt and receipt["state"] != "complete":
         receipt = await handoffs.recover(ctl, receipt)
     if receipt and receipt["state"] == "complete":
-        if not await _write(ledger, lambda conn: _settle(conn, row)):
+        if not await _resolve(ledger, row):
             await _recover(ledger, row, "thread_replacement_owner_unproven")
         return
     if not receipt or receipt.get("recovery") == "manual" or _late(row):
         await _recover(ledger, row, (receipt or {}).get("error_code") or "thread_replacement_move_unconfirmed")
     return False
+
+
+def _complete(conn, row):
+    successor = _successor(row)
+    if not _move(conn, row, "complete", error=None, settled_at=tags.timestamp()):
+        return False
+    import thread_chat
+    import thread_home_route
+    import thread_lifecycle
+    thread_chat.file_replaced(conn, row["thread_id"])
+    _notify(conn, row, tuple(successor.values()), "yours",
+            f"Thread {row['thread_id']} is yours now. Continue from the handoff. Waiting messages follow this one. "
+            f"Read the whole conversation with {_whole(row['thread_id'])} "
+            f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json\n"
+            "Save every decision with its source. When the discussion is over, save its outcome with the source "
+            f"and done: true. {thread_lifecycle.lead_words(row['thread_id'])}")
+    thread_home_route.follow_lead(conn, row["thread_id"], *successor.values())
+    return True
+
+
+async def _resolve(ledger, row):
+    """Only a proven takeover posts a prompt. The ordinary message writer commits both or neither."""
+    result = await _write(ledger, lambda conn: _settle(conn, row))
+    if result != "post":
+        return result
+
+    import thread_record
+    import thread_work_notice
+
+    class FirstMessage(thread_record.Destination):
+        def validate(self, conn, stream, key, actor, body):
+            # Recheck under the message writer. A stale worker may no longer own this transition.
+            if _settle(conn, row) != "post" or not _complete(conn, row):
+                raise ValueError(CHANGED)
+            super().validate(conn, stream, key, actor, body)
+
+        def link(self, conn, dispatch):
+            super().link(conn, dispatch)
+            # Queue before the ordinary sweep can release messages sent during the switch.
+            thread_work_notice.schedule(conn, ledger, thread_record.lookup(conn, self.key))
+
+    try:
+        auth = _actor(ledger, row)
+        destination = FirstMessage(ledger, row["thread_id"], row["prompt_request_id"], auth)
+        await destination.save(row["actor"], thread_record.text(row["prompt"]), auth)
+        return True
+    except ValueError:
+        # The existing recovery path keeps both the prompt and the held input pending.
+        return False
 
 
 def _settle(conn, row):
@@ -744,18 +799,9 @@ def _settle(conn, row):
             return None  # The start left an agent that the operation never recorded.
         _release(conn, row, claim["host"], claim["session_name"])
     if lead == successor and _alive(conn, successor) and not _alive(conn, source):
-        if _move(conn, row, "complete", error=None, settled_at=tags.timestamp()):
-            import thread_chat
-            import thread_lifecycle
-            thread_chat.file_replaced(conn, row["thread_id"])
-            _notify(conn, row, tuple(successor.values()), "yours",
-                    f"Thread {row['thread_id']} is yours now. Continue from the handoff. Waiting messages follow this one. "
-                    f"Read the whole conversation with {_whole(row['thread_id'])} "
-                    f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json\n"
-                    "Save every decision with its source. When the discussion is over, save its outcome with the source "
-                    f"and done: true. {thread_lifecycle.lead_words(row['thread_id'])}")
-            import thread_home_route
-            thread_home_route.follow_lead(conn, row["thread_id"], *successor.values())
+        if row["prompt_request_id"]:
+            return "post"
+        _complete(conn, row)
         return True
     claim = _claim(conn, row)
     if (lead == source and (not claim or claim["status"] == "closed")
@@ -783,7 +829,7 @@ async def _recover(ledger, row, error):
 
 
 async def _check(ledger, row):
-    return await _write(ledger, lambda conn: _settle(conn, row) or False)
+    return await _resolve(ledger, row) or False
 
 
 STEPS = dict(pausing=_pause, starting=_start, confirming=_confirm, closing=_close, moving=_finish, recovery=_check)

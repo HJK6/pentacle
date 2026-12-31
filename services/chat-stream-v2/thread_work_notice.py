@@ -139,12 +139,14 @@ def _decision(conn, ledger, row, scan):
     return identity, recipient, body
 
 
-def _schedule(conn, decision, subject):
+def schedule(conn, ledger, row, scan=None):
+    decision = _decision(conn, ledger, row, scan or thread_staffing.Scan(conn, ledger))
     if not decision:
         return
     identity, recipient, body = decision
     if not recipient or _notice(conn, identity):
         return
+    subject = ("operator_message", row["stream_id"], row["input_request_id"])
     thread_subscription.notify(conn, identity, subject, recipient, body, kind="thread_delivery",
                                event=(subject[0], ""), path="thread_work")
 
@@ -172,8 +174,7 @@ async def tick(ledger):
             rows = conn.execute(f"""SELECT {FIELDS} {pending} AND event_id>? AND event_id<=?
                 ORDER BY event_id LIMIT ?""", (start, stop, PAGE + 1)).fetchall()
             for row in rows[:PAGE]:
-                _schedule(conn, _decision(conn, ledger, row, scan),
-                          ("operator_message", row["stream_id"], row["input_request_id"]))
+                schedule(conn, ledger, row, scan)
             if len(rows) > PAGE:
                 conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_stream,reply_state,position)
                     VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id) DO UPDATE
