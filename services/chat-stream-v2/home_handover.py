@@ -3,6 +3,7 @@
 The Home mark owns the decision. Its parts refer to ordinary send receipts and
 native answer memberships. No turn, elapsed time or text match proves an answer.
 """
+from contextlib import closing
 import hashlib
 import json
 import logging
@@ -23,6 +24,8 @@ import thread_organization as organization
 import thread_registry as registry
 import thread_reply_duty as duty
 import thread_tags as tags
+import thread_turn_boundary as boundary
+import thread_turns
 
 log = logging.getLogger(__name__)
 PENDING = "state IN ('forwarding','result_open')"
@@ -436,7 +439,22 @@ def _answer(conn, part, source, receipt):
     event = json.loads(final["event_json"])
     if event.get("kind") != "ASSIST_TEXT" or not event.get("text", "").strip():
         raise ValueError("home_answer_unverified")
-    return row["event_id"], event["text"]
+    if thread_turns._fixed(event["text"]):
+        final = _said_before(conn, source, final)
+        event = json.loads(final["event_json"])
+    return final["event_id"], event["text"]
+
+
+def _said_before(conn, source, final):
+    """A fixed line is for the service. A person gets the lead's last words before it in the same turn."""
+    with closing(boundary.events(conn, final["stream_id"], final["session_created_at"], thread_turns.SPOKEN,
+                                 thread_turns.PAGE, through=final["event_id"] - 1)) as earlier:
+        for found in earlier:
+            if found["event_id"] <= source["event_id"]:
+                break
+            if not thread_turns._fixed(json.loads(found["event_json"])["text"]):
+                return found
+    raise ValueError("home_answer_unverified")
 
 
 def _publish(conn, ledger, key, data, part, text, *, post=None):

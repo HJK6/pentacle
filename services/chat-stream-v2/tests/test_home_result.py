@@ -525,3 +525,41 @@ def test_the_private_hint_is_hidden_and_has_no_command(tmp_path, monkeypatch):
     name, note = HOME_NAME_HINT + '"A ] title".]', HOME_WAKE_HINT + "example.]"
     assert has_home_hint("User words" + name) and has_home_hint("User words" + note)
     assert {name.strip(), note.strip()} <= _private_provider_spans(["User words" + name + note])
+
+
+async def spoken(h, text, identity, *, final=True):
+    """One text of the lead's turn. Only the last one ends it."""
+    from claude_jsonl_norm import normalize_claude_jsonl_record
+    host, name = SEAT_B.split(":", 1)
+    event, = normalize_claude_jsonl_record({
+        "type": "assistant", "sessionId": "native-" + name, "uuid": identity, "timestamp": thread_tags.timestamp(),
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}],
+                    "stop_reason": "end_turn" if final else "tool_use"}}, host=host, session_name=name)
+    await h.store.append_session_event(SEAT_B, event, identity=identity, limit=100)
+
+
+@pytest.mark.parametrize("line", ["Nothing new.", "**Next update in 60 minutes.**", "That was the complete result."])
+@pytest.mark.parametrize("before", [["I look first.", "The lane is requested."], []])
+def test_a_fixed_line_is_no_answer_to_a_person(tmp_path, monkeypatch, line, before):
+    """The words before it in the same turn are the answer. Without any the desk answers."""
+    async def body(h, client):
+        await rpc(h, "thread.lead.set", h.desk, thread_id=h.thread, stream=SEAT_B)
+        await spoken(h, "Words of an earlier turn", "earlier")
+        row, _ = await deliver(h, client, monkeypatch)
+        for number, text in enumerate(before):
+            await spoken(h, text, f"before-{number}", final=False)
+        await spoken(h, line, "line")
+        await ThreadLedgerFiling(h.ledger).tick()
+        for _ in range(2):
+            await pump(h)
+        assert await linked(client) == before[-1:]
+        part, = (await pending(h, row))["home_parts"]
+        assert part["state"] == ("result_open" if before else "returned") and len(await returns(h)) == (not before)
+        if before:
+            await ask(h, monkeypatch)
+            question, = await questions(h)
+            assert json.dumps(before[-1]) in question["body"] and "Nothing you said later reached them" in question["body"]
+            await answer(h, "The lane is ready", "result", time.time())
+            await ask(h, monkeypatch)
+            assert await linked(client) == [before[-1], "The lane is ready"]
+    journey_of(tmp_path, monkeypatch, body)
