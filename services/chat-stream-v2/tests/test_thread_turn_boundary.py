@@ -205,3 +205,20 @@ def test_shared_final_search_matches_independent_searches_across_archive_and_tra
         final = first_native_final(conn, source, archived, windows)
         assert final == first_native_final(conn, source, archived)
         assert (final and final["event_id"]) == expected
+
+
+@pytest.mark.parametrize("case", ["two", "no-request", "tell", "previous-final", "next-final"])
+def test_only_native_questions_can_cross_a_clock_step(conn, case):
+    add(conn, 1, "ASSIST_TEXT", **FINAL)
+    for number, second in [(2, 3), (3, 2)]:
+        kind = "TELL" if case == "tell" and number == 3 else "USER"
+        if case == "previous-final":
+            second = number - 2
+        if case == "next-final":
+            second = number + 2
+        request = None if case == "no-request" and number == 2 else str(number)
+        body = json.dumps(dict(kind=kind, request_id=request, text="input", raw={"source_session_identity": "native"}))
+        add(conn, number, kind, body=body, when=f"2026-01-01T00:00:0{second}Z")
+    add(conn, 4, "ASSIST_TEXT", **FINAL)
+    assert window(conn, final=event(conn, 4)) is None
+    assert window(conn, final=event(conn, 4), native_receipts=True) == (([2, 3], 1) if case == "two" else None)

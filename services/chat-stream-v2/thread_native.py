@@ -422,7 +422,7 @@ def window(conn, assignment, *, final=None, legacy=False, interval=None, read_on
         if not seat:
             return None
         birth = seat["created_at"]
-    interval = interval or boundary.input_window(conn, stream, birth, final=final)
+    interval = interval or boundary.input_window(conn, stream, birth, final=final, native_receipts=True)
     if interval is None:
         return None
     inputs, previous = interval
