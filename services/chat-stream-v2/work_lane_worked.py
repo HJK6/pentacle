@@ -37,7 +37,7 @@ async def _read_in_process(spec_ids, data_dir, work_root, now):
     # Only the requested ids and the final display values cross the pipes.
     child = await asyncio.create_subprocess_exec(
         sys.executable, "-I", str(Path(__file__).resolve()), str(data_dir), str(work_root), str(now),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     try:
         output, _ = await child.communicate(json.dumps(list(spec_ids)).encode())
     finally:
