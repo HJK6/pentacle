@@ -19,6 +19,7 @@ import handoff as handoffs
 import store_host_transfer
 import thread_replace
 from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
+from provider_accounts import AccountError
 from sessions import VerbError
 from v2_runtime import primary_assistant_name
 
@@ -36,9 +37,9 @@ AFTER = "binding", "lanes", "tells"
 
 
 class AssistantModel:
-    def __init__(self, server, deliver_notice=None):
-        #: main's delivery of one internal line to the bound assistant. "committed", "queued" or "handoff".
-        self.deliver_notice, self._line = deliver_notice, None
+    def __init__(self, server):
+        self._line = None  # The newest failure that the assistant still has to learn: who, number and words.
+        self._began = False
         self.server, self.store, self.sessions = server, server.store, server.sessions
         self.composite, self.ctl = server.assistant_composite, server.spawnctl
         self.ctl.assistant_model = self
@@ -65,7 +66,7 @@ class AssistantModel:
         if msg.get("choice") is not None:
             if not (operator or own):
                 raise VerbError("assistant_model_unauthorized", "Only the owner or the assistant changes this model")
-            self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator, own)
+            await self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator, own)
         shown = dict(self.change) if self.change else None
         if shown:
             shown["elapsed_ms"] = int(((shown.pop("ended") or time.monotonic()) - shown.pop("began")) * 1000)
@@ -96,22 +97,56 @@ class AssistantModel:
             raise VerbError(exc.code, str(exc)) from exc
         return {key: resolved[key] for key in ("provider", "model", "effort")}
 
-    def _begin(self, binding, seat, target, auth, operator, own):
-        if self._task is not None and not self._task.done():
-            if self.change["target"] != target:
-                raise VerbError(CHANGING, "The model of the assistant is already changing")
+    async def _begin(self, binding, seat, target, auth, operator, own):
+        if self._joined(target):
             return
         if _tuple(seat) == target:
             self.change = None
             return
         if seat["status"] != "open" or seat.get("presumed_dead_at") or seat.get("bootstrap_state") != "ready":
             raise VerbError(UNAVAILABLE, "The assistant is not running")
-        self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
         kept = ("operator_authenticated", "operator_principal") if operator else ()
         owner = {key: auth[key] for key in (*kept, "token_verified", "stream_id", "session_generation") if key in auth}
         if not operator:
             owner["service_authenticated"] = True  # The service carries the order out after the assistant's turn.
+        await self._known_before(binding, seat, target, owner)
+        if self._joined(target):  # Another order came first meanwhile.
+            return
+        self._line, self._began = None, True  # What comes now is newer.
+        self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
         self._task = asyncio.create_task(self._run(binding, seat, target, owner, own), name="assistant-model")
+
+    def _joined(self, target):
+        if self._task is None or self._task.done():
+            return False
+        if self.change["target"] != target:
+            raise VerbError(CHANGING, "The model of the assistant is already changing")
+        return True
+
+    async def _known_before(self, binding, seat, target, owner):
+        """What can be known before the change is refused in the answer to the order. Nothing starts here."""
+        self._instructions(await self._folder(seat))
+        runtime = getattr(self.ctl, "account_runtime", None)
+        if runtime is None or target["provider"] == "cursor":
+            return
+        order = await self.ctl._retain_handoff_account(self._order(binding, seat, target, owner, "assistant-model:check"))
+        try:
+            await runtime.choose_launch(host=seat["host"], **target, message=order)
+        except AccountError as exc:
+            raise VerbError(str(exc), exc.detail, **exc.context) from exc
+
+    async def _folder(self, seat):
+        folder = await self.sessions.tmux.session_path(seat["session_name"])
+        if not folder:
+            raise VerbError(UNAVAILABLE, "The assistant is not running")
+        return folder
+
+    @staticmethod
+    def _order(binding, seat, target, owner, key):
+        return {"type": "spawn", "host": seat["host"], **target, "role": seat["role"], "title": seat["title"],
+                "handoff": True, "handoff_from_stream_id": binding["stream_id"], "confirm_model_change": True,
+                "_handoff_source_generation": binding["generation"], "_assistant_model": True,
+                "request_id": key, "idempotency_key": key, "_auth_context": owner}
 
     # -- one change ---------------------------------------------------------------
 
@@ -138,35 +173,36 @@ class AssistantModel:
         finally:
             self.composite.wake_route_worker()
         if own and self.change["state"] == "failed":  # The owner's own command shows it. The assistant waits for nobody.
-            await self._tell(f"to {'/'.join(target.values())} failed: {reason} ({self.change['error']})")
+            self._note(binding, _tuple(seat), f"to {'/'.join(target.values())} failed: {reason} ({self.change['error']})")
+            await self._send_line()
 
-    async def _tell(self, what):
+    def _note(self, binding, present, what):
         """The assistant said that it changes. Now it has to say that it did not, in its own words."""
-        try:
-            _, seat = await self._bound()
-        except Exception:  # noqa: BLE001 - nobody is there to be told
-            log.exception("assistant model change: nobody to tell")
-            return
         key = "assistant-model-notice:" + uuid.uuid4().hex
-        self._line = key, (
-            f"BLOCKER: The change of your model {what}. You stay on {'/'.join(_tuple(seat).values())} and keep the chat. "
+        self._line = (binding["stream_id"], binding["generation"]), key, (
+            f"BLOCKER: The change of your model {what}. You stay on {'/'.join(present.values())} and keep the chat. "
             "Tell the operator now, in your own words, that you stayed on this model and why. Use agent-orch assistant publish "
-            f"--proactive --note-type problem --ref tell:{key}. Do not order the change again unless the operator asks for it.")
-        await self._send_line()
+            f"--proactive --note-type problem --ref tell:{key}. Do not order the change again unless the operator asks for it. "
+            f"This line is only for {binding['stream_id']}.")
 
     async def _send_line(self):
-        """tick repeats it under the same number until it arrived or waits in the queue of the assistant."""
-        if self.deliver_notice is None or self._line is None:
+        """Best effort. tick repeats it under the same number. It never waits in the queue of the chat, because that goes
+        to whoever has the chat next, and it is dropped when another agent has it."""
+        line = self._line
+        if line is None:
             return
-        key, text = self._line
+        to, key, text = line
         try:
-            state = await self.deliver_notice(self.composite, text, key, from_stream_id="daemon:assistant-model")
+            if await self._holder() == to:
+                reply = await self.server._deliver_composite_tell(
+                    self.composite, self.composite.config.stream_id, "daemon:assistant-model", text, key, "")
+                if reply is None or not (self.server._composite_tell_committed(reply)
+                                         or await self.server._composite_tell_durably_held(reply)):
+                    return
         except Exception:  # noqa: BLE001
-            log.exception("assistant model change: the assistant was not told")
+            log.exception("assistant model change: the assistant is not told yet")
             return
-        if state == "queued":
-            self._owed.add("tells")
-        if state != "handoff":
+        if self._line is line:
             self._line = None
 
     async def _failed(self, binding):
@@ -218,9 +254,7 @@ class AssistantModel:
         source, generation = binding["stream_id"], binding["generation"]
         if (await self.composite.binding())["generation"] != generation:
             raise VerbError(CHANGING, "Another agent took the assistant over")
-        folder = await self.sessions.tmux.session_path(seat["session_name"])
-        if not folder:
-            raise VerbError(UNAVAILABLE, "The assistant is not running")
+        folder = await self._folder(seat)
         await self._tidy()
         instructions = self._instructions(folder)
         self.change["instructions"] = instructions is not None
@@ -228,12 +262,8 @@ class AssistantModel:
         claim_of = dict(source_stream=source, source_generation=generation, spawn_key=key)
         refused = None
         try:
-            await self.ctl.spawn({
-                "type": "spawn", "host": seat["host"], **target, "role": seat["role"], "cwd": folder,
-                "title": seat["title"], "handoff": True, "handoff_from_stream_id": source,
-                "confirm_model_change": True, "_handoff_source_generation": generation, "_assistant_model": True,
-                "request_id": key, "idempotency_key": key, "_auth_context": owner,
-                "initial_prompt": await self._first_input(instructions)}, self.sessions.local_host)
+            await self.ctl.spawn({**self._order(binding, seat, target, owner, key), "cwd": folder,
+                                  "initial_prompt": await self._first_input(instructions)}, self.sessions.local_host)
         except VerbError as exc:
             refused = exc
         end = time.monotonic() + START_WAIT.total_seconds()
@@ -273,19 +303,21 @@ class AssistantModel:
         await self._send_line()
         if self._unsettled:
             self._unsettled, ended = await self._tidy()
-            if ended:
-                await self._tell("was ended by a restart of the service")
+            if ended and not self._began:  # An earlier process began that change.
+                self._note(ended, {key: ended["effective_" + key] for key in ("provider", "model", "effort")},
+                           "was ended by a restart of the service")
+                await self._send_line()
 
     async def _tidy(self):
-        """Close and forget a successor of the present assistant that never got the chat. Says whether one still settles
-        and whether one was ended."""
+        """Close and forget a successor of the present assistant that never got the chat. Says whether one still settles,
+        and names the assistant that kept the chat if one was ended."""
         def left(conn):
             return [dict(row) for row in conn.execute("""SELECT h.*, s.status, EXISTS (SELECT 1 FROM v2_stream_reservations r
                 WHERE r.host=h.host AND r.session_name=h.session_name) AS starting FROM v2_handoff_successors h
                 LEFT JOIN sessions s USING(host,session_name) WHERE h.idempotency_key LIKE 'assistant-model:%'
                 AND h.source_stream_id=? AND h.source_generation=?""", (binding["stream_id"], binding["generation"]))]
 
-        waiting, ended, binding = False, False, await self.composite.binding()
+        waiting, ended, binding = False, None, await self.composite.binding()
         for claim in await self.store.read_feature(left):
             successor = f"{claim['host']}:{claim['session_name']}"
             outcome = await self.store.get_spawn_outcome(claim["host"], claim["session_name"])
@@ -297,10 +329,10 @@ class AssistantModel:
             if claim["status"] == "open":
                 if await self._close(claim_of, claim, successor, receipt or {}):
                     log.info("assistant model change ended by a restart successor=%s", successor)
-                    ended = True
+                    ended = binding
             else:
                 await self._release(claim_of, claim)
-                ended = True
+                ended = binding
         return waiting, ended
 
     async def _release(self, claim_of, claim):

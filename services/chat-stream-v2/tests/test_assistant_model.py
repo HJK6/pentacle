@@ -829,31 +829,34 @@ def test_the_assistant_gets_no_right_to_choose_an_account(tmp_path, monkeypatch)
     journey(tmp_path, monkeypatch, body)
 
 
-def told(h):
-    """The internal lines of the service to the assistant. The first delivery fails."""
-    lines = []
+def told(h, *answers):
+    """The internal lines of the service to the assistant. Without an answer named here the line arrives."""
+    tries, answers = [], list(answers)
 
-    async def deliver(composite, text, tell_id, *, from_stream_id):
-        lines.append((tell_id, text, from_stream_id))
-        if len(lines) == 1:
-            raise ConnectionError("synthetic")
-        return "committed"
+    async def tell(msg):
+        if msg["from_stream_id"] != "daemon:assistant-model":
+            return {"submission_confirmed": True}
+        tries.append((msg["tell_id"], msg["message"], msg["to_stream_id"]))
+        answer = answers.pop(0) if answers else {"submission_confirmed": True}
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
-    h.model.deliver_notice = deliver
-    return lines
+    h.server.comms.tell = tell
+    return tries
 
 
 def test_the_assistant_learns_that_its_own_change_failed(tmp_path, monkeypatch):
     async def body(h):
-        lines = told(h)
+        lines = told(h, ConnectionError("synthetic"))
         own = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
         h.pane.refuse = "tmux_launch_failed"
         assert (await settled(h, SECOND, own))["change"]["state"] == "failed"
         await h.model.tick()
         await h.model.tick()
         assert len(lines) == 2 and lines[0] == lines[1]  # Repeated under the same number until it arrived.
-        tell, text, sender = lines[0]
-        assert sender == "daemon:assistant-model" and text.startswith("BLOCKER: ")  # A line that starts a turn.
+        tell, text, to = lines[0]
+        assert to == SEAT_A and text.startswith("BLOCKER: ")  # A line that starts a turn.
         assert all(words in text for words in (SECOND, f"stay on {FIRST}", "tmux_launch_failed", "Tell the operator", "tell:" + tell))
         # The owner's command shows the reason itself, and a change that worked needs no line.
         assert (await settled(h, SECOND))["change"]["state"] == "failed"
@@ -877,10 +880,121 @@ def test_the_assistant_learns_that_a_restart_ended_the_change(tmp_path, monkeypa
             await settled(h, SECOND)
         assert len(await open_assistants(h)) == 2 and lines == []
         h.model = h.server.assistant_model = assistant_model.AssistantModel(h.server)
-        lines = told(h)
+        lines = told(h, ConnectionError("synthetic"))
         for _ in range(3):
             await h.model.tick()
         assert await open_assistants(h) == [SEAT_A] and len(lines) == 2
         assert "restart" in lines[1][1] and f"stay on {FIRST}" in lines[1][1]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+NOT_LANDED = {"delivery_status": "not_landed", "submission_confirmed": False}
+
+
+@pytest.mark.parametrize("answer", [NOT_LANDED, VerbError("assistant_direct_generation_conflict")], ids=["not landed", "refused"])
+@pytest.mark.parametrize("then", ["the change works", "another agent takes over"])
+def test_a_late_line_about_a_failure_never_reaches_a_new_assistant(tmp_path, monkeypatch, answer, then):
+    async def body(h):
+        lines = told(h, answer)
+        own = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        h.pane.refuse = "tmux_launch_failed"
+        assert (await settled(h, SECOND, own))["change"]["state"] == "failed" and len(lines) == 1
+        h.pane.refuse = None
+        if then == "the change works":
+            assert (await settled(h, SECOND))["change"]["state"] == "complete"
+        else:
+            await h.move_to_b()
+        for _ in range(3):
+            await h.model.tick()
+        assert len(lines) == 1 and await h.store.claim_composite_tells(name=h.composite.config.name) == []
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("fault", ["not landed", "refused", "binding unreadable"])
+def test_a_line_that_did_not_arrive_is_tried_again_and_only_the_newest_counts(tmp_path, monkeypatch, fault):
+    async def body(h):
+        lines = told(h, *{"not landed": [NOT_LANDED] * 3, "refused": [VerbError("assistant_direct_generation_conflict")] * 3}.get(fault, []))
+        own = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        binding_of, reads = h.composite.binding, []
+
+        async def slow():
+            if (fault == "binding unreadable" and h.model.change["target"]["effort"] == "medium"
+                    and h.model.change["state"] == "failed" and len(reads) < 2):
+                reads.append(1)
+                raise TimeoutError("synthetic")
+            return await binding_of()
+
+        h.pane.refuse = "tmux_launch_failed"
+        await settled(h, SECOND, own)
+        monkeypatch.setattr(h.composite, "binding", slow)
+        await order_done(h, "claude/claude-opus-5-6/medium", own)
+        for _ in range(4):
+            await h.model.tick()
+        newest = lines[-1]
+        assert "claude/claude-opus-5-6/medium" in newest[1] and len({line[0] for line in lines}) == 2
+        assert lines.count(newest) == {"not landed": 3, "refused": 3, "binding unreadable": 1}[fault]
+        assert await h.store.claim_composite_tells(name=h.composite.config.name) == []
+
+    journey(tmp_path, monkeypatch, body)
+
+
+async def order_done(h, choice, auth):
+    """Order and wait, without a look at the state."""
+    await order(h, choice, auth)
+    await asyncio.wait_for(h.model._task, 60)
+
+
+@pytest.mark.parametrize("who", ["assistant", "owner"])
+def test_a_start_that_stays_unconfirmed_is_not_blamed_on_a_restart(tmp_path, monkeypatch, who):
+    async def body(h):
+        lines = told(h)
+        own = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        close = assistant_model.AssistantModel._close
+
+        async def unconfirmed(self, *args):
+            raise VerbError(assistant_model.UNCONFIRMED, "synthetic")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(assistant_model.AssistantModel, "_close", unconfirmed)
+            patch.setattr(h.store, "rebind_assistant", full_disk)
+            await order_done(h, SECOND, own if who == "assistant" else OWNER)
+        assert len(await open_assistants(h)) == 2 and assistant_model.AssistantModel._close is close
+        for _ in range(3):
+            await h.model.tick()
+        assert await open_assistants(h) == [SEAT_A]
+        assert len(lines) == (1 if who == "assistant" else 0) and not any("restart" in line[1] for line in lines)
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_what_can_be_known_before_is_refused_in_the_answer_to_the_order(tmp_path, monkeypatch):
+    async def body(h):
+        lines, own = told(h), await on_account(h, "spare")
+        runtime, folder = h.model.ctl.account_runtime, h.pane.folder
+
+        async def refused(code):
+            with pytest.raises(VerbError) as error:
+                await order(h, SECOND, own)
+            assert error.value.code == code and h.model.change is None
+
+        choose = runtime.choose_launch
+        with monkeypatch.context() as patch:
+            async def blocked(**kwargs):
+                assert kwargs["message"]["account"] == "spare"
+                raise AccountError("account_pool_blocked")
+
+            patch.setattr(runtime, "choose_launch", blocked)
+            await refused("account_pool_blocked")
+        assert runtime.choose_launch == choose
+        (tmp_path / "assistant-receipt.json").write_text("{}")
+        await refused("assistant_instructions_unavailable")
+        (tmp_path / "assistant-receipt.json").unlink()
+        h.pane.folder = None
+        await refused("assistant_model_unavailable")
+        h.pane.folder = folder
+        assert await open_assistants(h) == [SEAT_A] and lines == []
+        assert (await settled(h, SECOND, own))["change"]["state"] == "complete"
 
     journey(tmp_path, monkeypatch, body)
