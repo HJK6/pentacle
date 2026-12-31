@@ -109,3 +109,29 @@ def test_late_planner_proof_never_resends_or_exposes_without_authority(tmp_path,
         assert pane.created == h.inputs_at(target) == 1
 
     home(tmp_path, monkeypatch, journey, enabled=False)
+
+
+@pytest.mark.parametrize("field", ["source.digest", "home_decision.title", "planner"])
+def test_changed_opening_is_still_refused(tmp_path, monkeypatch, field):
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        request, drain = await prepare(h, monkeypatch)
+        launch = discussion.thread_chat.launch
+
+        async def changed(*args):
+            session = await launch(*args)
+
+            def alter(conn):
+                with conn:
+                    conn.execute("""UPDATE v2_home_discussions SET selection_json=json_set(selection_json, ?, 'different')
+                                    WHERE send_key=?""", ("$." + field, request))
+            await h.store.submit(alter)
+            return session
+
+        monkeypatch.setattr(discussion.thread_chat, "launch", changed)
+        code = "home_decision_source_changed" if field == "source.digest" else "home_discussion_authority_changed"
+        with pytest.raises(ValueError, match=code):
+            await drain()
+        assert pane.created == 1 and not h.tmux.inputs
+
+    home(tmp_path, monkeypatch, journey, enabled=False)

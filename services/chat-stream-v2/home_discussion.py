@@ -368,10 +368,13 @@ def _selection_for_launch(conn, server, stream, key, dispatch, actor, generation
     preferred = primary.get("provider") if primary and primary["session_generation"] == generation else None
     choice = {"home_decision": entry["home_decision"], "source": pin,
               "planner": entry["home_decision"].get("agent") or tags.setting(conn, tags.PLANNER, planner_provider=preferred)}
-    if automatic:
-        choice["context"] = home_handover.context(conn, stream, key)
-    if revision is None and saved["claimed_at"] and json.loads(saved["selection_json"]) != choice:
-        raise ValueError("home_discussion_authority_changed")
+    if revision is None and saved["claimed_at"]:
+        prior = json.loads(saved["selection_json"])
+        if automatic:
+            # The private line can change between delivery and registration on an update.
+            prior.pop("context", None)
+        if prior != choice:
+            raise ValueError("home_discussion_authority_changed")
     return choice, principal, selected
 
 
@@ -641,9 +644,13 @@ async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None,
             import home_handover
             home_handover.require_delivery_window(conn, stream, key)
         selection = _selection_for_launch(conn, server, stream, key, dispatch, actor, generation, revision)
+        saved_choice = selection[0]
+        if auto_key is not None:
+            # Keep the original private line in the claim, outside the authority tuple.
+            saved_choice = dict(saved_choice, context=home_handover.context(conn, stream, key))
         conn.execute("""UPDATE v2_home_discussions SET desk=?,generation=?,claimed_at=?,selection_json=?,failure=NULL
-            WHERE send_key=?""", (actor, generation, tags.timestamp(), json.dumps(selection[0]), row["send_key"]))
-        return key, row["send_key"], selection
+            WHERE send_key=?""", (actor, generation, tags.timestamp(), json.dumps(saved_choice), row["send_key"]))
+        return key, row["send_key"], selection, saved_choice.get("context", "")
 
     reserved = await _write(ledger, claim)
     if reserved is None:
@@ -665,7 +672,7 @@ async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None,
             return _expose(conn, ledger, row, actor, generation)
 
         return await server.sessions.expose_chat(reserved["stream_id"], lambda: _write(ledger, reconcile))
-    key, send_key, chosen = reserved
+    key, send_key, chosen, context = reserved
     choice, principal, (body, attachments, voice) = chosen
     token = send_key.replace("home-input-", "home-chat-")
 
@@ -714,7 +721,7 @@ async def _open(ledger, stream, msg, dispatch=None, actor=None, generation=None,
         sent = await server.comms.send(dict(to_stream_id=session["stream_id"], request_id=send_key, optimistic_id=send_key,
             text=body, attachments=attachments, meta={"voice": voice} if voice else {},
             _auth_context=dict(service_authenticated=True, operator_principal=principal,
-                               home_opening=(guard, send_key), home_context=choice.get("context", ""))))
+                               home_opening=(guard, send_key), home_context=context)))
         reason = str(sent.get("reason") or "")
         if sent.get("delivery") == "not_landed" and reason.startswith("home_discussion_"):
             # The pane guard refused before paste-buffer. Nothing reached the planner.

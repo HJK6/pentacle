@@ -545,3 +545,47 @@ def test_a_failed_opening_leaves_no_thread_and_delivers_once(tmp_path, monkeypat
             assert part["state"] == "landed" and (await filed(h, item["thread_id"]))[1] == LANE
             assert await opened_now(h) == count + 1 and h.inputs_at(item["target"]) == 1
     journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_private_wording_can_change_before_registration(tmp_path, monkeypatch, changed):
+    import comms
+    import home_handover
+    import test_send_semantics
+    import test_thread_direct
+    from store import Store
+    from test_thread_overlap import restart
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "opening.db")))
+
+    async def body(h, client):
+        row, own = await opening(h, tmp_path, monkeypatch, client, LANE)
+        await classify(h, row, own, {"places": [{"new": "Panels", "lane": LANE}]})
+
+        async def delayed(*unused):
+            pass
+
+        with monkeypatch.context() as scope:
+            scope.setattr(test_thread_direct, "native_event", delayed)
+            scope.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", .05)
+            await pump(h)
+        item, = await query(h, "SELECT * FROM v2_home_discussions")
+        target = item["target"]
+        assert target and not item["receipt_id"] and h.inputs_at(target) == 1
+        _, wire = h.tmux.inputs[-1]
+
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        previous = home_handover.context
+        if changed:
+            monkeypatch.setattr(home_handover, "context", lambda *args: previous(*args) + " revised")
+        await native_event(h, target, wire, "user", "late-echo")
+        for _ in range(3):
+            await pump(h)
+        part, = (await pending(h, row))["home_parts"]
+        assert part["state"] == "landed", part
+        assert (await h.store.fetch_session(*target.split(":")))["visibility"] == "default"
+        assert h.inputs_at(target) == 1
+        events = await h.store.fetch_session_event_tail(target, limit=10)
+        assert [e["text"] for e in events if e["kind"] == "USER"] == ["Look at the panels"]
+
+    journey_of(tmp_path, monkeypatch, body)
