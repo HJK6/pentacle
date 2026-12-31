@@ -721,14 +721,15 @@ def handoff_custody_move_conn(conn,sid,gen,target,tgen,transferred_questions=fro
 # Unanswered direct operator routes whose CURRENT custody is a seat: resolved,
 # direct-primary, physically in flight or landed, and without a final/result
 # publication. A route already `failed` is terminal to the operator and stays.
-_UNANSWERED_ROUTES_SQL='''SELECT * FROM v2_assistant_composite_routes r
+_NO_FINAL='''NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+          WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
+          AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))'''
+_UNANSWERED_ROUTES_SQL=f'''SELECT * FROM v2_assistant_composite_routes r
     WHERE r.stream_id=? AND r.route_target=? AND r.route_target_generation=?
       AND r.routing_state='resolved'
       AND COALESCE(r.delivery_state,'') IN ('intent','committed_pending','uncertain','landed')
       AND json_extract(r.route_json,'$.admission_mode')='direct_primary'
-      AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
-          WHERE p.stream_id=r.stream_id AND p.reply_to_message_id=r.input_identity
-          AND (p.publish_kind='result' OR json_extract(p.canonical_payload_json,'$.response_state')='final'))
+      AND {_NO_FINAL}
     ORDER BY r.created_at, r.rowid'''
 
 
@@ -753,6 +754,7 @@ def _carry_routes(conn,cid,sid,gen,target,tgen,composite=None):
             payload['direct_envelope']=carry_direct_envelope(envelope,target=target,generation=tgen,
                                                              predecessor=sid,predecessor_generation=gen)
         if transfer:
+            payload.pop('moved_by',None)
             payload.setdefault('carry',[]).append({'command_id':cid,'from_stream_id':sid,'from_generation':gen,
                 'prior_delivery_state':route['delivery_state'],'carried_at':stamp()})
         else:  # The new assistant owns the message itself, not on behalf of the old one.
@@ -787,19 +789,32 @@ def move_unanswered(conn,key,composite,sid,gen,target,tgen):
                 WHERE rowid=?''',(target,tgen,row['rowid']))
 
 
-def carried_routes_pending(conn,cid,target,tgen,composite=None):
+def carried_routes_pending(conn,cid,target,tgen):
     """Carried routes of one commit still owed a physical delivery by the driver."""
-    composite=composite or load(conn,cid)['composite']
     rows=[]
-    for route in conn.execute('''SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND route_target=?
-            AND route_target_generation=? AND routing_state='resolved'
-            AND (delivery_state='intent' OR (delivery_state='uncertain' AND error_code='recovery_delivery_evidence_required'))
-            ORDER BY created_at, rowid''',(composite,target,tgen)).fetchall():
-        payload=json.loads(route['route_json'] or '{}')
+    for route,payload in _undelivered(conn,load(conn,cid)['composite'],target,tgen):
         carry=payload.get('carry') or []
-        if payload.get('moved_by')==cid or carry and carry[-1].get('command_id')==cid:
-            rows.append(dict(route))
+        if carry and carry[-1].get('command_id')==cid:
+            rows.append(route)
     return rows
+
+
+def moved_routes_pending(conn,composite,target,tgen):
+    """Messages that followed the chat to this assistant and still wait for their delivery."""
+    from assistant_composite import outside_threads
+    import thread_tags
+    waiting=[(route,payload) for route,payload in _undelivered(conn,composite,target,tgen,f' AND {_NO_FINAL}')
+             if payload.get('moved_by')]
+    if waiting and thread_tags.setting(conn,thread_tags.LEGACY_CUTOFF)=='on':
+        waiting=[(route,payload) for route,payload in waiting if not outside_threads(route,payload)]
+    return [route for route,_ in waiting]
+
+
+def _undelivered(conn,composite,target,tgen,more=''):
+    return [(dict(route),json.loads(route['route_json'] or '{}')) for route in conn.execute(
+            f'''SELECT * FROM v2_assistant_composite_routes r WHERE stream_id=? AND route_target=? AND route_target_generation=?
+            AND routing_state='resolved' AND (delivery_state='intent' OR (delivery_state='uncertain' AND error_code='recovery_delivery_evidence_required')){more}
+            ORDER BY created_at, rowid''',(composite,target,tgen))]
 
 
 def effective_ruling(conn,row):

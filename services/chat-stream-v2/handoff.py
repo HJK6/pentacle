@@ -618,6 +618,13 @@ class Operation:
         return await self.publish(**result)
 
     async def run(self, msg=None):
+        result = await self._run(msg)
+        if result.get("assistant") and self.ctl.assistant_model is not None:
+            # The binding says whether the chat moved, also when a step after it could not be recorded.
+            await self.ctl.assistant_model.moved(result)
+        return result
+
+    async def _run(self, msg):
         gate = getattr(self.ctl, "thread_gate", None)
         try:
             # A thread's lead moves only after its successor has confirmed.
@@ -629,10 +636,7 @@ class Operation:
             if decision is False:
                 return {**self.receipt, "stage": "confirm"}
             self.decided = decision is True or bool(self.receipt.get("assistant"))
-            result = await self.execute(msg)
-            if result.get("assistant") and result["steps"].get("assistant") == "done":
-                await self.ctl.assistant_model.moved(result)
-            return result
+            return await self.execute(msg)
         except LostClaim:
             return await self.current()
         except Exception as exc:

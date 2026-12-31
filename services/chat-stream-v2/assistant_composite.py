@@ -84,6 +84,12 @@ class _DirectBindingChanged(_DirectTargetUnbound):
     """A pre-dispatch CAS lost; re-claim once with fresh binding authority."""
 
 
+def outside_threads(route, admission):
+    """The conversation cutoff holds such a message back."""
+    return (not str(route.get("actor_stream_id") or "").startswith("scoped:")
+            and not admission.get("desk_dispatch") and not admission.get("home_thread_id"))
+
+
 def _env_bool(env: dict[str, str], key: str, default: bool = False) -> bool:
     raw = env.get(key)
     if raw is None:
@@ -433,6 +439,8 @@ class AssistantComposite:
         self._worker_rewake = False
         self._binding_lock = asyncio.Lock()
         self.input_death_proof: Callable[..., Awaitable[Any]] | None = None
+        #: assistant_model.AssistantModel, which delivers the messages that followed the chat to a new assistant.
+        self.assistant_model: Any = None
         self.ruling_hook: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
         self.work_lanes_changed: Callable[[], Awaitable[Any]] | None = None
         self.work_lane_metadata_changed: Callable[[], None] | None = None
@@ -1564,6 +1572,8 @@ class AssistantComposite:
                             continue
                         return
                     self._clear_choice()
+                    if self.assistant_model is not None and not await self.assistant_model.deliver_moved():
+                        return  # Newer messages wait behind it. Its tick wakes this worker again.
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
@@ -1661,6 +1671,8 @@ class AssistantComposite:
                     binding = await self.load_binding()
                     guard = {"name": self.config.name, **{k: binding[k] for k in ("stream_id", "generation", "revision")}}
                     host, _, session_name = guard["stream_id"].partition(":")
+                    if self.assistant_model is not None and await self.assistant_model.moved_waiting(guard):
+                        raise ValueError("assistant_route_binding_changed")  # The chat moved after this claim.
                     decision = {"holder": await self.store.fetch_session(host, session_name)}
                     origin = admission.get("direct_binding_origin")
                     if film:
@@ -2158,9 +2170,7 @@ class AssistantComposite:
         # A claim may predate the cutoff. Keep its original intent for reconciliation,
         # including on recovery. Never convert a held attempt into a new failure/retry.
         admission = json.loads(route.get("route_json") or "{}")
-        if (self.config.name == primary_assistant_name()
-                and not str(route.get("actor_stream_id") or "").startswith("scoped:")
-                and not admission.get("desk_dispatch") and not admission.get("home_thread_id")):
+        if self.config.name == primary_assistant_name() and outside_threads(route, admission):
             import thread_tags
             try:
                 cutoff = await self.store.read_feature(

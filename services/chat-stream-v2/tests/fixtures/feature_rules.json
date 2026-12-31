@@ -56,8 +56,6 @@
   "assistant_lane_rulings:AssistantLaneRulings.withdraw_question": "feature_write",
   "assistant_model:AssistantModel._release": "feature_write",
   "assistant_model:AssistantModel._replace": "feature_write",
-  "assistant_model:AssistantModel.move": "feature_write",
-  "assistant_model:AssistantModel.moved": "feature_write",
   "assistant_owed:OwedItems.delivered": "feature_write",
   "assistant_owed:OwedItems.guard": "feature_write",
   "assistant_owed:OwedItems.request": "feature_write",

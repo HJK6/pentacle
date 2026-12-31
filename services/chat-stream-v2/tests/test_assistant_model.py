@@ -2,12 +2,14 @@
 import asyncio
 from datetime import timedelta
 import json
+import sqlite3
 
 import pytest
 
 import assistant_model
 import handoff
 from sessions import VerbError
+import store_host_transfer
 from test_assistant_composite_addressing import COMPOSITE_CHAT, HOST, SEAT_A, _run
 from test_thread_account_handoff import PromptPane
 from test_thread_spawn import SpawnCtl, _native_machine
@@ -79,9 +81,17 @@ async def settled(h, choice, auth=OWNER):
     return await order(h)
 
 
-async def ask(h, key):
+async def send(h, key):
     await h.server._on_send({"host": COMPOSITE_CHAT.split(":")[0], "session_name": "assistant", "text": key,
                              "request_id": "rpc-" + key, "optimistic_id": key, "_auth_context": OWNER})
+
+
+async def ask(h, key):
+    await send(h, key)
+    await landed(h, key)
+
+
+async def landed(h, key):
     async with asyncio.timeout(10):
         while ((await route(h, key)) or {}).get("delivery_state") != "landed":
             await asyncio.sleep(0.01)
@@ -225,5 +235,243 @@ def test_who_may_change_the_model_and_to_what(tmp_path, monkeypatch):
         assert refused.value.code == assistant_model.CHANGING
         await asyncio.wait_for(h.model._task, 60)
         assert (await order(h))["model"] == "claude-sonnet-5-6"
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def full_disk(*_, **__):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+def once(call, error):
+    """The first call fails. Later ones work. Of the broadcasts only the one about the binding counts."""
+    calls = []
+
+    async def wrapped(*args, **kwargs):
+        if args and isinstance(args[0], dict) and args[0]["type"] != "assistant.binding.changed":
+            return None
+        calls.append(args)
+        if len(calls) == 1:
+            raise error
+        return await call(*args, **kwargs) if call else None
+
+    return wrapped, calls
+
+
+def test_the_chat_moves_together_with_its_messages_or_not_at_all(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+        with monkeypatch.context() as patch:
+            patch.setattr(store_host_transfer, "move_unanswered", full_disk)
+            failed = await settled(h, SECOND)
+        assert (failed["change"]["state"], failed["stream_id"]) == ("failed", SEAT_A), failed
+        assert await open_assistants(h) == [SEAT_A]
+        await h.composite.load_binding()
+        await h.model.tick()
+        await ask(h, "next")
+        assert h.dispatched == [("open", SEAT_A), ("next", SEAT_A)]
+        done = await settled(h, SECOND)
+        new = done["stream_id"]
+        assert done["change"]["state"] == "complete" and await open_assistants(h) == [new]
+        assert h.dispatched[2:] == [("open", new), ("next", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_the_agent_that_has_the_chat_is_never_closed(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+        record = handoff.Operation.record_step
+
+        async def unrecorded(self, name, *args, **kwargs):
+            if name == "assistant":
+                full_disk()
+            return await record(self, name, *args, **kwargs)
+
+        monkeypatch.setattr(handoff.Operation, "record_step", unrecorded)
+        done = await settled(h, SECOND)
+        new = done["stream_id"]
+        assert new != SEAT_A and new in await open_assistants(h), done
+        assert (done["change"]["state"], done["change"]["left_open"]) == ("complete", SEAT_A)
+        await ask(h, "next")
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("part", ["broadcast", "work_lanes_changed", "_flush_composite_tells"])
+def test_a_part_that_fails_after_the_move_keeps_no_message_back_and_is_repeated(tmp_path, monkeypatch, part):
+    async def body(h):
+        await ask(h, "open")
+        owner = h.server if part == "_flush_composite_tells" else h.composite
+        failing, calls = once(getattr(owner, part), ConnectionError("synthetic"))
+        await order(h, SECOND)
+        monkeypatch.setattr(owner, part, failing)
+        await send(h, "next")
+        await asyncio.wait_for(h.model._task, 60)
+        await landed(h, "next")
+        new = (await order(h))["stream_id"]
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+        before = len(calls)
+        await h.model.tick()
+        assert len(calls) == before + 1
+        await h.model.tick()
+        assert len(calls) == before + 1
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_newer_message_waits_until_the_moved_one_is_delivered(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+        deliver = h.composite.redeliver_carried
+        with monkeypatch.context() as patch:
+            async def refuse(route):
+                raise ConnectionError("synthetic")
+
+            patch.setattr(h.composite, "redeliver_carried", refuse)
+            await order(h, SECOND)
+            await send(h, "next")
+            await asyncio.wait_for(h.model._task, 60)
+            await h.composite._worker
+            assert h.dispatched == [("open", SEAT_A)]
+        assert h.composite.redeliver_carried == deliver
+        await h.model.tick()
+        await landed(h, "next")
+        new = (await order(h))["stream_id"]
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_service_killed_before_the_moved_messages_went_out_delivers_them_after_its_restart(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+        reached = asyncio.Event()
+
+        async def killed(self, receipt):
+            reached.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(assistant_model.AssistantModel, "moved", killed)
+            await order(h, SECOND)
+            await asyncio.wait_for(reached.wait(), 60)
+            await send(h, "next")
+            await h.composite.stop()
+            patch.setattr(h.composite, "wake_route_worker", lambda: None)
+            tasks = [h.model._task, *h.model.ctl._background_spawns]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert h.dispatched == [("open", SEAT_A)]
+        assert not await h.store.read_feature(lambda conn: list(handoff.candidates(conn, HOST)))
+        h.model = h.server.assistant_model = assistant_model.AssistantModel(h.server)
+        await h.composite.load_binding()
+        await h.composite.recover()
+        await landed(h, "next")
+        new = (await order(h))["stream_id"]
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+        await h.model.tick()
+        assert await open_assistants(h) == [new]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_message_claimed_while_the_chat_moves_does_not_overtake(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+
+        async def killed(self, receipt):
+            return None
+
+        monkeypatch.setattr(assistant_model.AssistantModel, "moved", killed)
+        await settled(h, SECOND)
+        await h.composite._worker
+        new = (await order(h))["stream_id"]
+        # The worker looked for moved messages just before the chat moved, and claims the newer one just after it.
+        await h.store.submit(lambda conn: (conn.execute(
+            "UPDATE v2_assistant_composite_routes SET delivery_state='intent' WHERE input_identity='open'"), conn.commit()))
+        del h.dispatched[1:]
+        h.model._clear = None
+        deliver, looks = h.model.deliver_moved, []
+
+        async def early():
+            looks.append(1)
+            return True if len(looks) == 1 else await deliver()
+
+        monkeypatch.setattr(h.model, "deliver_moved", early)
+        await ask(h, "next")
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_moved_message_that_has_its_answer_is_not_delivered_again(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+        new = (await settled(h, SECOND))["stream_id"]
+
+        def waiting(conn):
+            return [row["input_identity"] for row in store_host_transfer.moved_routes_pending(
+                conn, COMPOSITE_CHAT, *h.binding)]
+
+        h.binding = await h.model._holder()
+        assert h.binding[0] == new and await h.store.submit(waiting) == []
+        # The service was killed before it saw the proof of the delivery.
+        await h.store.submit(lambda conn: (conn.execute("""UPDATE v2_assistant_composite_routes SET delivery_state='uncertain',
+            error_code='recovery_delivery_evidence_required' WHERE input_identity='open'"""), conn.commit()))
+        assert await h.store.submit(waiting) == ["open"]
+        await h.store.submit(lambda conn: (conn.execute("""INSERT INTO v2_assistant_composite_publications
+            (publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,reply_to_message_id,event_id,created_at)
+            VALUES ('P',?,'d','{"response_state":"final"}','D','open',1,'t')""", (COMPOSITE_CHAT,)), conn.commit()))
+        assert await h.store.submit(waiting) == []
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_an_unexpected_end_says_who_has_the_chat(tmp_path, monkeypatch):
+    async def body(h):
+        replace = h.model._replace
+
+        async def ends(before):
+            async def broken(*args):
+                if not before:
+                    await replace(*args)
+                raise RuntimeError("synthetic")
+
+            monkeypatch.setattr(h.model, "_replace", broken)
+            return (await settled(h, SECOND))["change"]
+
+        kept = await ends(before=True)
+        assert (kept["state"], kept["error"]) == ("failed", assistant_model.FAILED)
+        assert (await ends(before=False))["state"] == "complete"
+        assert (await order(h))["stream_id"] != SEAT_A
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_a_look_that_fails_lets_no_newer_message_pass(tmp_path, monkeypatch):
+    async def body(h):
+        await ask(h, "open")
+        read, failed = h.store.read_feature, []
+
+        async def slow(fn, **kwargs):
+            if "_waiting" in fn.__qualname__ and len(failed) < 4:
+                failed.append(1)
+                raise TimeoutError("synthetic")
+            return await read(fn, **kwargs)
+
+        monkeypatch.setattr(h.store, "read_feature", slow)
+        await order(h, SECOND)
+        await send(h, "next")
+        await asyncio.wait_for(h.model._task, 60)
+        while len(failed) < 4 or (await route(h, "next"))["delivery_state"] != "landed":
+            assert h.dispatched == [("open", SEAT_A)] or len(failed) == 4
+            await h.composite._worker
+            await h.model.tick()
+            await asyncio.sleep(0.01)
+        new = (await order(h))["stream_id"]
+        assert h.dispatched == [("open", SEAT_A), ("open", new), ("next", new)]
 
     journey(tmp_path, monkeypatch, body)

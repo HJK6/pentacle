@@ -2,7 +2,8 @@
 
 One successor starts with the saved instructions and a handover. The chat moves to it as the first step of the
 managed handoff (handoff.py), so a start that fails leaves the present assistant untouched. New messages wait in
-their order meanwhile. Messages that the old assistant left unanswered follow the chat.
+their order meanwhile. Messages that the old assistant left unanswered follow the chat in the same transaction, and
+the worker delivers them before any newer one, also after a restart.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ IDLE_WAIT = timedelta(minutes=10)
 START_WAIT = timedelta(minutes=10)
 FRESH = timedelta(seconds=60)
 MESSAGES, TEXT = 20, 1500
+AFTER = "binding", "messages", "lanes", "tells"
 
 
 class AssistantModel:
@@ -40,6 +42,11 @@ class AssistantModel:
         self.change = None
         self._task = None
         self._unsettled = True
+        self._told, self._owed = None, set()
+        self._clear = None  # The assistant for whom no moved message waits. Only another change moves more.
+        self._delivery = asyncio.Lock()
+        if self.composite is not None:
+            self.composite.assistant_model = self
 
     # -- the verb ---------------------------------------------------------------
 
@@ -121,9 +128,27 @@ class AssistantModel:
         except Exception:  # noqa: BLE001 - the present assistant keeps the chat unless the handoff moved it
             self._unsettled = True
             log.exception("assistant model change failed source=%s", binding["stream_id"])
-            self._end("failed", error=FAILED)
+            await self._failed(binding)
         finally:
             self.composite.wake_route_worker()
+
+    async def _failed(self, binding):
+        """Only the binding says who has the chat now."""
+        try:
+            now = await self.composite.binding()
+        except Exception:  # noqa: BLE001 - nobody can say it at the moment
+            log.exception("assistant binding unreadable")
+            now = {}
+        if (now.get("stream_id"), now.get("generation")) == (binding["stream_id"], binding["generation"]):
+            self._end("failed", error=FAILED)
+        elif now and {key: now["effective_" + key] for key in self.change["target"]} == self.change["target"]:
+            self._end("complete")
+        else:
+            self._end("failed", error=UNCONFIRMED)
+
+    async def _holder(self):
+        binding = await self.composite.binding()
+        return binding["stream_id"], binding["generation"]
 
     def _end(self, state, **facts):
         self.change.update(facts, state=state, ended=time.monotonic())
@@ -187,22 +212,26 @@ class AssistantModel:
                 receipt = handoffs.public(await self.store.get_spawn_outcome(claim["host"], claim["session_name"]))
                 if handoffs.unfinished(receipt):
                     receipt = await handoffs.recover(self.ctl, receipt)
-                moved = receipt["steps"].get("assistant") == "done"
                 if receipt["state"] == "complete":
                     return
                 if receipt.get("recovery") == "manual":
-                    if moved:  # The chat has its new assistant. Only the rest of the old one is left for the owner.
+                    if not await self._close(claim_of, claim, successor, receipt):
+                        # The chat has its new assistant. Only the rest of the old one is left for the owner.
                         self.change["left_open"] = source
                         return
-                    await self._close(claim_of, claim, successor, receipt)
                     raise VerbError(receipt.get("error_code") or FAILED, "The new assistant could not take over")
             if time.monotonic() >= end:
                 raise VerbError(UNCONFIRMED, f"The start of {successor} is not confirmed")
             await asyncio.sleep(0.5)
 
     async def tick(self):
-        """After a restart: a start that the stop cut off has no owner any more. The present assistant keeps the chat."""
-        if self._unsettled and (self._task is None or self._task.done()):
+        """Repeat what failed after the chat moved. After a restart: a start that the stop cut off has no owner any
+        more. The present assistant keeps the chat."""
+        if self._task is not None and not self._task.done():
+            return
+        if self._owed:
+            await self._settle()
+        if self._unsettled:
             self._unsettled = await self._tidy()
 
     async def _tidy(self):
@@ -223,8 +252,8 @@ class AssistantModel:
                 continue
             claim_of = dict(source_stream=claim["source_stream_id"], source_generation=claim["source_generation"])
             if claim["status"] == "open":
-                await self._close(claim_of, claim, successor, receipt or {})
-                log.info("assistant model change ended by a restart successor=%s", successor)
+                if await self._close(claim_of, claim, successor, receipt or {}):
+                    log.info("assistant model change ended by a restart successor=%s", successor)
             else:
                 await self._release(claim_of, claim)
         return waiting
@@ -237,12 +266,16 @@ class AssistantModel:
         await self.store.submit(write)
 
     async def _close(self, claim_of, claim, successor, receipt):
+        """False when this agent has the chat. The assistant is never closed, whatever its receipt says."""
+        if await self._holder() == (successor, claim["successor_generation"]):
+            return False
         await self.sessions.close(claim["host"], claim["session_name"], receipt.get("error_code") or FAILED,
                                   close_kind="spawn_rollback", expected_generation=claim["successor_generation"])
         seat = await self.store.fetch_session(claim["host"], claim["session_name"])
         if seat and seat["status"] == "open":
             raise VerbError(UNCONFIRMED, f"{successor} could not be closed")
         await self._release(claim_of, claim)
+        return True
 
     # -- what the new assistant knows -----------------------------------------------
 
@@ -288,7 +321,8 @@ class AssistantModel:
     # -- the handoff's step -----------------------------------------------------------
 
     async def move(self, receipt):
-        """Bind the chat to the successor and give it every unanswered message. Repeating it changes nothing."""
+        """Bind the chat to the successor and give it every unanswered message, both or neither. Repeating it changes
+        nothing."""
         composite = self.composite
         env, name = composite._env_binding(), composite.env_config.name
         source = receipt["predecessor"], receipt["source_generation"]
@@ -297,37 +331,95 @@ class AssistantModel:
         bound = binding["stream_id"], binding["generation"]
         if bound not in (source, successor):
             raise handoffs.Stop("assistant_model_superseded")
-        if bound == source:
-            try:
-                await self.store.rebind_assistant(
-                    env_binding=env, name=name, actor_stream_id=successor[0], actor_generation=successor[1],
-                    target_stream_id=successor[0], target_generation=successor[1],
-                    request_id=receipt["key"], expected_revision=binding["revision"])
-            except ValueError as exc:
-                raise handoffs.Stop(str(exc)) from exc
-
-        def carry(conn):
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                store_host_transfer.move_unanswered(conn, receipt["key"], composite.config.stream_id, *source, *successor)
-
-        await self.store.submit(carry)
+        if bound == successor:
+            return
+        try:
+            done = await self.store.rebind_assistant(
+                env_binding=env, name=name, actor_stream_id=successor[0], actor_generation=successor[1],
+                target_stream_id=successor[0], target_generation=successor[1],
+                request_id=receipt["key"], expected_revision=binding["revision"],
+                also=lambda conn: store_host_transfer.move_unanswered(
+                    conn, receipt["key"], composite.config.stream_id, *source, *successor))
+        except ValueError as exc:
+            raise handoffs.Stop(str(exc)) from exc
+        if done["duplicate"]:  # It moved before and somebody gave the chat back since.
+            raise handoffs.Stop("assistant_model_superseded")
 
     async def moved(self, receipt):
         """After the handoff released its locks: publish the new assistant and deliver what followed the chat."""
+        successor = receipt["successor"], receipt["successor_generation"]
+        try:
+            if await self._holder() != successor:
+                return
+            if self._told != successor:
+                self._told, self._owed = successor, set(AFTER)
+        except Exception:  # noqa: BLE001 - what follows tells the present binding, whoever has it
+            log.exception("assistant binding unreadable")
+            self._owed = set(AFTER)
+        await self._settle()
+
+    async def _settle(self):
+        """No part that fails holds up another one. tick repeats it."""
         composite = self.composite
-        binding = await composite.load_binding()
-        if (binding["stream_id"], binding["generation"]) != (receipt["successor"], receipt["successor_generation"]):
-            return
-        if composite.broadcast is not None:
-            await composite.broadcast({"type": "assistant.binding.changed", **binding})
-        if composite.work_lanes_changed is not None:
-            await composite.work_lanes_changed()
-        await self.server._flush_composite_tells(composite)
-        for route in await self.store.submit(lambda conn: store_host_transfer.carried_routes_pending(
-                conn, receipt["key"], receipt["successor"], receipt["successor_generation"], composite.config.stream_id)):
-            await composite.redeliver_carried(route)
+        steps = dict(zip(AFTER, (self._announce, self.deliver_moved, composite.work_lanes_changed,
+                                 lambda: self.server._flush_composite_tells(composite))))
+        for name in AFTER:
+            if name not in self._owed:
+                continue
+            try:
+                if steps[name] is not None:
+                    await steps[name]()
+                if name != "messages":  # deliver_moved keeps its own account.
+                    self._owed.discard(name)
+            except Exception:  # noqa: BLE001
+                log.exception("assistant model change: %s failed", name)
         composite.wake_route_worker()
+
+    async def _announce(self):
+        binding = await self.composite.load_binding()
+        if self.composite.broadcast is not None:
+            await self.composite.broadcast({"type": "assistant.binding.changed", **binding})
+
+    # -- the messages that followed the chat ------------------------------------------
+
+    async def deliver_moved(self):
+        """The worker calls this before it claims a newer message. False while one still waits, then it claims none."""
+        composite = self.composite
+        try:
+            async with self._delivery:
+                try:
+                    binding = await composite.binding()
+                except ValueError:
+                    return True  # A damaged binding. The claimed message reports it.
+                routes = await self._waiting(binding)
+                for route in routes:
+                    await composite._target_generation(binding["stream_id"])  # A dead one waits for its restore.
+                    await composite.redeliver_carried(route)
+                left = routes and await self._waiting(binding)
+                if not left:
+                    self._clear = binding["stream_id"], binding["generation"]
+        except Exception as exc:  # noqa: BLE001 - the message stays first in line
+            log.warning("a moved message still waits for its delivery (%s)", type(exc).__name__)
+            left = True
+        (self._owed.add if left else self._owed.discard)("messages")
+        return not left
+
+    async def moved_waiting(self, binding):
+        """The last look before a newer message goes out. An unanswered look counts as one that waits."""
+        try:
+            waiting = bool(await self._waiting(binding))
+        except Exception as exc:  # noqa: BLE001 - tick looks again
+            log.warning("moved messages unreadable (%s)", type(exc).__name__)
+            waiting = True
+        if waiting:
+            self._owed.add("messages")
+        return waiting
+
+    async def _waiting(self, binding):
+        if not binding["stream_id"] or (binding["stream_id"], binding["generation"]) == self._clear:
+            return []
+        return await self.store.read_feature(lambda conn: store_host_transfer.moved_routes_pending(
+            conn, self.composite.config.stream_id, binding["stream_id"], binding["generation"]))
 
 
 def _tuple(seat):
