@@ -98,7 +98,17 @@ class AssistantModel:
     async def _begin(self, binding, seat, target, auth, operator):
         if self._joined(target):
             return
-        if _tuple(seat) == target:
+        # A saved model is not evidence that the pane survived a computer restart.
+        restart = False
+        if (operator and seat["status"] == "open" and seat["host"] == self.sessions.local_host
+                and self.sessions.assistant.role and seat["role"] == self.sessions.assistant.role
+                and self.composite.input_death_proof):
+            restart, health, _, _ = await self.composite.input_death_proof(binding["stream_id"], binding["generation"])
+            if self._joined(target):  # A concurrent change must not be cleared by the live-model shortcut.
+                return
+            if not restart and health != "healthy":
+                raise VerbError(UNAVAILABLE, "The assistant is not running")
+        if _tuple(seat) == target and not restart:
             self.change = None
             return
         if seat["status"] != "open" or seat.get("presumed_dead_at") or seat.get("bootstrap_state") != "ready":
@@ -107,10 +117,13 @@ class AssistantModel:
         owner = {key: auth[key] for key in (*kept, "token_verified", "stream_id", "session_generation") if key in auth}
         if not operator:
             owner["service_authenticated"] = True  # The service carries the order out after the assistant's turn.
+        if restart:
+            seat = dict(seat, _restart=True)
         await self._known_before(binding, seat, target, owner)
         if self._joined(target):  # Another order came first meanwhile.
             return
-        self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
+        self.change = dict(state="starting" if restart else "waiting", target=target,
+                           began=time.monotonic(), ended=None)
         self._task = asyncio.create_task(self._run(binding, seat, target, owner), name="assistant-model")
 
     def _joined(self, target):
@@ -122,7 +135,7 @@ class AssistantModel:
 
     async def _known_before(self, binding, seat, target, owner):
         """What can be known before the change is refused in the answer to the order. Nothing starts here."""
-        self._instructions(await self._folder(seat))
+        await self._setup(seat)
         runtime = getattr(self.ctl, "account_runtime", None)
         if runtime is None or target["provider"] == "cursor":
             return
@@ -132,11 +145,34 @@ class AssistantModel:
         except AccountError as exc:
             raise VerbError(str(exc), exc.detail, **exc.context) from exc
 
-    async def _folder(self, seat):
-        folder = await self.sessions.tmux.session_path(seat["session_name"])
+    async def _setup(self, seat):
+        restart = seat.get("_restart")
+        folder = self.ctl.machine.cwd if restart else await self.sessions.tmux.session_path(seat["session_name"])
         if not folder:
             raise VerbError(UNAVAILABLE, "The assistant is not running")
-        return folder
+        receipt = Path(folder) / "assistant-receipt.json"
+        if not receipt.is_file() or (restart and receipt.is_symlink()):
+            if restart:
+                raise VerbError(UNAVAILABLE, "The assistant is not running")
+            return folder, None
+        try:
+            setup = json.loads(receipt.read_text(encoding="utf-8"))
+            if restart:
+                # The receipt names the installation. A later durable binding can already be a successor.
+                env = self.composite._env_binding()
+                if (setup["protected_role_verified"] is not True or setup["bootstrap_state"] != "ready"
+                        or setup["physical_host"] != seat["host"]
+                        or setup["composite_stream_id"] != self.composite.config.stream_id
+                        or setup["backend_stream_id"] != env["stream_id"]
+                        or setup["backend_generation"] != env["generation"]
+                        or Path(setup["private_workspace"]).resolve() != Path(folder).resolve()):
+                    raise VerbError(UNAVAILABLE, "The assistant is not running")
+            text = Path(setup["instructions_file"]).read_text(encoding="utf-8")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise VerbError("assistant_instructions_unavailable", "The saved instructions cannot be read") from exc
+        if not text.strip():
+            raise VerbError("assistant_instructions_unavailable", "The saved instructions are empty")
+        return folder, text
 
     @staticmethod
     def _order(binding, seat, target, owner, key):
@@ -151,7 +187,8 @@ class AssistantModel:
         try:
             # The one worker that hands messages to the assistant waits for this lock, so new ones keep their order.
             async with self.composite._worker_lock:
-                await self._idle(binding)
+                if not seat.get("_restart"):
+                    await self._idle(binding)
                 self.change["state"] = "starting"
                 await self._replace(binding, seat, target, owner)
             self._end("complete")
@@ -215,18 +252,22 @@ class AssistantModel:
 
     async def _replace(self, binding, seat, target, owner):
         source, generation = binding["stream_id"], binding["generation"]
-        if (await self.composite.binding())["generation"] != generation:
+        current = await self.composite.binding()
+        if any(current[k] != binding[k] for k in ("stream_id", "generation", "revision")):
             raise VerbError(CHANGING, "Another agent took the assistant over")
-        folder = await self._folder(seat)
         await self._tidy()
-        instructions = self._instructions(folder)
+        folder, instructions = await self._setup(seat)
         self.change["instructions"] = instructions is not None
         key = "assistant-model:" + uuid.uuid4().hex
         claim_of = dict(source_stream=source, source_generation=generation, spawn_key=key)
         refused = None
+        order = self._order(binding, seat, target, owner, key)
+        order.update(cwd=folder, initial_prompt=await self._first_input(instructions, same_model=_tuple(seat) == target))
+        if seat.get("_restart"):
+            await self._absent(source, generation)
+            order["_assistant_restart_revision"] = binding["revision"]
         try:
-            await self.ctl.spawn({**self._order(binding, seat, target, owner, key), "cwd": folder,
-                                  "initial_prompt": await self._first_input(instructions)}, self.sessions.local_host)
+            await self.ctl.spawn(order, self.sessions.local_host)
         except VerbError as exc:
             refused = exc
         end = time.monotonic() + START_WAIT.total_seconds()
@@ -311,21 +352,7 @@ class AssistantModel:
 
     # -- what the new assistant knows -----------------------------------------------
 
-    @staticmethod
-    def _instructions(folder):
-        """The file that the setup named, as it is today. None for an assistant that was set up another way."""
-        receipt = Path(folder) / "assistant-receipt.json"
-        if not receipt.is_file():
-            return None
-        try:
-            text = Path(json.loads(receipt.read_text(encoding="utf-8"))["instructions_file"]).read_text(encoding="utf-8")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise VerbError("assistant_instructions_unavailable", "The saved instructions cannot be read") from exc
-        if not text.strip():
-            raise VerbError("assistant_instructions_unavailable", "The saved instructions are empty")
-        return text
-
-    async def _first_input(self, instructions):
+    async def _first_input(self, instructions, *, same_model):
         stream, name = self.composite.config.stream_id, self.composite.config.title
         open_messages = set(await self.store.read_feature(lambda conn: [row[0] for row in conn.execute(
             "SELECT r.input_identity FROM v2_assistant_composite_routes r WHERE r.stream_id=? AND NOT EXISTS ("
@@ -342,15 +369,23 @@ class AssistantModel:
                          f"{text[:TEXT]}{'…' if len(text) > TEXT else ''}")
             if len(lines) == MESSAGES:
                 break
+        model = "" if same_model else " on another model"
         return "\n\n".join(filter(None, (
             instructions,
-            f"You are {name}, the assistant of this Pentacle installation, and you take over from an earlier agent on another "
-            "model. The chat, its open messages and the follow-ups are yours. Open messages reach you again after this "
+            f"You are {name}, the assistant of this Pentacle installation, and you take over from an earlier agent{model}. "
+            "The chat, its open messages and the follow-ups are yours. Open messages reach you again after this "
             "one. Do not answer the messages below again.",
             lines and "Latest messages of the chat, oldest first:\n" + "\n".join(reversed(lines)),
             "Run agent-orch assistant brief for open promises, questions and work. Then wait for the next message.")))
 
     # -- the handoff's step -----------------------------------------------------------
+
+    async def _absent(self, source, generation):
+        gone, _, _, row = await self.composite.input_death_proof(source, generation)
+        if (not gone or not row or row["status"] != "open" or not self.sessions.assistant.role
+                or row["role"] != self.sessions.assistant.role):
+            raise VerbError(UNAVAILABLE, "The assistant is not running")
+        return row
 
     async def move(self, receipt):
         """Bind the chat to the successor and give it every unanswered message, both or neither. Repeating it changes
@@ -365,8 +400,17 @@ class AssistantModel:
             raise handoffs.Stop("assistant_model_superseded")
         if bound == successor:
             return
+        # The durable order survives a stop between successor delivery and this transaction.
+        revision = receipt["authorization"].get("assistant_restart_revision")
+        observed = None
+        if revision is not None:
+            if binding["revision"] != revision:
+                raise handoffs.Stop("assistant_model_superseded")
+            observed = await self._absent(*source)
+            await self._setup(dict(observed, _restart=True))
         try:
             done = await self.store.rebind_assistant(
+                owner_restart=observed,
                 env_binding=env, name=name, actor_stream_id=successor[0], actor_generation=successor[1],
                 target_stream_id=successor[0], target_generation=successor[1],
                 request_id=receipt["key"], expected_revision=binding["revision"],

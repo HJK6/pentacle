@@ -310,6 +310,11 @@ The microphone source is available at [mic-server](../mic-server/README.md), but
 
 ## If the assistant stops answering
 
-Check the [backend binding](reference/assistant.md#binding-readback-and-recovery)
-before starting another session. For missing replies, see
-[publication and recovery](reference/assistant.md#direct-replies-and-strict-publication).
+After a computer restart, start the service as in step 5 with the same `assistant.env` and stores.
+In a second terminal on that computer, use the owner's login and the paths from step 1.
+If you don't know the saved model, omit the last argument to see it. Then use the printed value in place of `provider/model/effort`.
+```sh
+AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")" agent-orch assistant model provider/model/effort
+```
+You'll see “The assistant now runs” when a new agent takes over, or “already runs” if it was still there.
+Your chat and open threads stay intact. Don't resend queued messages. See [recovery](reference/assistant.md#binding-readback-and-recovery) or [missing replies](reference/assistant.md#direct-replies-and-strict-publication).

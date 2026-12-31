@@ -85,3 +85,25 @@ def test_the_command_is_wired():
     args = cli.build_parser().parse_args(["assistant", "model", WANTED])
     assert args.func is cli.assistant_model and args.choice == WANTED
     assert cli.build_parser().parse_args(["assistant", "model"]).choice is None
+
+
+def test_same_model_start_failure_is_not_success(capsys):
+    code, _ = run(WANTED, reply(SECOND, change("starting")), reply(SECOND, change("failed", error="assistant_model_failed")))
+    shown = capsys.readouterr()
+    assert code == 1 and not shown.out and "Nothing was changed" in shown.err
+
+
+@pytest.mark.parametrize("parts", [WANTED.split("/"), ["claude", "oops"], ["claude", "opus/high", "medium"]])
+def test_model_arguments_use_one_choice(parts):
+    args = cli.build_parser().parse_args(["assistant", "model", *parts])
+    calls = []
+
+    async def send(config, payload, *, timeout):
+        calls.append(payload)
+        return reply(SECOND)
+
+    code = assistant_model_cli.run(args, load_config=lambda: None, assistant_once=send)
+    if parts == WANTED.split("/"):
+        assert code == 0 and calls == [{"type": "assistant.model", "choice": WANTED}]
+    else:
+        assert code == 1 and not calls

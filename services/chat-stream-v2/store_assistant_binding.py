@@ -513,7 +513,7 @@ class AssistantBindingStoreMixin:
         target_stream_id: str | None, target_generation: str | None,
         request_id: str, expected_revision: int, clear: bool = False,
         authorized_spec_ids: frozenset[str] = frozenset(), name: str | None = None,
-        also: Any = None,
+        also: Any = None, owner_restart: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """``also(conn)`` writes what must change together with the binding, in the same transaction."""
         name = name or primary_assistant_name()
@@ -551,6 +551,21 @@ class AssistantBindingStoreMixin:
                     raise ValueError("assistant_rebind_actor_generation_mismatch")
                 handoff_proved = False
                 if actor_stream_id != old["stream_id"] or actor_generation != old["generation"]:
+                    if owner_restart is not None:
+                        _route_death_snapshot_conn(conn, old, owner_restart)
+                        claim = conn.execute(
+                            "SELECT 1 FROM v2_handoff_successors WHERE source_stream_id=? AND source_generation=? "
+                            "AND host=? AND session_name=? AND successor_generation=? AND idempotency_key=?",
+                            (old["stream_id"], old["generation"], actor["host"], actor["session_name"],
+                             actor_generation, request_id)).fetchone()
+                        if (not claim or clear or actor["handoff_from_stream_id"] != old["stream_id"]
+                                or actor["role"] != owner_restart["role"]
+                                or (target_stream_id, target_generation) != (actor_stream_id, actor_generation)):
+                            raise ValueError("assistant_rebind_unauthorized")
+                        conn.execute("INSERT OR IGNORE INTO v2_assistant_direct_handoff_proofs "
+                                     "(successor_stream_id,successor_generation,predecessor_stream_id,"
+                                     "predecessor_generation,created_at) VALUES (?,?,?,?,?)",
+                                     (actor_stream_id, actor_generation, old["stream_id"], old["generation"], _stamp()))
                     handoff = conn.execute(
                         "SELECT 1 FROM v2_assistant_direct_handoff_proofs "
                         "WHERE successor_stream_id=? AND successor_generation=? "

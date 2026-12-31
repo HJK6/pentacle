@@ -7615,6 +7615,7 @@ def build_parser() -> argparse.ArgumentParser:
         "model", help="show the model of the assistant, or change it",
     )
     assistant_model_parser.add_argument("choice", nargs="?", metavar="provider/model/effort")
+    assistant_model_parser.add_argument("model_parts", nargs="*", help=argparse.SUPPRESS)
     assistant_model_parser.add_argument("--timeout", type=float, default=30.0)
     assistant_model_parser.set_defaults(func=assistant_model)
     assistant_rebind_parser = assistant_sub.add_parser(
