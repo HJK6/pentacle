@@ -571,7 +571,9 @@ def follow_copy(conn, copy, lead):
 
 
 def follow_lead(conn, thread_id, stream_id, generation):
-    """Runs in the transaction that sets a lead, on every path that can replace one."""
+    """Transfer a duty when the lead can take it, after the ownership notice on replacement."""
+    if thread_replace.awaiting_takeover(conn, thread_id, stream_id, generation):
+        return
     owner = conn.execute("SELECT stream_id FROM v2_threads WHERE thread_id=?", (thread_id,)).fetchone()
     for current in open_duties(conn, owner[0]) if owner else ():
         if (current["thread_id"] == thread_id

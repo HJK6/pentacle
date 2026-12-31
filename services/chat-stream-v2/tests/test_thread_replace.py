@@ -1344,3 +1344,62 @@ def test_refused_requests_start_nothing(tmp_path, monkeypatch, case):
         assert not await h.store.read_feature(lambda c: c.execute("SELECT count(*) FROM v2_thread_replacements").fetchone()[0])
 
     journey(tmp_path, monkeypatch, body)
+
+
+async def enable_handover(h):
+    import thread_tags as tags
+    from test_thread_cutover import cutoff
+    from test_thread_home_route import switch
+    await cutoff(h)
+    for name, value in ((tags.PROTECTED_HOME, "on"), (tags.ENFORCE, "on"), (tags.LEAD_MODE, "on"),
+                        (tags.LEAD_PUBLISH_MODE, "reply")):
+        await rpc(h, "setting.set", name=name, value=value)
+    await switch(h, "on")
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_ownership_precedes_acknowledged_duty(tmp_path, monkeypatch, uncertain):
+    from test_thread_home_route import classify, mark, say
+
+    async def body(h, client, pane, filing, tid, lead):
+        await enable_handover(h)
+
+        async def landed(row):
+            return {"delivery": "landed"}
+
+        h.composite.dispatch, h.composite._wake_worker = landed, lambda: None
+        with monkeypatch.context() as prior:
+            prior.setattr("thread_home_route.native_mode", lambda conn: False)
+            route, home = await say(h, client, "blue")
+            await classify(h, route, home, mark(tid))
+            await deliver(h)
+            await rpc(h, "thread.reply", seat(h, lead["stream_id"]), message_id="blue",
+                      state="acknowledged", message="Checking.")
+        start = len(h.tmux.inputs)
+        close = h.sessions._close_locked
+
+        async def interrupted(host, name, *args, **kwargs):
+            if f"{host}:{name}" == lead["stream_id"]:
+                return dict(failed=True, reason="pane_process_unkillable")
+            return await close(host, name, *args, **kwargs)
+
+        await ask(client, tid, lead)
+        await reach(h, tid, "confirming")
+        fresh = await successor(h, tid)
+        if uncertain:
+            monkeypatch.setattr(h.sessions, "_close_locked", interrupted)
+        await pane.reply()
+        if uncertain:
+            await reach(h, tid, "recovery")
+            await deliver(h)
+            assert not h.inputs_at(fresh["stream_id"])
+            monkeypatch.setattr(h.sessions, "_close_locked", close)
+            await h.sessions.close(*lead["stream_id"].split(":"), "desk", expected_generation=lead["generation"])
+            await filing.tick()
+        await reach(h, tid, "complete")
+        await deliver(h)
+        received = [text for name, text in h.tmux.inputs[start:] if f"{HOST}:{name}" == fresh["stream_id"]]
+        assert len(received) == 2 and "is yours now" in received[0]
+        assert "Which blue?" in received[1] and "already acknowledged" in received[1]
+
+    journey(tmp_path, monkeypatch, body)

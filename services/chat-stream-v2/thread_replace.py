@@ -104,6 +104,12 @@ def guard_input(conn, identity, stream, key):
         raise ValueError(PENDING)
 
 
+def awaiting_takeover(conn, identity, stream, generation):
+    """This thread has named its successor but the old agent may still run."""
+    row = _ready(conn) and pending(conn, identity)
+    return bool(row and (row["successor_stream"], row["successor_generation"]) == (stream, generation))
+
+
 def barred(conn, stream, generation):
     """The new agent has no part in the thread before the old one is proven closed."""
     return bool(_ready(conn) and conn.execute("""SELECT 1 FROM v2_thread_replacements WHERE settled_at IS NULL
@@ -748,6 +754,8 @@ def _settle(conn, row):
                     f"and its status with agent-orch thread-ledger thread status {row['thread_id']} --json\n"
                     "Save every decision with its source. When the discussion is over, save its outcome with the source "
                     f"and done: true. {thread_lifecycle.lead_words(row['thread_id'])}")
+            import thread_home_route
+            thread_home_route.follow_lead(conn, row["thread_id"], *successor.values())
         return True
     claim = _claim(conn, row)
     if (lead == source and (not claim or claim["status"] == "closed")
