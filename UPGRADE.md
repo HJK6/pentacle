@@ -37,11 +37,22 @@ and Web together. Keep the same browser profile.
 **Before the upgrade**, check the assistant’s scheduled tasks. Give each
 task its own active work item. See [which starts need one](docs/assistant.md#service-defaults).
 
-Automatic handover stays off if you never chose a setting, even for a
-protected main chat. Keep using your main chat or
-[start a thread yourself](docs/thread-ledger.md#start-one-yourself).
-The update keeps a saved routing choice, including `on`, `off` and
-[`observe`](docs/reference/thread-ledger.md#earlier-mark-and-duty-protocol).
+**Automatic handover.** The update turns it on for new messages only if
+your main chat is already protected and you haven’t saved a routing choice.
+A saved `off` stays off.
+
+**To keep handover off**, save `off` in the
+[operator shell](docs/assistant.md#2-check-your-installation) **before upgrading**.
+Do this even if 3.0.0 shows `off` as the default.
+
+```sh
+agent-orch thread-ledger setting set thread.home.route.mode off
+```
+
+The update keeps your main chat’s protection and your saved routing
+choice, including `off` and [`observe`](docs/reference/thread-ledger.md#earlier-mark-and-duty-protocol).
+It does not resend old messages. If your main chat is unprotected,
+[enroll it](docs/assistant.md#3-check-automatic-threads) to use automatic handover.
 
 **After step 9**, check these changes before resuming work.
 
@@ -60,7 +71,8 @@ The update keeps a saved routing choice, including `on`, `off` and
   The first reminds agents about messages they haven’t
   accounted for. The second lets the assistant report a closure in the
   thread’s lane and notify registered phones when it gives a reason.
-  Reconnect each phone once after the upgrade to receive these notices.
+  Reconnect each phone once after the upgrade to receive these notices
+  and reload saved chats.
   While the service counts your messages, `thread.close.check` also defaults
   to `on`. It keeps your saved choice. If you haven’t set a preference,
   [rolling review](docs/reference/thread-ledger.md#rolling-review-cutover)
@@ -85,7 +97,8 @@ The update keeps a saved routing choice, including `on`, `off` and
 
 Your agent follows this checklist from the top directory of the install. The
 supported shell is Bash. Run each fenced block as written in its own Bash
-process. The recorded plan carries state between steps; leave it in place until
+process. A Mac terminal starts with zsh, so type `bash` before each block and
+`exit` after it. The recorded plan carries state between steps; leave it in place until
 the upgrade is verified. `pentacle update` alone changes nothing.
 
 Use `bin/pentacle version` for installed and running identities and
@@ -245,6 +258,9 @@ open SQLite stores; backup verifies copies only after both processes stop.
      leave the old file untouched.
 
    **Validate and start Web** from its own checkout as in Quick start step 4.
+   If you exported `PENTACLE_CONFIG` for blocks 1 and 2, open a new shell
+   first or run `unset PENTACLE_CONFIG`. Otherwise Web stops with
+   `[desktop] configuration invalid`.
    Keep the original `start-web.sh` for rollback. For a nondefault
    descriptor, set `PENTACLE_WEB_DESCRIPTOR` for step 9.
 

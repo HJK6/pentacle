@@ -4,18 +4,22 @@ Talk to **Zephyr**, the built-in assistant, in one chat. Ask a quick question,
 bring up a new idea or check on work in a [lane](web_work_lanes.md).
 When a decision needs your input, look in [Questions](typed_question_cards.md).
 
+In this guide, the **desk** is your assistant at work, a **lead** is the agent
+that runs a thread, a **planner** is the agent that takes up a new idea and a
+**seat** is one running agent. **Home** is your main chat. You need the words
+composite, backend and generation only to compare values when a setup check fails.
+
 - **Already chatting with your assistant?** [Check automatic threads](#supplying-assistant-guidelines).
 - **First installation?** Complete [Quick start](../README.md#quick-start) through step 1, then [connect the assistant](#bootstrap-your-own-assistant).
 - **Prefer to choose an agent yourself?** [Start a thread manually](thread-ledger.md#start-one-yourself). You can skip assistant setup.
 
 ## Supplying assistant guidelines
 
-Automatic routing from Home is off by default. The service
-provides subject rules with `pending-replies` even when file guidelines are off.
+The service provides subject rules with `pending-replies` even when file
+guidelines are off.
 Use steps 1 and 4 to supply and verify additional guidelines. The owner can
-check routing and the planner in steps 2 and 3. Provider access, approvals
-and limits still apply. Leave the
-primary assistant’s [strict publication](reference/assistant.md#direct-replies-and-strict-publication) on.
+check routing and the planner in steps 2 and 3. Provider access and limits
+still apply. Leave the primary assistant’s [strict publication](reference/assistant.md#direct-replies-and-strict-publication) on.
 
 ### 1. Point the daemon at the instructions
 
@@ -73,21 +77,24 @@ Save your other current settings so you can restore them.
 
 ### 3. Check automatic threads
 
-The four settings below default to `on`, `on`, `reply` and `off`, in order.
-A saved choice takes precedence. An invalid value disables that setting.
+The four settings below default to `on`, `on`, `reply` and `on`, in order.
+Saved choices take precedence. An unreadable value counts as `off`.
 
-Automatic hand-over from Home to a thread is not ready yet. It stays off
-by default. On a new installation, connecting the first app leaves Home
-unprotected. Upgrading from 3.0.0 keeps your existing Home protection.
-Even a protected Home keeps routing off unless you saved another choice.
-The service leaves saved `on` and `off` values intact.
+Automatic handover is on by default for new installations.
+Your first registered app protects the main chat (Home). On an
+[upgrade from 3.0.0](../UPGRADE.md#from-300-to-310), handover turns on
+only if Home is already protected and you haven’t saved a routing choice.
+A saved `off` stays off.
 
-With routing off, the assistant can answer in the main chat. You can
+With handover on, your assistant can send a message to one or two threads.
+Each lead sees the whole message and answers its part. Send separate
+messages if the leads shouldn’t see the same details. Quick questions
+stay in the main chat. You can always
 [start a thread yourself](thread-ledger.md#start-one-yourself).
-The default `off` can prevent enrollment even if you never saved a choice.
-An existing `observe` setting also carries over. The assistant still
-answers in the main chat when it marks a message. If you reply to a
-specific line, that choice can still send the reply to its thread.
+
+With routing off, your assistant answers in the main chat. In `observe`,
+it records which threads a message concerns. Replying to a specific
+line can still send your reply to its thread in that mode.
 
 Check the current settings in the operator shell.
 
@@ -98,11 +105,44 @@ agent-orch thread-ledger setting get thread.lead.publish.mode
 agent-orch thread-ledger setting get thread.home.route.mode
 ```
 
+If routing is already `on`, skip the next command. To switch it on
+from `off` or `observe`, request the change in the main chat. Replace
+`MESSAGE_ID` with the ID of that request. Ask your assistant for the ID.
+
+```sh
+agent-orch thread-ledger setting set thread.home.route.mode on --ruling-message-id MESSAGE_ID
+```
+
+Check `agent-orch thread-ledger setting get assistant.home.protection`.
+If it reads `off`, enroll Home from the daemon checkout with your
+registered Web credential. Use the same daemon address as in setup.
+
+```sh
+python3 tools/enroll_home.py --url "${AGENT_ORCH_WS_URL:-ws://127.0.0.1:7791}" --credential-file "$OPERATOR_CREDENTIAL"
+```
+
+If enrollment asks for a [history review](reference/thread-ledger.md#protected-assistant-home),
+review the existing conversations before choosing a Home thread.
+Enrollment respects saved settings. If it refuses a saved choice,
+review the settings before trying again.
+
 Check the [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner)
-for new threads. The general default prefers Claude when both supported
-launchers are available. For an existing installation with hand-over on,
-an automatic opening from Home prefers the primary assistant’s provider
-unless a planner choice is saved. Check that the provider is signed in.
+for threads that your assistant or the service opens. Setting up a new
+assistant on the service’s computer also saves its provider, model and effort
+as this choice, without a named account. A choice you’ve already saved stays.
+An upgrade doesn’t change or add one. Neither does
+[changing the assistant’s own model](#change-the-model-later).
+
+**New thread** doesn’t use this choice. On Web, pick the provider and model
+yourself. The phone preselects its own default. You can change it before you
+start the thread.
+
+Without a saved choice, the general default prefers Claude when both supported
+launchers are available. With handover on, the service prefers the primary
+assistant’s provider for threads it opens from Home. Claude then uses
+`claude-fable-5-2` and Codex uses `gpt-6.3-astra`, both at `high`. If your plan
+doesn’t include that model, these threads may not start until you choose
+another. Check that the provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
@@ -134,7 +174,8 @@ The check can still say delivery is pending after the instructions arrive.
 A pending status alone is no reason to send a second copy.
 
 Close the operator shell. Ask a quick question and check the answer in
-the main chat. Use **New thread** to start a separate discussion.
+the main chat. With handover on, [try a new idea](thread-ledger.md#let-the-assistant-start-one)
+and check that the planner’s reply points back to your message.
 
 **If a Codex thread won’t open**, check the launcher. Use the installed
 Codex program directly. If a wrapper replaces itself with a different
@@ -146,10 +187,10 @@ thread from opening. Check **Threads** before trying again.
 
 ### Turn it off
 
-Tell the assistant to stop opening threads automatically. Reopen the operator shell
-as in step 2. Settle any outstanding replies. If Home discussions are
-enforced, disable them before disabling first-reply enforcement. To turn
-off all four modes, run the following commands in order.
+Reopen the operator shell as in step 2 and settle any outstanding replies.
+To stop automatic handover, run **only the first command** below.
+To turn off all four modes, run the commands in order. If Home discussions
+are enforced, disable them before disabling first-reply enforcement.
 
 ```sh
 agent-orch thread-ledger setting set thread.home.route.mode off
@@ -180,7 +221,9 @@ choice for one of these features takes precedence.
   starts automatically when the desk is bound and the other requirements
   are met, unless you saved a different choice.
 - Your assistant [closes a thread](thread-ledger.md#finish-a-discussion)
-  when the conversation ends and sends further progress to the main chat.
+  when you ask, or after a quiet hour when the conversation is over. On its
+  own, it waits until the last answer is at least an hour old. It sends
+  further progress to the main chat.
   Only your assistant can reopen a finished thread.
   It keeps the thread open for a reply, decision or requested follow-up
   due there, or if you ask it to wait. After an hour of quiet, it can
@@ -203,11 +246,14 @@ When the primary desk sends a final prose reply to an operator message,
 the updated CLI requires a [follow-up choice](assistant-owed-items.md#legacy-due-delivery-and-switch)
 unless you use direct promise posts. Older clients can still reply.
 
-[Video uploads](../services/chat-stream-v2/README.md#videos-in-chat)
+[Sending a video yourself](chat_protocol.md#sending-from-the-operator) is off by default.
+Once enabled, it works only from the iPhone app. Web can’t attach videos.
+[Videos your agents show in a chat](../services/chat-stream-v2/README.md#videos-in-chat)
 need a bound desk, `ffmpeg` and `ffprobe` by default. Size and free space limits still apply.
 
 [Automatic desk recovery](reference/assistant.md#automatic-restore-of-the-bound-seat)
-remains off by default. It supports eligible Claude desks only. Restart a Codex desk by hand.
+remains off by default. It supports eligible Claude desks only and not the
+assistant from the setup below. See [If the assistant stops answering](#if-the-assistant-stops-answering).
 
 ## Bootstrap your own assistant
 
@@ -225,9 +271,10 @@ Run this from a public checkout with its Python dependencies and candidate `agen
    absolute path first. Set `PENTACLE_MEMORY_ROOT` only for a private
    [process workspace](../process/README.md) committed on `main`.
 
-   Create a short private instructions file at `INSTRUCTIONS_FILE`. Point it
-   to your host configuration, memory and active work. The bootstrap passes
-   it to the new assistant unchanged. Leave existing files in place.
+   The assistant reads a short private instructions file. One line is enough
+   to start, such as the example below. Later you can add where your projects
+   are and what you’re working on. The setup passes the file on unchanged.
+   Leave existing files in place.
 
 ```sh
 PRIVATE_WORKSPACE="$HOME/pentacle-private/assistant"
@@ -235,22 +282,45 @@ PRIVATE_STATE="$HOME/pentacle-private/state"
 INSTRUCTIONS_FILE="$HOME/pentacle-private/instructions.md"
 OPERATOR_CREDENTIAL="$HOME/pentacle-private/operator.token"
 mkdir -p "$PRIVATE_WORKSPACE" "$PRIVATE_STATE"
-chmod 700 "$PRIVATE_WORKSPACE" "$PRIVATE_STATE"
+chmod 700 "$HOME/pentacle-private" "$PRIVATE_WORKSPACE" "$PRIVATE_STATE"
+# Put your own line here. An existing file stays as it is.
+test -e "$INSTRUCTIONS_FILE" || echo "I am Alex. Keep answers short." > "$INSTRUCTIONS_FILE"
 # Use the same private memory path as Quick start.
 export AGENT_ORCH_MEMORY_REPO="${AGENT_ORCH_MEMORY_REPO:-$HOME/.config/pentacle/memory}"
 bin/pentacle update --install-rules
 ```
 
+   **Using Claude?** Answer its two safety questions once before you go on.
+   Run this in the same shell. Skip it if you only use Codex.
+
+```sh
+(cd "$PRIVATE_WORKSPACE" && claude --dangerously-skip-permissions)
+```
+
+   Use the arrow keys to choose **Yes, I trust this folder**, then
+   **Yes, I accept**, and type `/exit`. **No, exit** is selected at first, so
+   don’t just press Enter. Claude asks about trust once for each new folder.
+
+   Pentacle starts its agents without permission questions, so they can change
+   files and run commands on this computer without asking you. If the
+   questions are still open, the setup in step 4 stops and shows you the command.
+
+   **Want to use lanes?** [Set them up](web_work_lanes.md#set-up-lanes) now.
+   Run both blocks there in this shell before you start the daemon in step 3.
+   That saves you a restart later.
+
 2. Issue a `pentacle` operator credential using the daemon owner's registry. This registry must be the same one read by the daemon (the default registry is home-local). The command prints secret material, so redirect it into a private file and extract only `code`; never paste/log its output. Run once for a fresh credential destination, preserving any existing enrollment. Use [operator authentication](REMOTE_AUTH.md) for rotation and mobile enrollment.
 
 ```sh
 umask 077
-test ! -e "$OPERATOR_CREDENTIAL" && test ! -L "$OPERATOR_CREDENTIAL" || exit 1
-python3 services/chat-stream-v2/tools/operator_auth_cli.py issue \
-  --client-kind pentacle --label 'Own assistant Web' \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' \
-  > "$OPERATOR_CREDENTIAL"
-chmod 600 "$OPERATOR_CREDENTIAL"
+if test -e "$OPERATOR_CREDENTIAL" || test -L "$OPERATOR_CREDENTIAL"; then
+  echo "This credential file already exists. Nothing was changed." >&2
+else
+  python3 services/chat-stream-v2/tools/operator_auth_cli.py issue \
+    --client-kind pentacle --label 'Own assistant Web' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' \
+    > "$OPERATOR_CREDENTIAL" && chmod 600 "$OPERATOR_CREDENTIAL"
+fi
 ```
 
 3. Start one owner-controlled daemon with role protection on and composite off. Use the correct provider executable, transcript root and private machines file from [orchestration setup](agent_orchestration_setup.md). Keep the machines-file host name equal to `--local-host`; `local` is only a synthetic single-host label. Record the PID, start/stop command and all store/registry paths. A foreground terminal is sufficient; no service installation is needed. This initial phase must not point at a production or existing assistant installation.
@@ -269,16 +339,23 @@ python3 services/chat-stream-v2/main.py \
 
 4. In another shell, activate the same environment and set the same paths and memory configuration as in step 1. Invoke the actual [bootstrap tool](../tools/bootstrap_assistant.py). All authority-bearing inputs are explicit; it never selects an inherited endpoint or invents an operator CLI flag. It uses the daemon's operator nonce challenge/proof, requests a top-level protected role, and inspects the ready backend's actual stream, generation and effective tuple. Optional `--account` selects an alias and verifies its actual binding, retained in the intent and receipt. It refuses a folder or service that already has an assistant and changes nothing there. `--dry-run` validates inputs and prints a plan with no network, spawn or file mutation; remove that flag to provision. The tool preserves the instructions and writes `assistant.env`, `assistant-config.json`, `assistant-receipt.json`, `assistant-client.cjs` and a durable `assistant-bootstrap-intent.json` with mode 0600. The intent records the exact request/backend before spawn so an ambiguous failure cannot create a second owner. If setup stops, follow its message and run the same command again. A try that was not ready in time is ended first. After a lost connection the command goes on with the request it saved.
 
-   With Claude, answer its two questions first. Run `cd "$PRIVATE_WORKSPACE" && claude --dangerously-skip-permissions`, accept both with the arrow keys and Enter, and type `/exit`. The second question lets agents change files and run commands on this computer without asking before each step.
+   With Claude, answer its two questions first, as in step 1.
 
 ```sh
 python3 tools/bootstrap_assistant.py \
   --url ws://127.0.0.1:7791 --credential-file "$OPERATOR_CREDENTIAL" \
   --physical-host local --name Zephyr --provider codex \
-  --model gpt-6.2-sol --effort medium \
   --private-workspace "$PRIVATE_WORKSPACE" \
   --instructions-file "$INSTRUCTIONS_FILE" --dry-run
 ```
+
+With Claude, use `--provider claude`. A Claude assistant runs
+`claude-opus-5-6` with high effort and a Codex assistant runs `gpt-6.3-astra`
+with medium effort. The command shows the choice before it starts. To choose
+another model, add both `--model` and `--effort`, for example
+`--model claude-sonnet-5-6 --effort medium`. Gemini always needs both.
+`agent-orch models` prints all names as JSON. You can also [change it later](#change-the-model-later). If you chose a
+port other than 7791, change `--url` and [tell the agents too](../README.md#quick-start).
 
 The machine-readable receipt separates `composite_stream_id` (`local:assistant`) from the returned `backend_stream_id` (`local:assistant-backend-…`), `backend_generation`, `effective_tuple` and `bootstrap_state`. A provider-native ID is not a session generation. The display name is quoted as data; do not construct shell commands from it or use it as authorization.
 
@@ -305,13 +382,56 @@ Follow the local host example in that checkout. Make a private copy of
 `assistant-client.cjs` for the profile, adding the example’s `dashboards`
 object with both absolute directory paths. Preserve the generated fields.
 Use the existing `OPERATOR_CREDENTIAL` as `credential` and a separate Web login.
-Set the credential’s parent directory to owner-only access when creating it.
+The sign-in page calls that login **Access token**. Keep the credential’s parent
+directory owner-only, as in step 1. Otherwise Web stops with
+`[desktop] configuration invalid`.
 Validate and start Web with `--config` and the absolute path to `host.json`.
 The generated profile carries the same physical host, credential-file path, `features.assistantRole: assistant`, mic off and experimental Chat on so the composite can be selected. Select Zephyr's `local:assistant` row, send one typed input and see the correlated provider answer in the browser. Queue persistence or `submission_confirmed=false` alone is not a reply. Retain the input/dispatch IDs, backend generation, canonical publication receipt/event and actual effective tuple privately. Have the backend follow the daemon-authored `assistant publish` contract exactly, preserving answer text and IDs on retry.
 
 For Web/mobile away from the daemon machine, loopback is not reachable. Use the physical host's permitted VPN/LAN address in the client endpoint and the documented authenticated listener/access setup; a phone's `localhost` is the phone. The generated client URL is the bootstrap URL; change your private client endpoint deliberately for remote access. Mobile needs its own enrolled credential and matching `assistantRole`, following [mobile setup](https://github.com/HJK6/pentacle-mobile/blob/main/AGENT_SETUP.md). Composite custom title comes from the daemon; no legacy assistant alias or client rebuild is needed to choose the typed name. Provider login, supported account tuple, physical phone/signing and microphone provisioning remain separate installation prerequisites.
 
 The microphone source is available at [mic-server](../mic-server/README.md), but capture and `features.mic` stay off by default. The listener currently uses a fixed built-in assistant wake; changing the typed display name does not change it. Custom natural wake and mobile legacy alias migration are deferred. Do not enable voice merely to validate typed bootstrap.
+
+**Before you try a new idea**, check the
+[model for threads your assistant opens](#3-check-automatic-threads).
+Setup saves this assistant’s model there, unless you had already saved a choice
+or the assistant runs on another computer. If setup says that the model could not be saved, run
+the command it prints in the operator shell.
+
+## Change the model later
+
+Ask your assistant in the chat to use another model. Or run this in the
+[operator shell](#2-check-your-installation). The first command shows the
+present model. The second changes it. Replace the example with your choice, such
+as `codex/gpt-6.3-astra/medium`. That provider must be installed and signed in on
+the service’s computer. `agent-orch models` prints all names as JSON.
+
+```sh
+agent-orch assistant model
+agent-orch assistant model claude/claude-sonnet-5-6/medium
+```
+
+A new agent takes over the same chat with your saved instructions and the
+latest messages. This starts when the assistant has finished its current answer.
+Messages without a final answer move to the new agent in the order you sent
+them, including those you send during the change. You need no restart and no new
+setup. The choice stays after restarts and updates.
+
+Only you as the owner or the assistant itself can start the change. The
+assistant must be running. After a computer restart, see
+[If the assistant stops answering](#if-the-assistant-stops-answering). If its current answer takes longer than ten minutes,
+the command asks you to try again later and changes nothing.
+
+If the new agent can’t start, the present one stays and the command says why. If
+your assistant made the change itself, it may not tell you. Ask it again or run
+the first command to see which model it uses.
+
+If the assistant is doing something of its own at that moment, for example after
+a timer, the change can cut that off. Don’t close the old agent by hand. Its
+open messages would then show as failed instead of moving.
+
+This doesn’t change the
+[model for threads your assistant opens](#3-check-automatic-threads).
 
 ## If the assistant stops answering
 
@@ -323,3 +443,5 @@ AGENT_ORCH_TOKEN="$(cat "$OPERATOR_CREDENTIAL")" agent-orch assistant model prov
 ```
 You'll see “The assistant now runs” when a new agent takes over, or “already runs” if it was still there.
 Your chat and open threads stay intact. Don't resend queued messages. See [recovery](reference/assistant.md#binding-readback-and-recovery) or [missing replies](reference/assistant.md#direct-replies-and-strict-publication).
+If it still says the assistant is not running, restart the computer once more and repeat.
+If that doesn’t help, follow the [checks after a computer restart](reference/assistant.md#after-a-computer-restart).

@@ -5,13 +5,28 @@ read the replies and pick up where you left off.
 
 ## Let the assistant start one
 
-Automatic handover from the main chat is still in testing and is off by default.
-Ask your assistant to open a discussion or choose **New thread** yourself.
+Automatic handover is on by default for new installations.
+[Check your settings](assistant.md#3-check-automatic-threads) before trying it.
+You can also choose **New thread** yourself.
+
+With handover on, your assistant can use an existing thread or start a
+new one. If a message belongs in two threads, both leads see the whole
+message. Each answers its part. Look for their replies under your original
+message in the main chat.
+
+A new thread opens together with its lead agent. If you have open
+[lanes](web_work_lanes.md), your assistant also picks the one that fits.
+To choose the agent or model, name an available one in your message.
+
+The lead answers and posts its progress in the thread. Your assistant adds
+no notes of its own there and doesn’t repeat the progress in the main chat.
+It steps in if the lead stops. Lane updates still appear in the thread.
+
 For a new discussion, check that the [configured planner](assistant.md#supplying-assistant-guidelines)
 is available.
 
 1. Ask the assistant, “Open a thread to discuss how to organize my screenshots so I can find the right one later.”
-2. Look for a short reply from the assistant. Open **Threads** and select the new title. A second agent, the planner, should join the discussion.
+2. Look for the planner’s reply under your message in the main chat. Open **Threads** and select the new title to see the discussion.
 3. Reply in that thread. Check that the planner answers. Reload and open the same title to check that the conversation is still there.
 
 Try “How many minutes are in two hours?” in the assistant chat.

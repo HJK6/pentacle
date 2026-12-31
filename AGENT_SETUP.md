@@ -25,6 +25,8 @@ Use the defaults through the first reply unless the owner already has preference
 Afterwards the owner can choose any of the following.
 
 - Keep **Zephyr** as the name of the built-in assistant or choose another name?
+- Which **model** should the assistant run, if not the default? The default is
+  Opus 5.6 at high effort for Claude and GPT-6.3 Astra at medium effort for Codex.
 - Do you want to connect a **ChatGPT "Dot"** agent for large assignments?
 - Do you want to change the app **icons or colours** from the shipped defaults?
 - What do you want to **call your machines** (display names)?
@@ -42,8 +44,10 @@ Afterwards the owner can choose any of the following.
    Python 3.13 for the Web build,
    tmux, dependencies and provider paths. Use a
    private workspace outside this checkout. Read the selected version’s README.
-   For Claude, have the owner review the folder trust prompt in that workspace.
-   Skip this for Codex-only installs. For mobile-only use, the daemon
+   For Claude, have the owner answer its two safety questions once, as described
+   in Quick start step 3. With Zephyr, use the folder from step 1 of the
+   assistant setup. Tell the owner that Pentacle starts its agents without
+   permission questions. Skip Claude’s questions for Codex-only installs. For mobile-only use, the daemon
    needs the Python dependencies, tmux and provider CLI; the web host is optional.
    For a fresh installation with Zephyr, use the [assistant setup steps](#name-and-bootstrap-your-own-assistant)
    in place of steps 3 and 4, then continue at step 5. Confirm a reply from

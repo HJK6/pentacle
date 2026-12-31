@@ -18,6 +18,9 @@ The ledger follows work by thread, goal, lane or chat stream. Entries link to
 original records and show up to 160 characters of their opening words.
 
 To create a named entry without starting a Chat, use the operator CLI.
+With automatic handover on, the front desk must
+[open it in one command](#hand-a-home-message-to-its-threads-lead) with its
+lead and, if lanes are open, its lane.
 
 ```sh
 agent-orch thread-ledger thread open --title "Review reminders" --request-id reminders-1 --json
@@ -118,11 +121,9 @@ The authenticated direct route and its receipt remain the source of delivery.
 The current desk acts for new home work. An outstanding direct dispatch keeps
 its original authority, including a recorded continuation.
 
-With the default [Home routing setting](#hand-a-home-message-to-its-threads-lead),
-the first registered Web or mobile session leaves protection and the thread
-writer unchanged. An upgrade preserves existing protection. While routing
-is off, `tools/enroll_home.py` refuses enrollment without changing either
-setting. When enrollment is available, the census stops it if a choice
+On a fresh installation with the default [Home routing setting](#hand-a-home-message-to-its-threads-lead),
+the first registered Web or mobile session protects Home. An upgrade preserves existing protection.
+`tools/enroll_home.py` requires routing to be `on`. When enrollment is available, the census stops it if a choice
 needs review. Asset permissions stay unchanged.
 
 For manual review, run the read-only `thread_ledger.assistant.home.census`
@@ -1275,6 +1276,10 @@ checks the account and current model availability. If a launch fails,
 resolve the failure before continuing. Changing the setting leaves existing
 leads and independent spawn commands alone.
 
+For [automatic handover](#hand-a-home-message-to-its-threads-lead), the
+service opens the thread and starts the planner in one step. The following
+steps cover manual assignment while handover is off.
+
 1. Verify strict publication and first-reply enforcement. Set
    `thread.delivery.lead.mode` to `on`, then set
    `thread.lead.publish.mode` to `reply`.
@@ -1579,11 +1584,11 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 
 ### Hand a Home message to its thread's lead
 
-Automatic hand-over is not ready yet. `thread.home.route.mode` defaults to
-`off` on a new installation and on an upgrade from 3.0.0, including an
-upgrade with [protected Home](#protected-assistant-home). Saved choices
-still apply. An unreadable value acts as `off`. Changes to `on` or `observe`
-require a verified operator ruling.
+`thread.home.route.mode` defaults to `on`. Automatic handover requires
+[protected Home](#protected-assistant-home) and routing set to `on`.
+[Upgrading](../../UPGRADE.md#from-300-to-310) preserves saved choices.
+An unreadable value acts as `off`. Setting `on` or `observe` by command
+requires a verified operator ruling.
 
 With routing off, answer in the main chat. Keep any required Home tag
 from `pending-replies` and omit `places`. Users can still open a thread

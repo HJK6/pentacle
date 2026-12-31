@@ -8,6 +8,11 @@ built-in assistant, can delegate work, follow up and bring decisions back to you
 music app project from the first idea through design review. The demo uses
 a custom assistant name. New assistants default to Zephyr.
 
+> **Agents work without asking for permission.** Pentacle starts Claude,
+> Codex and Cursor agents with their permission questions turned off. They can
+> change files and run commands on this computer without asking you first.
+> Install Pentacle only where you’re comfortable with that.
+
 ## Explore the workspace
 
 | I want to… | Start here |
@@ -15,7 +20,7 @@ a custom assistant name. New assistants default to Zephyr.
 | Install Pentacle | [Quick start](#quick-start) takes you from a checkout to your first reply. |
 | Start a conversation about an idea | [Threads](docs/thread-ledger.md) explains how an assistant can open one for you and how to use **New thread** yourself. |
 | Set up my assistant | [Connect your assistant](docs/assistant.md) or [check automatic threads](docs/assistant.md#supplying-assistant-guidelines) for an existing one. |
-| Check progress | Open **Atlas** and [follow a lane](docs/web_work_lanes.md) to see a task’s stage, estimated hours left and checklist. |
+| Check progress | Open **Atlas** and [follow a lane](docs/web_work_lanes.md) to see a task’s stage, estimated hours left and checklist. Lanes need a [one-time setup](docs/web_work_lanes.md#set-up-lanes). |
 | Connect my phone | Follow [Pentacle Mobile setup](https://github.com/HJK6/pentacle-mobile#getting-started). |
 | Update an installation | [Upgrade](UPGRADE.md) covers preparation, checks and rollback. See the [release notes](https://github.com/HJK6/pentacle/releases) for changes. |
 | Get help | [Setup help](#setup-help) covers common problems and how to report one. |
@@ -119,8 +124,20 @@ daemon, and `local` for the host. Keep the files owner-only (mode 0600).
 
 **3. Start the daemon** in one terminal. Provider binaries come from your
 PATH and transcripts stay in each provider's native directory. Pick another port here and in the config if
-7791 is taken. If you use Claude, run `claude` in `$HOME/workspace` first
-and review its folder trust prompt. Codex-only installs skip the Claude trust prompt and still start the daemon.
+7791 is taken. Then agents need the new port too. Save it as `~/.agent-orch/config.json`.
+If that file already exists, change only the `url` in it.
+
+```json
+{"local_host_id": "local", "chat_stream": {"url": "ws://127.0.0.1:PORT"}}
+```
+
+If you use Claude, answer its two safety questions once **before** you start
+the daemon. Run `(cd "$HOME/workspace" && claude --dangerously-skip-permissions)`.
+Use the arrow keys to choose **Yes, I trust this folder**, then
+**Yes, I accept**, and type `/exit`. **No, exit** is selected at first, so
+don’t just press Enter. Pentacle can’t show you these questions later, and
+agents won’t start until you’ve answered them. Claude asks about trust once
+for each new folder. Skip this if you only use Codex.
 
 ```sh
 python services/chat-stream-v2/main.py --host 127.0.0.1 --port 7791 \
@@ -139,7 +156,8 @@ node server --validate-desktop-config --config "$HOME/.config/pentacle/host.json
 node server --config "$HOME/.config/pentacle/host.json"
 ```
 
-Open `http://127.0.0.1:7795` and sign in with your **Web login**.
+Open `http://127.0.0.1:7795` and sign in with your **Web login**, the secret
+you saved in `login.token`. The page calls it **Access token**.
 In that browser open `/api/health`. Check that `build_commit` matches
 `releases/web.commit` in the daemon checkout. Return to the app.
 

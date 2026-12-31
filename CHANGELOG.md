@@ -19,12 +19,20 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ### Chats and threads
 
-- Automatic handover from the main chat is still in testing and is off by default. Use [New thread](docs/thread-ledger.md#start-one-yourself) to start a discussion.
+- Your assistant can send a message to one or two threads, including a new one. Each lead sees the whole message. Each lead’s answer and any requested result link back to your message in the main chat. If the result is still missing 24 hours after the first answer, your assistant takes over. Automatic handover is on by default for new installations. [Check your settings](docs/assistant.md#3-check-automatic-threads) or use [New thread](docs/thread-ledger.md#start-one-yourself).
+- With automatic handover on, your assistant opens a new thread only together with its lead agent and, if you have open lanes, its [lane](docs/web_work_lanes.md). To choose the agent or model, name an available one in your message.
+- In that mode, only the lead agent writes back to you in its thread. Your assistant no longer adds its own notes there or repeats the lead’s progress in the main chat. Lane updates still appear in the thread.
+- Threads no longer show “Nothing new.” and two other fixed lines after a private reminder or an agent’s own timer.
+- Your assistant’s reminders now name up to five threads that have a lead but lack a lane, an objective or both.
 - Look in the thread for updates posted by its lead. Standalone posts appear in the thread’s chat or, if it has none, its history. This also applies when automatic handover is off.
 - Your assistant can answer if an agent stops. [Closing a thread](docs/thread-ledger.md#finish-a-discussion) passes outstanding replies and promised updates to the assistant. Without an assistant, settle these first. Work stays assigned. A new message cancels a pending close.
-- Your assistant closes a thread when the conversation is over, even if work continues. After closure, look in the main chat for progress. The thread stays open for a reply, decision or requested follow-up due there, or if you ask the assistant to wait. After an hour without input from you, your assistant can check the conversation even if a message in the agent’s chat is still marked as waiting. A timer alone can’t close the thread.
-- When a thread finishes, it leaves the open list and its view closes automatically on Web and mobile. You can’t read it or send messages until your assistant reopens it. Your unsent text stays with the thread and returns to the message box when it reopens.
-- Repeat any request to close a thread made before the update. Reconnect your phone once for closure notices. [Status reminders](docs/thread-ledger.md#save-the-objective-and-checks) and closure notices default to on. Saved choices still apply.
+- Your assistant closes a thread when you clearly ask it to, or after a quiet hour when the conversation is over, even if work continues. On its own, it waits until the last answer is at least an hour old, so you have time to read it. After closure, look in the main chat for progress. The thread stays open for a reply, decision or requested follow-up due there, or if you ask the assistant to wait. After an hour without input from you, your assistant can check the conversation even if a message in the agent’s chat is still marked as waiting. A timer alone can’t close the thread.
+- When a thread finishes, it leaves the open list and its view closes automatically on Web and mobile. You can’t read it or send messages until your assistant reopens it. You can ask for that even if the thread has no lane. If its agent has closed, your assistant wakes it or the reopened thread gets a new one, normally with the same model, which reads the earlier conversation first. Your unsent text stays with the thread and returns to the message box when it reopens.
+- A reopened thread shows its message box again, on Web and on your phone.
+- An [advisor](docs/assistant.md#supplying-assistant-guidelines) is now optional. Without one, your assistant starts agents and sends them work at once. If you’ve chosen one, your assistant asks it first, as before.
+- After a computer restart, you can [start your assistant again](docs/assistant.md#if-the-assistant-stops-answering). Your chat and open threads stay.
+- If a thread gets a new agent, earlier answers stay complete, including updates the previous agent brought on its own. An agent’s closing words appear in its thread.
+- Repeat any request to close a thread made before the update. Reconnect your phone once for closure notices and to reload saved chats. [Status reminders](docs/thread-ledger.md#save-the-objective-and-checks) and closure notices default to on. Saved choices still apply.
 - Repeated messages get separate confirmations. In older chats, a repeated short message can look unconfirmed even after it arrives.
 - [Plan cards](docs/typed_question_cards.md#plans) are on by default. A changed plan gets a new question. [Cursor](docs/cursor_provider.md) is optional and off by default. It shows turn notices and the plan when available.
 
@@ -32,17 +40,75 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - Atlas shows progress as soon as work starts. New visible Claude and Codex chats remind agents to claim work before editing code. `pentacle doctor` flags unclear assignments.
 - For [work completed](docs/web_work_lanes.md#start-and-complete-work) on or after 2026-12-31, verify each check or waive it with a reason. Open checks on earlier work get a warning. `PENTACLE_COMPLETION_CHECKS=off` restores warnings.
+- If assistant setup stops, it tells you what to do. Follow the message and run the same command again. An assistant you already have stays unchanged.
+- Assistant setup uses Opus 5.6 at high effort for Claude or GPT-6.3 Astra at medium effort for Codex, unless you choose another model. On the service’s computer, setup also saves that model for the threads your assistant opens, unless you’ve already saved a choice. An upgrade doesn’t change your choice.
+- To change only the assistant’s own model later, ask your assistant or [run one command](docs/assistant.md#change-the-model-later).
 - Check [scheduled tasks and assistant defaults](docs/assistant.md#service-defaults). The daemon installer adds a local health check on macOS and Linux. Saved settings still apply.
-- On your phone, a quiet thread can show a saved recap and the next step, if available. Your own messages show their formatting as soon as you open a saved chat. Code you send no longer leaves extra space below it. The app also uses clearer labels for copying messages and sharing files.
+- On your phone, a quiet thread can show a saved recap and the next step, if available. Code you send no longer leaves extra space below it. The app also uses clearer labels for copying messages and sharing files.
+- On iPhone, saved chats no longer open as unformatted text, and they keep their thread labels. Messages you already sent no longer show as **Queued** while a chat loads.
+- On iPhone, messages you send in a thread show **Queued**, **Sending** and **Sent** again.
+- Video sending is off by default. [Enable it on the service](docs/chat_protocol.md#sending-from-the-operator) to send one video at a time from your iPhone photo library to your assistant or an agent. You can’t send videos from a thread’s chat or from Web.
+- On Web, Send clears the box right away so you can type your next message. If a check stops a text message before it goes out, its words return ahead of anything you’ve typed since.
+- On Web, a message without files that couldn’t be sent stays in its chat as **Failed sending** when you reload the page. Reloading doesn’t send it again. If a message was still on its way, the page first checks whether it arrived. Choose the round arrow (**Retry**) to send it or **×** to remove it.
 - If a thread changes agents while you’re reading earlier replies, Web keeps the same reply in view when it can match it in the thread history.
 - Every browser signed in to local Web can use Threads. [Unpairing](https://github.com/HJK6/pentacle-web#updating-a-previously-paired-browser) clears the old draft binding and leaves access in place.
 - Clients must sign in with `hello` to receive updates. The apps already do. Updates stop at sign-out. Idle connections close after a minute without sign-in.
 - Use `agent-orch prompt ask` for questions. `agent-orch notify` rejects answer buttons. `agent-orch triage scan-publish --dry-run` lists pending decisions without publishing them.
 
-On Web, wait for a send to finish before typing again. The next message
-can repeat the first words if you type too soon. In an open thread, a refused
-message returns to the draft box. Copy it before leaving the thread. If the agent changes
-while you’re away, a reload can clear that draft.
+### Known limits
+
+On Web, copy a message that couldn’t be sent before you close the browser tab.
+Otherwise you can lose it. If a thread has got a new agent, open
+it before you reload the page, so that the text of a failed message returns to
+the box. Otherwise the message is lost. If the browser has no storage space
+left, the newest unsent message may be gone after a reload.
+
+If a failed message is shown in two copies of the same tab, or in a tab your
+browser restored after a crash, press the round arrow (**Retry**) in only one of
+them. If you press it in both, more than a minute apart, the message can arrive twice.
+
+If your Web address allows only one login, an unsent message can still be there
+for the next person. In every open, copied or restored Pentacle tab, wait for
+sending to finish and press **×** on each failed message. Clear the site data
+and close all Pentacle tabs before handing over the browser. A separate browser
+profile avoids this.
+
+In older threads, the full history can still show lines such as “Nothing new.”
+that were saved before the update.
+
+Once a thread has a new agent, messages you sent within the same second can
+change places and stand above their answers. This may also affect messages you
+wrote offline that were sent together on reconnect. Nothing is lost.
+
+Web can’t send videos in 3.1. Use the iPhone app.
+
+Changing the assistant’s model later was tested with Claude, not with a real
+Codex. If the new agent can’t start after your assistant agreed to change its
+model, the assistant keeps its old model and may not tell you. Ask it again or
+run `agent-orch assistant model` to see which model it uses.
+
+On the phone, a reopened thread can show an internal line from the start of its
+new agent. It stays visible until a later version of the app. You can ignore it.
+
+If you ran `agent-orch assistant authority --session-kinds none` on an earlier
+version without an advisor, new work keeps waiting for one. Turning the advisor
+off starts held work and delivers held messages at once, so first ask your
+assistant what is still waiting. Open requests for advice stay unanswered. Then
+ask it to run `agent-orch assistant authority --disable`.
+
+If you set an advisor only through the service’s environment variable and remove
+it before the service has saved any record of it, ordinary new work starts at
+once without a ruling.
+
+If you never set up an advisor and haven’t turned the advisor function off,
+starting an agent with an override of a usage limit still waits.
+
+Ten checks were not completed for this release. None was waived. They cover
+renewing and recovering an operator sign-in, choosing a microphone on Web,
+promise reminders on the phone, what a second person sees, approval alerts
+after a new sign-in, local times in notifications, alarms on a locked phone,
+sound and saving for videos from an agent, typed and spoken comments on a
+report, and the waiting status of work.
 
 ## 2026-12-28
 
