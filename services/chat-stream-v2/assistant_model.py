@@ -20,6 +20,7 @@ import store_host_transfer
 import thread_replace
 from _shared.spawn_profiles import SpawnProfileError, resolve_fresh_spawn
 from sessions import VerbError
+from v2_runtime import primary_assistant_name
 
 log = logging.getLogger("chat_streamd_v2.assistant_model")
 UNAVAILABLE = "assistant_model_unavailable"
@@ -52,17 +53,17 @@ class AssistantModel:
 
     async def request(self, msg, auth):
         """Without a choice the present model. With one the change starts and its state is read the same way."""
-        operator = auth.get("operator_authenticated") is True
+        operator = auth.get("operator_authenticated") is True and auth.get("operator_authority_source") != "stream_token"
         if not (operator or auth.get("token_verified")):
             raise VerbError("assistant_model_unauthorized", "assistant.model requires authenticated access")
         binding, seat = await self._bound()
         # The assistant itself may order it too, because its owner can ask for it in the chat.
-        own = not operator and (auth.get("stream_id"), auth.get("session_generation")) == (
+        own = auth.get("token_verified") is True and (auth.get("stream_id"), auth.get("session_generation")) == (
             binding["stream_id"], binding["generation"])
         if msg.get("choice") is not None:
             if not (operator or own):
                 raise VerbError("assistant_model_unauthorized", "Only the owner or the assistant changes this model")
-            self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth)
+            self._begin(binding, seat, self._target(msg["choice"], seat["host"]), auth, operator)
         shown = dict(self.change) if self.change else None
         if shown:
             shown["elapsed_ms"] = int(((shown.pop("ended") or time.monotonic()) - shown.pop("began")) * 1000)
@@ -93,7 +94,7 @@ class AssistantModel:
             raise VerbError(exc.code, str(exc)) from exc
         return {key: resolved[key] for key in ("provider", "model", "effort")}
 
-    def _begin(self, binding, seat, target, auth):
+    def _begin(self, binding, seat, target, auth, operator):
         if self._task is not None and not self._task.done():
             if self.change["target"] != target:
                 raise VerbError(CHANGING, "The model of the assistant is already changing")
@@ -104,9 +105,9 @@ class AssistantModel:
         if seat["status"] != "open" or seat.get("presumed_dead_at") or seat.get("bootstrap_state") != "ready":
             raise VerbError(UNAVAILABLE, "The assistant is not running")
         self.change = dict(state="waiting", target=target, began=time.monotonic(), ended=None)
-        owner = {key: auth[key] for key in ("operator_authenticated", "operator_principal", "token_verified", "stream_id",
-                                            "session_generation") if key in auth}
-        if not owner.get("operator_authenticated"):
+        kept = ("operator_authenticated", "operator_principal") if operator else ()
+        owner = {key: auth[key] for key in (*kept, "token_verified", "stream_id", "session_generation") if key in auth}
+        if not operator:
             owner["service_authenticated"] = True  # The service carries the order out after the assistant's turn.
         self._task = asyncio.create_task(self._run(binding, seat, target, owner), name="assistant-model")
 
@@ -383,43 +384,72 @@ class AssistantModel:
     # -- the messages that followed the chat ------------------------------------------
 
     async def deliver_moved(self):
-        """The worker calls this before it claims a newer message. False while one still waits, then it claims none."""
-        composite = self.composite
+        """Every message goes out in its place in the chat, whatever its state. The worker calls this before it claims.
+        True: the next one in line is in the queue, or nothing waits. False: a moved one is first and must wait."""
+        tried = None
+        self._owed.add("messages")
         try:
             async with self._delivery:
-                try:
-                    binding = await composite.binding()
-                except ValueError:
-                    return True  # A damaged binding. The claimed message reports it.
-                routes = await self._waiting(binding)
-                for route in routes:
-                    await composite._target_generation(binding["stream_id"])  # A dead one waits for its restore.
-                    await composite.redeliver_carried(route)
-                left = routes and await self._waiting(binding)
-                if not left:
-                    self._clear = binding["stream_id"], binding["generation"]
-        except Exception as exc:  # noqa: BLE001 - the message stays first in line
+                while True:
+                    try:
+                        binding = await self.composite.binding()
+                    except ValueError:
+                        return True  # A damaged binding. The claimed message reports it.
+                    route, ahead = await self._next(binding)
+                    if route is None:
+                        self._clear = binding["stream_id"], binding["generation"]
+                        self._owed.discard("messages")
+                        return True
+                    if ahead or route["route_id"] == tried:
+                        return ahead == "queued"
+                    await self.composite._target_generation(binding["stream_id"])  # A dead one waits for its restore.
+                    if route["delivery_state"] != "intent":  # Only an intent can go back into the queue at an open choice.
+                        route = await self.store.update_assistant_composite_route(
+                            route["route_id"], routing_state="resolved", delivery_state="intent",
+                            expected_dispatch_id=route["dispatch_id"], expected_delivery_state=route["delivery_state"],
+                            expected_route_target=binding["stream_id"],
+                            expected_route_target_generation=binding["generation"]) or route
+                    await self.composite.redeliver_carried(route)
+                    tried = route["route_id"]
+        except Exception as exc:  # noqa: BLE001 - the message keeps its place
             log.warning("a moved message still waits for its delivery (%s)", type(exc).__name__)
-            left = True
-        (self._owed.add if left else self._owed.discard)("messages")
-        return not left
+            return False
 
-    async def moved_waiting(self, binding):
-        """The last look before a newer message goes out. An unanswered look counts as one that waits."""
+    async def moved_before(self, claimed, binding):
+        """The last look before a claimed message goes out. An unanswered look counts as an older one that waits."""
         try:
-            waiting = bool(await self._waiting(binding))
+            route, _ = await self._next(binding)
+            waits = route is not None and store_host_transfer.place(route) < store_host_transfer.place(claimed)
         except Exception as exc:  # noqa: BLE001 - tick looks again
             log.warning("moved messages unreadable (%s)", type(exc).__name__)
-            waiting = True
-        if waiting:
+            waits = True
+        if waits:
             self._owed.add("messages")
-        return waiting
+        return waits
 
-    async def _waiting(self, binding):
+    async def _next(self, binding):
+        """The oldest moved message that waits, and what stands before it: "queued", "claimed" or None."""
         if not binding["stream_id"] or (binding["stream_id"], binding["generation"]) == self._clear:
-            return []
-        return await self.store.read_feature(lambda conn: store_host_transfer.moved_routes_pending(
-            conn, self.composite.config.stream_id, binding["stream_id"], binding["generation"]))
+            return None, None
+        config = self.composite.config
+
+        def read(conn):
+            moved = store_host_transfer.moved_routes_pending(
+                conn, config.stream_id, binding["stream_id"], binding["generation"])
+            if not moved:
+                return None, None
+            route, now = moved[0], time.time()
+            # Only what the worker can claim now stands before it, or the two would wait for each other.
+            head = self.store._next_assistant_route(conn, config.stream_id, now, config.name == primary_assistant_name())
+            if head and store_host_transfer.place(head) < store_host_transfer.place(route):
+                return route, "queued"
+            claimed = conn.execute(
+                "SELECT created_at,route_id FROM v2_assistant_composite_routes WHERE stream_id=? "
+                "AND routing_state='classifying' AND lease_until>?", (config.stream_id, now)).fetchall()
+            return route, "claimed" if any(
+                store_host_transfer.place(row) < store_host_transfer.place(route) for row in claimed) else None
+
+        return await self.store.read_feature(read)
 
 
 def _tuple(seat):

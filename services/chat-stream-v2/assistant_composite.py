@@ -1574,6 +1574,10 @@ class AssistantComposite:
                     self._clear_choice()
                     if self.assistant_model is not None and not await self.assistant_model.deliver_moved():
                         return  # Newer messages wait behind it. Its tick wakes this worker again.
+                    if self.choice_wait:  # A moved message met an open choice and is back in the queue.
+                        if self._worker_rewake:
+                            continue
+                        return
                     route = await self.store.claim_assistant_composite_route(
                         stream_id=self.config.stream_id, owner=self._owner,
                         public_home=self.config.name == primary_assistant_name(),
@@ -1671,7 +1675,7 @@ class AssistantComposite:
                     binding = await self.load_binding()
                     guard = {"name": self.config.name, **{k: binding[k] for k in ("stream_id", "generation", "revision")}}
                     host, _, session_name = guard["stream_id"].partition(":")
-                    if self.assistant_model is not None and await self.assistant_model.moved_waiting(guard):
+                    if self.assistant_model is not None and await self.assistant_model.moved_before(route, guard):
                         raise ValueError("assistant_route_binding_changed")  # The chat moved after this claim.
                     decision = {"holder": await self.store.fetch_session(host, session_name)}
                     origin = admission.get("direct_binding_origin")

@@ -800,14 +800,19 @@ def carried_routes_pending(conn,cid,target,tgen):
 
 
 def moved_routes_pending(conn,composite,target,tgen):
-    """Messages that followed the chat to this assistant and still wait for their delivery."""
+    """Messages that followed the chat to this assistant and still wait for their delivery, in the order of the queue."""
     from assistant_composite import outside_threads
     import thread_tags
     waiting=[(route,payload) for route,payload in _undelivered(conn,composite,target,tgen,f' AND {_NO_FINAL}')
              if payload.get('moved_by')]
     if waiting and thread_tags.setting(conn,thread_tags.LEGACY_CUTOFF)=='on':
         waiting=[(route,payload) for route,payload in waiting if not outside_threads(route,payload)]
-    return [route for route,_ in waiting]
+    return sorted((route for route,_ in waiting),key=place)
+
+
+def place(route):
+    """Where a message stands in the chat, whatever its state. The queue is claimed in this order too."""
+    return route['created_at'],route['route_id']
 
 
 def _undelivered(conn,composite,target,tgen,more=''):

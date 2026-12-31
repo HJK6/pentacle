@@ -401,13 +401,7 @@ class Operation:
 
     async def move(self, source, target):
         """All writers select current source ownership, including late arrivals."""
-        if self.receipt.get("assistant") and self.receipt["steps"].get("assistant") != "done":
-            # The chat moves first. A refusal here leaves everything with the present assistant.
-            self.stage = "assistant"
-            async with self.sessions._graph_lock:
-                await self.store.work_lane_handoff(self.source, self.target, check_only=True, **self.thread_guard())
-            await self.ctl.assistant_model.move(self.receipt)
-            await self.record_step("assistant", "children")
+        await self.move_chat("children")
         r = self.receipt
         if self.durable:
             self.stage = "inventory"
@@ -505,8 +499,18 @@ class Operation:
                 if not self.receipt.get("closed_at"):
                     raise Stop("handoff_retirement_unproved")
 
+    async def move_chat(self, next_stage):
+        """The chat of the assistant moves first. A refusal here leaves everything with the present assistant."""
+        if self.receipt.get("assistant") and self.receipt["steps"].get("assistant") != "done":
+            self.stage = "assistant"
+            async with self.sessions._graph_lock:
+                await self.store.work_lane_handoff(self.source, self.target, check_only=True, **self.thread_guard())
+            await self.ctl.assistant_model.move(self.receipt)
+            await self.record_step("assistant", next_stage)
+
     async def adopt(self):
         """The predecessor died before its replacement. Its thread and waiting notices still move once."""
+        await self.move_chat("work_lanes")
         self.stage = "work_lanes"
         await self.store.work_lane_handoff(self.source, self.target, **self.thread_guard())
         self.stage = "custody"
