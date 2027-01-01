@@ -2563,6 +2563,7 @@ This form records only the requirement. It cannot supply places or release a
 hold. A standing ruling alone cannot override the requirement. To record the
 desk's assessment, use the normal placement command with every current
 `--place` and one `--review-json` object. Each object has a nonempty reason.
+Do not combine `--review-json` with `--keep-open` or `--keep-open-until`.
 
 | Object | Use |
 | --- | --- |

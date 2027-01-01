@@ -206,14 +206,16 @@ def register(subparsers, handler):
     place.add_argument("--place", dest="places", type=_place, action="append", default=[], metavar="KIND:ID=PLACE",
                        help="Place of a named spec or goal: now,LEAD_STREAM or next, later, parked. Repeat for each")
     place.add_argument("--next-check", help="UTC time to look at the thread again")
+    review_limit = "Do not combine --review-json with --keep-open or --keep-open-until."
     place.add_argument("--review-json", dest="review", type=_review,
-                       help="Desk outcome with kind, reason and required evidence. See docs/reference/thread-ledger.md")
+                       help=f"Desk outcome with kind, reason and required evidence. {review_limit} "
+                            "See docs/reference/thread-ledger.md")
     place.add_argument("--show-first-message-id", help="Explicit operator requirement to review before finish")
     pin = place.add_mutually_exclusive_group()
     pin.add_argument("--keep-open", action="store_true", default=None,
                      help="Hold for one hour or until an earlier future --next-check. "
-                          "Only the operator's own Keep open has no expiry.")
-    pin.add_argument("--keep-open-until", help="Hold until the UTC time requested by the operator")
+                          f"Only the operator's own Keep open has no expiry. {review_limit}")
+    pin.add_argument("--keep-open-until", help=f"Hold until the time requested by the operator in UTC. {review_limit}")
     pin.add_argument("--clear-keep-open", dest="keep_open", action="store_false", default=None)
     due = verb(threads, "due", "List threads due for review and items left after a reminder", "thread.due")
     due.add_argument("--preview", action="store_true", default=None, help="Preview rolling cutover membership as desk")
