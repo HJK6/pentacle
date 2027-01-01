@@ -19,8 +19,8 @@ Rows and compact lifecycle events may be retained in a local database. A no-op r
 
 ## Commands
 
-This release has no `agent-orch repo` command. The registry is reached through
-the daemon requests described above.
+This release has no command and no service request for the registry. This page
+describes the design.
 
 All paths must be explicit and local to the configured adapter. The public registry does not expose a managed-host route, production rollback behavior, transcripts, diffs, commands, or secrets.
 

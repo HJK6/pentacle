@@ -446,7 +446,7 @@ blob path.
 On iPhone, send one video at a time, without other attachments, to your assistant or an agent.
 Choose it from your photo library or record it with the camera. A recording is also saved to
 Photos if you allow the app to save there. A video can be up to 200 MB and must be MP4 or MOV.
-You can’t send a video from a thread’s chat or from Web. Web plays videos.
+A chat that can’t take a video doesn’t offer one. You can’t send a video from Web. Web plays videos.
 
 Video sending is off by default. To turn it on, on the computer that runs the service:
 
@@ -455,8 +455,8 @@ Video sending is off by default. To turn it on, on the computer that runs the se
    `agent-orch fetch-attachments --release-proof` prints a commit.
 3. Set `PENTACLE_OPERATOR_VIDEO_RECEIVERS` to those host names, separated by commas.
 4. Set `PENTACLE_OPERATOR_VIDEOS=1`.
-5. Set `PENTACLE_CHAT_VIDEOS=1`, or leave it unset if your assistant is set up. Any other
-   value turns video uploads off. Stored videos still play.
+5. Set `PENTACLE_CHAT_VIDEOS=1`, or leave it unset if your assistant is set up. `0` turns
+   video uploads off. Stored videos still play.
 6. Restart the service.
 
 `PENTACLE_CHAT_VIDEO_MAX_BYTES` changes the size limit. The disk must keep 25 GB free, or the
