@@ -35,6 +35,9 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - A report from a private chat is now for the person who has that chat and for the chat’s own agent. Before, everyone heard its title, and another signed-in person or an agent on the same item could open, change or delete it.
 - A schedule or a repeating rule made in a private chat is now for the person who has that chat and for the chat’s own agent. Before, every signed-in person could read, change, run or delete it.
 - An outside agent and a sign-in limited to one chat now receive only what they may see. Before, they could also get messages and notices from other chats, or keep an ordinary agent from getting its own. It depended on who had connected first.
+- On Web, the row above the message box always shows how a change of a thread’s agent stands, also after a lost connection. If the answer is lost, **Try again** repeats exactly the same request with its prompt. If the change is refused, the reason stands there and your prompt is back in the picker.
+- On Web, your reading place in a thread stays when its agent changes, also when fewer messages load at first.
+- On Web, the page loads faster after the service restarts: it reads again only the lane on screen. Other lanes are read when you open them.
 
 ### Setup and work
 
