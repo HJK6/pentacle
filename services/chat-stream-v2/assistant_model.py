@@ -308,6 +308,8 @@ class AssistantModel:
         try:
             await self.ctl.spawn(order, self.sessions.local_host)
         except VerbError as exc:
+            if exc.code == UNCONFIRMED and exc.extra.get("phase") == "not_started":
+                raise  # No claim to look up while the store shuts down.
             refused = exc
         end = time.monotonic() + START_WAIT.total_seconds()
         while True:

@@ -2373,6 +2373,9 @@ class SpawnCtl:
         if auth.get('token_verified'):
             context = actor_context.set((auth.get('stream_id'), auth.get('session_generation')))
         try:
+            # Shutdown may have drained all starts while we checked the assistant's authority.
+            if msg.get("_assistant_model") and (refusal := self.assistant_model.startup_refusal()):
+                raise refusal
             task = asyncio.create_task(self._spawn_effect_guarded(msg, local_host, admission=admission))
             # Only this external request's own effect task may spend its decision.
             from account_runtime import transfer_ingress

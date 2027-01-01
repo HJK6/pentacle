@@ -1246,6 +1246,53 @@ def test_shutdown_blocks_model_start(tmp_path, monkeypatch, point):
     journey(tmp_path, monkeypatch, body)
 
 
+def test_shutdown_during_model_authority_read_leaves_no_start(tmp_path, monkeypatch):
+    from main import ShutdownBudget, shutdown
+    from test_shutdown_input_drain import _Stopped
+    from test_thread_start import clients
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        ctl = h.model.ctl
+        checking, drained = asyncio.Event(), asyncio.Event()
+        read, drain = h.store.transfer_authority_state, ctl.drain_background_spawns
+        starts = AsyncMock(wraps=h.pane.new_session)
+        monkeypatch.setattr(h.pane, "new_session", starts)
+
+        async def held(*args):
+            if asyncio.current_task() is h.model._task:
+                checking.set()
+                await drained.wait()
+            return await read(*args)
+
+        async def finish(**kwargs):
+            result = await drain(**kwargs)
+            drained.set()
+            # Keep the store available while the order resumes after the last spawn drain.
+            await asyncio.wait_for(asyncio.shield(h.model._task), 5)
+            return result
+
+        monkeypatch.setattr(h.store, "transfer_authority_state", held)
+        monkeypatch.setattr(ctl, "drain_background_spawns", finish)
+        async with clients(h, tmp_path):
+            own = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+            await order(h, SECOND, own)
+            await asyncio.wait_for(checking.wait(), 10)
+            budget = ShutdownBudget(10)
+            await shutdown(budget, server=h.server, spawnctl=ctl, tasks=[], composites=[h.composite],
+                           lane_rulings=None, notify=_Stopped(), assets=_Stopped(), lifecycle=_Stopped(), store=h.store)
+            assert not budget.abandoned
+            assert h.model._task.done() and not ctl._background_spawns
+            starts.assert_not_awaited()
+            h.store.start()
+            assert not await h.store.reservations(include_expired=True)
+            assert (await h.composite.binding())["revision"] == 0
+            assert h.model.change["error"] == assistant_model.UNCONFIRMED
+
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_stop_inside_an_already_admitted_spawn_drains_that_one_start(tmp_path, monkeypatch):
     async def body(h):
         await computer_restart(h, tmp_path)
