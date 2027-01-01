@@ -30,6 +30,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 ### Setup and work
 
 - On a new installation, threads your assistant opens start on Fable with Claude or Astra with Codex. Setup no longer copies your assistant’s model for them. An installation set up with 3.1.0 keeps its saved model until you [choose another](docs/assistant.md#3-check-automatic-threads).
+- An item in Atlas lists the agents working right now first.
 
 ## 2026-12-31
 
