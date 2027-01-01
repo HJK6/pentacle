@@ -27,6 +27,10 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - A shared answer stays linked to both questions if the clock moves back. A lead saving an outdated completion gets the current message reference.
 - Calculating time worked on lanes no longer pauses the service. A thread with a lead keeps its discussion separate from published updates.
 
+### Setup and work
+
+- On a new installation, threads your assistant opens start on Fable with Claude or Astra with Codex. Setup no longer copies your assistant’s model for them. An installation set up with 3.1.0 keeps its saved model until you [choose another](docs/assistant.md#3-check-automatic-threads).
+
 ## 2026-12-31
 
 ### Chats and threads
