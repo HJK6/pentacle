@@ -1,9 +1,23 @@
 # Morning household digest
 
-`services/chat-stream-v2/tools/household_due_reminders.py` is a short, standard-library
-Python process for a private launchd job. It reads the five Cosmo lists and routines,
-then publishes one deterministic due/overdue digest each morning at 08:00
-America/Chicago. Empty days send nothing. It never calls a model or changes Cosmo.
+This page applies only if you run a separate household list service, called
+Cosmo on this page. Pentacle does not contain that service and never starts
+this job by itself. Without such a service, skip this page.
+
+The job runs only after you do three things on a Mac: write the private
+configuration below with `"enabled": true` and a `not_before` date, give it the
+HTTPS address and token file of your household service, and install the launchd
+job from the example file. Until then nothing is sent.
+
+`services/chat-stream-v2/tools/household_due_reminders.py` is a short Python
+program that uses only the standard library. launchd starts it every five
+minutes. It reads the five lists (tasks, grocery, meals, chores, study) and the
+routines, then posts one digest of due and overdue items in your assistant's
+chat each morning from 08:00 America/Chicago. The time zone is fixed. Empty
+days send nothing. It never calls a model and never changes the lists.
+
+On this page "FD" means your assistant, and a "BLOCKER" is a failure message
+that the job sends to your assistant.
 
 ## Private configuration
 
@@ -54,9 +68,9 @@ the same read-only connection settings. A missing, malformed, or stale value
 stops publication. The CLI receives one `--tag thread:<home_thread_id>`.
 The daemon still enforces the current destination and posting permissions.
 
-Set `operator_request_ref` to the existing operator dispatch or message that
-authorized these reminders. The job refuses missing or malformed values before
-publishing and sends that reference with `--note-type reminder`. After agreement,
+Set `operator_request_ref` to the message in which you asked for these
+reminders, written as `message:<id>`. The job refuses a missing value or any
+other form before publishing and sends that reference with `--note-type reminder`. After agreement,
 the verified current seat can run `assistant publish --proactive
 --publish-kind prose --response-state final` or `tell assistant`. The daemon also
 checks the current binding at publication. If no valid current local seat can

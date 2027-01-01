@@ -13,7 +13,7 @@ unchanged. Gemini is launched only when explicitly selected.
 
 For a local daemon, `gemini_bin` in the local machine entry can select an absolute
 executable; otherwise `gemini` resolves through the daemon PATH. The daemon also
-accepts `--gemini-bin`. Use the catalog's Gemini choice in New Chat, a daemon
+accepts `--gemini-bin`. Use the catalog's Gemini choice in **New chat**, a daemon
 Gemini tuple request, or an explicit CLI request:
 
 ```sh
@@ -35,7 +35,7 @@ keep their previous advertised provider set. Add a Gemini provider row containin
 that policy. The shipped public policy includes this optional provider row.
 Catalog entries alone do not launch a process or choose a new default provider.
 
-To hide a provider from this installation's advertised New Chat choices, set an
+To hide a provider from this installation's advertised **New chat** choices, set an
 empty list in `services/_shared/spawn_defaults.local.json`:
 
 ```json
@@ -48,7 +48,7 @@ models are rejected. To advertise only Gemini, use
 `"available_models": {"claude": [], "codex": []}`. Hiding every configured
 provider is rejected. Restart the daemon after changing local policy.
 
-Web New Chat offers only advertised providers and uses the first advertised
+On Web, **New chat** offers only advertised providers and uses the first advertised
 choice when a saved provider or default model is hidden. Full model definitions
 remain available for existing sessions, explicit launches, aliases and handoffs;
 visibility is not an access restriction. CLI `agent-orch models` returns both

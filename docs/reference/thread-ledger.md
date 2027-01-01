@@ -22,7 +22,9 @@ With automatic handover on, the front desk must
 [open it in one command](#hand-a-home-message-to-its-threads-lead) with its
 lead and, if lanes are open, its lane or `--home-lane null` when none fits.
 An opening without a lead is then refused with `thread_open_lead_required`.
-The first command is for handover off, the second for handover on.
+The first command is for handover off, and for the operator in both modes.
+The second is for the front desk with handover on. Only the front desk may
+give `--lead` or `--home-lane`. Anyone else is refused with `thread_open_desk_only`.
 
 ```sh
 agent-orch thread-ledger thread open --title "Review reminders" --request-id reminders-1 --json
@@ -49,7 +51,8 @@ agent-orch thread-ledger thread reopen <thread-id>
 agent-orch thread-ledger thread finish <thread-id>
 ```
 
-With automatic handover on, `reopen` also needs `--lead HOST:AGENT`. Without it the
+With automatic handover on, the front desk must also give `--lead HOST:AGENT`
+to `reopen`. Without it the
 command is refused with `thread_reopen_lead_required`.
 
 The operator and the currently bound front desk can read and change threads.
@@ -63,7 +66,8 @@ them and the audit excludes them from `never_tagged`.
 With legacy commands, park an open thread, finish an open or parked thread,
 or reopen a parked thread. Only the currently bound desk can reopen a
 finished thread. Parking a finished thread returns `thread_transition_invalid`.
-Titles take one nonblank line. You can rename an ordinary thread in any state. Repeating
+Titles take one nonblank line. You can rename an ordinary thread in any state,
+except one that was merged into another thread. That rename is refused with `thread_merged`. Repeating
 the current state or title adds no event. The registry uses `v2_threads` for
 identity and `v2_thread_events` for history. The latest state change and the
 latest title are read independently by event sequence. Events from newer
@@ -129,7 +133,9 @@ its original authority, including a recorded continuation.
 
 On a fresh installation with the default [Home routing setting](#hand-a-home-message-to-its-threads-lead),
 the first registered Web or mobile session protects Home. An upgrade preserves existing protection.
-`tools/enroll_home.py` requires routing to be `on`. When enrollment is available, the census stops it if a choice
+`tools/enroll_home.py` requires routing to be `on`. It also refuses while
+`thread.legacy.cutoff`, `assistant.home.protection` or `thread.first_reply_enforcement`
+has a saved value other than `on`. When enrollment is available, the census stops it if a choice
 needs review. Asset permissions stay unchanged.
 
 For manual review, run the read-only `thread_ledger.assistant.home.census`
@@ -164,8 +170,9 @@ Turning protection off before an accepted effect removes the prepared binding
 and its reviewed empty opening if it still has only the recorded opening event.
 After an admitted effect, the same setting switches to `paused`.
 Fresh home admissions stop and original receipts and authorized settlements
-remain valid. `assistant.home.shared_history` independently controls the
-shared history representation. Turning it off restores the previous view
+remain valid. `assistant.home.shared_history` controls the shared history
+representation on its own. It can be turned on only while protection is `on` or
+`paused`. With protection `off` the change is refused with `assistant_home_unavailable`. Turning it off restores the previous view
 using the same assistant-stream position.
 
 An accepted home question reply can recover by its original USER receipt after
@@ -322,6 +329,8 @@ list` with `source_kind: "thread"`. There is one entry for each source:
 | Message from the main chat | It returns to the desk's pending replies. | It is answered. |
 | Idea a planner was to answer | The first answer | The desk has answered. |
 | Words the operator gave for a new agent, when the change failed | The words | The desk closes it. |
+| Question the review said to ask the operator | The question to ask | The desk closes it. |
+| Written reply of the operator on the card that asked to close the thread | The reply | The desk closes it. |
 
 `assistant owed list` has the original IDs of each entry in
 `source_ids` and the commands that settle it in `command`, one on each line.
@@ -342,7 +351,8 @@ and returns `wait_code`, `retry_at` and `task_id`:
 | `thread_report_pending` | The operator has unsent comments or choices, or a submission is on its way. |
 | `thread_review_busy` | A review is being saved. |
 | `thread_replacement_pending` | The thread is changing its agent. |
-| `thread_kept_open`, `thread_show_first` | The operator asked for it. A confirmed Delete is stronger. |
+| `thread_kept_open` | The thread is marked to stay open, by the operator or by the desk's own hold. A confirmed Delete is stronger. |
+| `thread_show_first` | The operator wants to see the result first. A confirmed Delete is stronger. |
 
 The last word counts. Only what was asked for after it can finish the thread.
 Such a word is a new message of the operator in the thread or in the chat of the
@@ -430,9 +440,13 @@ words still leaves it unproven. Part of a merged input has no such protection.
 An input without such a record, a changed assignment, another sender or an
 uncertain turn leaves all of them open for desk review. A tell ID in the
 text is not a record.
-A Chat send without proof keeps its thread open until its proof deadline of
-30 minutes, also after the lead was replaced or its seat closed. It then owes
-no answer. If the transcript holds an input with the send's own stamp that
+A Chat send without proof counts as an unanswered message of its thread until
+its proof deadline of 30 minutes, also after the lead was replaced or its seat
+closed. It then owes no answer. A finish waits only 30 seconds for such a send.
+After that the thread is finished and the message passes to the desk. While
+the desk's own question about an ended discussion is open, its finish is
+refused with `thread_revision_conflict` until the send is proven or the 30
+minutes are over. If the transcript holds an input with the send's own stamp that
 could not be proved, the thread stays open and nothing is filed or linked.
 Proof that arrives later makes the message wait again until a
 final answers it. A finished thread stays finished, also with such a message.
@@ -440,9 +454,11 @@ Finishing released its lead, so the desk settles that message with a manifest.
 A Retry after an attempt that ended as not landed and has no USER
 of its own is answered automatically only with unique proof: exactly one
 input in the transcript carries its stamp. Otherwise it stays open for the desk.
-Known limit: a private service reminder for one exact lead generation, such as
-the title or lane reminder, that arrives inside a turn leaves that turn's
-message open for the desk.
+A private service reminder for one exact lead generation, such as the title,
+lane or status reminder, that arrives inside a turn does not keep that turn's
+message open when its own delivery is proven. Without that proof, as with a
+repeated or pasted copy or a reminder for an earlier generation, that turn's
+message stays open for the desk.
 A retry alias carries the original send's assignment. The daemon can only
 verify the binding from authenticated ingress onward.
 
@@ -547,7 +563,7 @@ proved is not filed, and `audit` counts it. The
 [three fixed sentences](#fixed-last-lines) are not filed where the chat hides
 them. The operator's timeline adds these turns to its stored entries
 with the same key, limit and full text. The database marks a run for good
-in the transaction that hides it or gives it a protected role
+in the transaction that hides it or gives it a role
 (`v2_run_marks`), so nothing of it is read again, also when it is shown again
 or another run takes its name. The one exception is the agent of a new thread
 from the main chat. It starts hidden and is shown with its first message, so
@@ -833,7 +849,7 @@ Do not rekey the request, clear a pending draft or delete lock files.
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.
-They require the `thread` tag kind. `thread.evolution.writes` is retired
+The `thread` tag kind is always on. `thread.evolution.writes` is retired
 at `off`: it reads as `off` marked retired and refuses `on` with
 `thread_setting_retired`. New private starts and lead relaunches are
 refused with `thread_evolution_disabled`. Existing private threads stay
@@ -881,9 +897,11 @@ readable. The steps below describe the remaining code.
 
 Request `show` with `include_context: true` for filing, question references
 and the current revision. Use `file` with `thread_id`, `expected_filing`
-(the last filing sequence, initially zero), `home_lane`, optional
-`linked_lanes` and `goal`. The home lane supplies the color. A null home
-clears filing. An operator override prevents later automatic changes.
+(the last filing sequence, initially zero) and `home_lane`. The home lane
+supplies the color. `linked_lanes` and `goal` are refused with
+`thread_evolution_disabled`. The operator cannot file with `file`. The desk
+or a lead cannot refile a thread that carries an earlier operator override:
+the request is refused with `thread_filing_locked`.
 
 The current desk or the exact current active lead may assign, move or clear
 the home lane of an open ordinary thread. Read the current filing first:
@@ -980,7 +998,9 @@ hidden or private lead leads without a Chat. Repeat the command once the seat
 is visible. When the desk replaces a lead, the new lead's Chat takes over in
 the same step. The former Chat keeps the messages it received before that:
 they are filed on the thread, stay in its history and hold it open until they
-are answered. An operator's Plus Chat keeps its registration.
+are answered. An operator's Plus Chat keeps its registration on
+`thread lead set`. It gives way only when the desk reopens the thread with a
+new lead. The thread stays the operator's.
 
 An assignment by the operator registers nothing. In that case, to open an
 existing visible Chat from an ordinary thread on request, the current desk
@@ -999,19 +1019,22 @@ to this thread. Restoring the same lead excludes sends from the gap, even
 if processing was delayed. Retrying the registration keeps the original
 receipt position. Previously filed history stays readable.
 
-A question tag can reference an existing `input_id`, `prior_question_id`
-and `change_id` on the same thread through its `context` object.
+A question tag can reference an existing `input_id` on the same thread
+through its `context` object. `input_id` is required. `prior_question_id` and
+`change_id` are optional.
 For a private question, use the input key from the attempt delivered to
 the asking lead. The original operator can see the native input reference
 on the corresponding question in `direct.show`. The survivor includes
 linked question history until the merge is undone.
 
 The current desk can record
-an operator decision on a previously filed ordinary thread through
-`thread.finish`, `thread.park` or `thread.reopen`. Supply the original
-`thread_id`, a fresh `expected_revision`, a stable `request_id`, a
-nonempty `reason` and `ruling_message_id`. For a park include `due_at`
-in UTC. Use the input ID of a composite operator message or a trusted
+an operator decision on an ordinary thread through `thread.park` or
+`thread.reopen`. Supply the original `thread_id`, a fresh
+`expected_revision`, a stable `request_id`, a nonempty `reason` and
+`ruling_message_id`. For a park include `due_at` in UTC. `thread.finish`
+takes the same fields, but only `thread_id` is required: see
+[Finish a thread](#finish-a-thread). A ruling that the desk names on a
+finish must still be a real operator message. Use the input ID of a composite operator message or a trusted
 landed operator send filed to an open ordinary thread of the same home.
 For finish or park, the original operator message admitted directly to
 that exact thread also qualifies when its retained admission proof is available.
@@ -1028,9 +1051,13 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
 Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
 `thread reopen` with the same flags and [`--lead`](#reopen-with-a-lead) to reopen.
 
-This path refuses protected and private destinations, pending replies and
-active questions. Parking also refuses a thread without a home lane.
-Finishing and reopening need none. It does not modify promises. Reconcile the
+Parking and reopening refuse protected and private destinations, pending
+replies and active questions. Parking also refuses a thread without a home
+lane. Reopening needs none. A finish refuses protected and private
+destinations and needs no home lane. It does not refuse pending replies or
+active questions: they pass to the desk, as
+[Finish a thread](#finish-a-thread) describes. Parking and reopening do not
+modify promises. Reconcile the
 returned `open_owed_ids` with the before and after records, including
 promises opened on publications. Finishing or parking releases the
 lead. Reopening restores the thread, without restoring that assignment.
@@ -1048,7 +1075,8 @@ that would lose its lead blocks cleanup.
   with another thread's ID and `state: "finished"`. Use a check date for
   other events. The maintenance pass reopens the same thread once.
   Rescheduling, reopening or retiring cancels the earlier return.
-- `finish` requires `evidence`. Use `retire` for work that has been
+- `finish` takes optional `evidence` and follows
+  [Finish a thread](#finish-a-thread). Use `retire` for work that has been
   dropped or superseded. Parking and finishing release the lead.
   Only the bound desk can use `reopen` on a finished thread. This restores
   the timeline without sending a message.
@@ -1058,11 +1086,15 @@ that would lose its lead blocks cleanup.
   compatible audiences can merge. Old links resolve through the survivor.
   Later posts stay there if the merge is undone.
 - For public V2 threads, the operator or the current desk can decide
-  Merge or Undo. Leads refer the decision to the desk. Run
+  Merge or Undo. While `thread.review.rolling` is `on`, only the operator
+  decides a Merge, or the desk with an approved ruling. Leads refer the
+  decision to the desk. Run
   `agent-orch thread-ledger thread undo-preview SOURCE SURVIVOR --json`
   to read both revisions and the complete `work_tags` array. The default
   keeps each pending request, question and report revision on its side
   of the split. To choose the other side, change only its `thread_id`.
+  Open work cannot go to a side that is finished after the Undo: the request
+  is refused with `thread_transition_invalid`.
   A linked review question and its open report must stay together.
   Send the entire array with `thread undo SOURCE SURVIVOR --work-tags JSON`,
   including `[]` for no open work. Both `thread undo` and `thread merge`
@@ -1164,7 +1196,9 @@ topic with no existing thread.
   Only a whole transcript keeps its voice duration. An optional private
   `fix_reason` records a separate clear action.
 - `continue` needs one `reference`: an earlier Home `message:ID` from the
-  same operator, or an existing ordinary `thread:ID`.
+  same operator, or an existing ordinary `thread:ID`. A referenced thread must be one
+  of the input's `about_thread_ids`. Otherwise the batch is refused with
+  `assistant_mark_thread_mismatch`.
 - `direct_action` needs a private `reason` on one nonblank line of at
   most 200 characters.
 - `no_action` takes no other fields.
@@ -1175,8 +1209,10 @@ the saved decision, even after the switch is turned off. The daemon's
 source pin is never part of the replay. A correction can change the
 decision of an unanswered member only. A tag-only correction keeps the
 decision. Removing `idea` from a saved Start is refused in every mode.
-Turning the switch off permanently retires pending Starts. An unanswered
-input can still change to another decision. Correcting it back to a Start
+Turning the switch off permanently retires pending Starts. While the
+switch is off, a correction that carries `home_decision` is refused with
+`assistant_classify_tags_invalid`. Once the switch is on again, an unanswered
+input can change to another decision. Correcting it back to a Start
 returns `home_discussion_retired`. Editing tags alone never reopens it.
 
 Each Start creates one durable duty. Acknowledge the reply set within 60
@@ -1201,7 +1237,11 @@ command again. That repeat uses the same key, so it takes over a planner
 that started late and never makes a second one. A desk that took over after
 the planner had started cannot use that key. The item then shows
 `blocked: "launch_lost"` and no command. Open a chat by hand and answer the
-message as usual. The same holds if the planner died. The command keeps
+message as usual. The same holds if the repeat finds that the planner of the
+first launch is gone. Known behaviour: if `failure` starts with `staging:` or
+`opening:` and the item has no command, the first turn did not reach the
+planner. The final stays refused until the Start is withdrawn, which needs a
+later message of the operator, or the switch is turned off. The command keeps
 the dispatch and revision only. It accepts no delivery flags.
 
 The new Chat starts without a home lane, and the daemon never guesses
@@ -1216,7 +1256,7 @@ reply set's usual `ack_command`. The launch command appears only after
 the acknowledgment. When the planner's first answer is verified, the item
 includes the exact `final_message`. Publish it once as the Start's final.
 The writer rejects any other text, a grouped final and a result. That final
-answers the Start. While Home is on, any later final or result that covers
+answers the Start. While the switch is on, any later final or result that covers
 it returns `home_discussion_completed`. A grouped attempt can be rejected
 earlier by the ordinary membership checks. A retry with the same request ID
 still replays the credited final.
@@ -1225,6 +1265,27 @@ An unclaimed Start, or one whose launch ended without a planner, includes
 its `command` only for the original owner of the reply pass or its
 host-transfer successor. A desk rebound after the pass sees the duty with `blocked: "owner_unavailable"` and no command. It cannot start the launch. Any current desk can repeat
 the command for an already claimed Start to read back or finish its proof.
+
+| Refusal | Meaning |
+| --- | --- |
+| `home_decision_required` | A listed Home input has no `home_decision`, or a correction adds one to an input saved without it. |
+| `home_decision_start_invalid` | A Start lacks the `idea` tag or carries an unknown field. |
+| `home_decision_selection_required` | A Start gives neither `"whole": true` nor `quotes`, or gives both. |
+| `home_decision_quote_invalid` | A quote is blank, is not found exactly once in the input, or is out of order. |
+| `home_decision_attachments_invalid` | `attachment_ids` is missing, repeats a key or names an image the input does not have. |
+| `home_decision_selection_empty` | The selection has no text and no image. |
+| `home_decision_reference_invalid` | The `continue` reference is not an earlier Home message of the same operator or an existing ordinary thread. |
+| `home_decision_invalid` | The decision has an unknown `kind` or fields that do not belong to its kind. |
+| `home_decision_source_unverified` | The original Home message could not be proven from its receipt. |
+| `home_decision_source_changed` | The Home message no longer matches what was saved with the decision. |
+| `home_discussion_unauthorized` | The caller is not the current bound desk. |
+| `home_discussion_not_pending` | No open Start exists for this dispatch, the message already has its final, or the switch is off. |
+| `home_discussion_start_required` | The saved decision is not a Start. |
+| `home_discussion_ack_required` | The reply set of the Start is not acknowledged yet. |
+| `home_discussion_open_required` | A final or result covers a Start whose Chat has not opened. |
+| `home_discussion_answer_required` | The final is not the exact `final_message`, is grouped or is a result. |
+| `home_discussion_delivery_unconfirmed` | The first turn of the planner is not proven delivered yet. |
+| `assistant_classify_revision_conflict` | `--expected-revision` is not the current revision. Read `pending-replies` again. |
 
 After acknowledgment, withdraw a Start only for a later operator
 cancellation or correction.
@@ -1446,6 +1507,14 @@ agent-orch thread-ledger thread lead set <thread-id> --stream <agent> \
 The key comes from the task and covers one loss and one run of one agent. The
 reference is the message in which that agent told the desk that it has read the
 thread. This form assigns nobody, and an ordinary assignment ends no task.
+Only the bound desk can use it. A repeat with the same values returns the
+same result.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_ready_invalid` | `--stream`, `--ready-for` or `--reference` is missing. |
+| `thread_ready_stale` | The key no longer fits: the task has ended, the agent is not the current lead, the lead does not qualify or the agent is stopped. Read `thread due` again. |
+| `thread_ready_reference_invalid` | The reference is not a message from that agent to the desk, or it is older than the assignment or the loss. |
 
 An agent that leads an open thread is not closed without force. The answer
 names the thread, which has to be finished or given to another agent first. A
@@ -1467,12 +1536,14 @@ lead-bound message that was refused before input also carries `delivery: "not_de
 in a surviving thread after a merge. Every other row omits the field.
 Other entry kinds keep their normal format.
 
-The latest `lead_set`, `lead_cleared`, `parked` or `finished` event determines
-the lead. A set or clear records one timeline entry and stores its seat and
+The latest `lead_set`, `lead_cleared`, `parked`, `finished` or `merged` event
+determines the lead. A scheduled deferral is the exception. It parks the
+thread and keeps its lead. A set or clear records one timeline entry and stores its seat and
 previous seat details in `v2_thread_lead_events` by event sequence.
 Repeating the same assignment or clearing an unled thread adds nothing.
-Parking and finishing end the assignment in the state change itself.
-Reopening leaves the thread unled. The next agent takes over from
+Parking, finishing and merging end the assignment in the state change itself.
+Reopening leaves the thread unled. After a scheduled deferral the same lead
+leads again when the thread reopens. The next agent takes over from
 the last one, which is recorded again first. A timeline leaves out that
 first record, so one change shows one line.
 
@@ -1485,13 +1556,13 @@ current assignment. Earlier messages stay with the generation that received them
 A different conversation or an unverified restart requires a fresh
 assignment. A seat can hold one thread even when that assignment no
 longer qualifies. To free it, replace or clear the lead, park the thread or
-finish it.
+finish it. A scheduled deferral does not free the seat.
 
 | Refusal | Meaning |
 | --- | --- |
 | `thread_ledger_unauthorized` | The caller lacks access to this operation or thread. |
-| `thread_transition_invalid` | A lead can be set only on an open thread. |
-| `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired or a prepared transfer target. |
+| `thread_transition_invalid` | A lead can be set only on an open thread or on one parked by a scheduled deferral. |
+| `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired, a prepared transfer target or the seat of another private direct thread. |
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
 | `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
@@ -1518,7 +1589,7 @@ agent-orch thread-ledger thread replace-dismiss <thread-id> --operation-id <oper
 
 Fields you leave out stay as the current agent has them. `--prompt` adds
 guidance for the new agent. From the lead it is marked as the notes of the old
-agent, which give no permissions. A request the operator enters in the app is
+agent, which give no permissions. A prompt that the operator gives is
 not part of the handoff. It is saved once as an ordinary message in the thread
 after the new agent has taken over. The change starts when the lead's current
 turn ends. Clients send `thread.replace.v1` with `thread_id`, `request_id`,
@@ -1529,9 +1600,14 @@ turn ends. Clients send `thread.replace.v1` with `thread_id`, `request_id`,
 with the same ID and fields.
 
 The reply contains `replacement` with its `operation_id`, `state`,
-`started_at`, `elapsed_ms`, `target` and any `error`. To follow the
+`started_at`, `elapsed_ms`, `target` and any `prompt` and `error`. To follow the
 progress, an operator's client reads the same `thread.show` again and the
 desk repeats its command with the same request ID.
+
+`replace-dismiss` hides the notice of a failed replacement. The operator or
+the bound desk gives it the operation ID from the reply to `thread replace`.
+`thread.show` then leaves that `replacement` out. It changes nothing while the
+replacement is in another state.
 
 The new agent first gets a handoff with the goal, the latest status and the
 latest messages. It holds only [what a lead reads](#what-a-lead-reads). Of
@@ -1560,9 +1636,11 @@ Then each goes once to the agent that leads. If that one has crashed they keep
 waiting. The Chat of the old agent takes no input during the change, and
 afterward the conversation continues in the thread.
 
-Only one replacement of a thread runs at a time. Lead changes, parking,
-finishing and merging are refused with `thread_replacement_pending` until it
-ends, also from a review. When both agents are gone it ends by itself as
+Only one replacement of a thread runs at a time. Lead changes, parking and
+merging are refused with `thread_replacement_pending` until it ends, and so
+is a finish from a review. `thread finish` is not refused. It
+[waits](#finish-a-thread) with `wait_code` `thread_replacement_pending`, and
+the service repeats it when the change has ended. When both agents are gone it ends by itself as
 `failed`, and the thread can be finished or given a new agent. The state is
 `recovery` only while an agent may still run that nobody can prove closed. Then
 the desk closes the one that must not lead, sets the lead with `thread lead
@@ -1586,7 +1664,17 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 | `thread_replacement_unverified` | Another run than the new agent tried to confirm. |
 | `thread_replacement_not_ready` | No start with this operation ID is recorded yet. Run `confirm` again. |
 | `thread_replacement_owner_unproven` | The move ended but no living lead can be proven. |
+| `thread_replacement_start_unconfirmed` | The start did not name the new agent in time. The state is `recovery`. |
+| `thread_replacement_close_unconfirmed` | The new agent could not be proven closed in time. The state is `recovery`. |
+| `thread_replacement_move_unconfirmed` | The handoff did not finish. The state is `recovery`. |
+| `thread_replacement_superseded` | Another living lead was set while the change ran. That lead has the thread. |
+| `thread_replacement_failed` | The change ended without a living new lead and no other error was recorded. |
+| `thread_finished` | The thread was finished while the change was still open. |
+| `thread_transition_invalid` | The thread is not open, or it was merged into another thread. |
+| `thread_public_append_request_conflict` | This request ID was already used with other fields. |
 | `thread_revision_conflict` | The thread has no lead, or `expected_lead` no longer leads it. |
+
+When the start of the new agent fails, `error` holds the code of that start.
 
 ### Hand a Home message to its thread's lead
 
@@ -1606,8 +1694,8 @@ When its ID appears in `marks_required`, include `about_thread_ids`
 (`[]` if none) and `answer` alongside the required tag. Keep any requested
 `home_decision` too. Omit `places` unless the input’s
 `classification_template` entry asks for `places`. In `observe`, the
-assistant’s mark records the choice. Only a direct reply to a line you
-selected can hand the reply to its lead.
+assistant’s mark records the choice. Only the operator’s direct reply to a
+line that shows exactly one thread can hand that reply to the thread’s lead.
 
 The following protocol applies to protected Home with routing already
 set to `on`. The desk chooses where each message belongs. The service
@@ -1633,19 +1721,21 @@ discussions in `candidates`. Titles and goals are data.
 ```
 
 - Use `[]` for a quick answer, a completed single step or to clarify an
-  ambiguous request before choosing a recipient.
+  ambiguous request before choosing a recipient. Leave `ongoing` out with
+  `[]`. Together they are refused with `home_places_invalid`.
 - Ideas, investigations and plain requests to do work need a discussion.
   Choose one or two distinct open discussions. At most one can be new. Home
   itself and earlier message IDs cannot serve as destinations.
 - Tags or other fields beside `places` and `ongoing` are refused with a
-  corrected template. A subject never decides where a message goes.
+  corrected template. Only `places` decides where a message goes.
 - When `lanes` are listed, name the lane that fits the subject with
   `{"new":"Prepare the trip","lane":"LANE_ID"}`. If none fits, use
   `{"new":"Prepare the trip","lane":null}`. Never choose an unrelated lane.
 - A new discussion starts the configured agent. For a named agent or model add
   it to the same step: `{"new":"Prepare the trip","agent":"provider/model/effort"}`.
-  `agent-orch models` lists what can start. Anything else is refused with
-  `home_agent_unavailable` before a thread opens.
+  `agent-orch models` lists what can start. An agent that is not listed is
+  refused with `home_agent_unavailable` before a thread opens. A value in
+  another form is refused with `home_places_invalid`.
 - Each recipient gets the **whole** message. Use two only when each can see
   everything in it. A private instruction names the recipient's discussion
   and asks for an answer without the agent's own record keeping. With two of
@@ -1701,7 +1791,9 @@ The other destination keeps its own work.
 
 **One way for a new thread.** While Home is protected and hand-over is on, a
 thread that the desk opens itself needs its lead in the same command. Without
-one it is refused with `thread_open_lead_required`. The thread, its lead and
+one it is refused with `thread_open_lead_required`. In every mode an opening
+with `--home-lane` needs `--lead` too. Only the desk can give `--lead` or
+`--home-lane`. Anyone else is refused with `thread_open_desk_only`. The thread, its lead and
 its lane start in one transaction. If a step fails, no thread exists.
 
 ```sh
@@ -1837,7 +1929,7 @@ The duty ends only as follows. Silence alone never returns it.
 | Desk's `assistant classify --correct-about` before an acknowledgement | Moves to the new thread's lead with a new copy, or returns to the desk with its reason for the same thread and `wrong_mark` for a changed link |
 | The same after an acknowledgement | Refused with `thread_duty_acknowledged` |
 | Another lead is set, or a handoff or host transfer | Moves with a new copy and keeps its acknowledgement |
-| The periodic check finds the kind, strict publication or `reply` mode off, the thread not open or no qualifying lead | Returned |
+| The periodic check finds strict publication or `reply` mode off, the saved link no longer naming the thread, the thread not open or no qualifying lead | Returned |
 | The route mode changes to `observe` | A direct reply's duty stays. Every other one is returned (`route_off`) |
 | The route mode changes to `off` | Returned (`route_off`) |
 
@@ -1896,9 +1988,10 @@ destination. Keep its exact `fixed_places` entry in the classification.
 The service sends it once through the Chat. The following mark rules
 describe the earlier protocol and observation.
 
-A reply to a Home line that shows exactly one thread gets its mark from the
-daemon as it lands, whether the lead or the desk wrote the line. In `observe`
-and `on` the lead then gets the duty under the same conditions as above.
+In `observe`, a reply to a Home line that shows exactly one thread gets its
+mark from the daemon as it lands, whether the lead or the desk wrote the line.
+The lead then gets the duty under the same conditions as above. In `on` the
+service sets no mark. The reply keeps its `fixed_places` entry instead.
 `pending-replies` shows the message under `delegated`. When a condition fails,
 for example without a qualifying lead, it stays under `marks` with its label
 and the desk answers. Leave the mark out to keep it. In `observe` a mark the
@@ -1962,9 +2055,11 @@ shows the first applicable reason.
 | `thread_unregistered` | The ID has a decision but no registered thread. |
 | `thread_not_open` | The thread is parked or finished. |
 | `no_lead` | No lead is assigned. |
+| `private_lead` | The thread is private. |
 | `lead_not_live` | The assigned seat or its recorded generation is inactive. |
 | `already_answered` | A final answer or result exists. An acknowledgement alone still permits a copy. |
 | `no_row` | No subscription row selected the lead. |
+| `unsupported_timing` | A subscription row defers or suppresses the copy. |
 | `observe_only` | The message qualified during observation. |
 
 An admission retains its original recipient, generation and notice ID in
@@ -2020,6 +2115,7 @@ After transport authentication, the first applicable refusal wins in this order.
 | `thread_lead_publish_off` | Lead posting is off. |
 | `thread_post_invalid` | The named field is missing, invalid or extra. |
 | `thread_unregistered`, `thread_not_open` | The thread is unknown in this chat, parked or finished. |
+| `thread_direct_unauthorized` | The thread is private. |
 | `thread_lead_unverified` | The verified seat and generation must be the current active lead. |
 | `thread_post_conflict` | The publication key already belongs to a different writer, generation, text or kind. |
 
@@ -2074,8 +2170,11 @@ is `lead`. For that duty, use `returned` if a return exists for the same pair
 and `held` otherwise. A timeline rebuild leaves these records intact.
 
 Read `held` in `thread show` when taking over a thread. It lists messages
-oldest first, even while a copy is queued. Acknowledge or answer within
-60 seconds of **receiving** the message. Use the current lead seat. An
+oldest first, even while a copy is queued. Answer at once. Aim to
+acknowledge or answer within 60 seconds of **receiving** the message.
+Nothing happens at 60 seconds. After five minutes of silence the service
+gives the message back to the desk. A message that was handed over with a
+mark has no such time limit. Use the current lead seat. An
 acknowledgement is optional. For a group, follow
 [Answer several inputs together](#answer-several-inputs-together).
 
@@ -2119,7 +2218,7 @@ reason, and its mark takes the place of the tag.
 4. The message's thread tag no longer matches (`retagged`).
 5. The thread is parked or finished (`thread_not_open`).
 6. The thread lacks a qualifying lead (`no_lead`). This does not apply while a new agent is taking over.
-7. The lead has been silent for 300 seconds since **landing** (`lead_silent`).
+7. The lead has been silent for 300 seconds since **landing** (`lead_silent`). This does not apply to a message that was handed over with a mark.
 
 Acknowledging removes the silence deadline. Changing the lead transfers
 the right to finish. A queued copy, failed copy or change in first-reply
@@ -2127,8 +2226,9 @@ enforcement does not by itself return a message. While the ledger is
 unavailable, held messages wait for recovery.
 
 A return is permanent. The daemon records it in `v2_thread_lead_returns`
-and queues one `thread_lead_return:<dispatch>` notice with the full text
-to the generation responsible for the route. The assistant's reply ends an
+and queues one `thread_lead_return:<dispatch>` notice to the generation
+responsible for the route. The notice names the thread, the message, the
+reason and the commands for the answer. The assistant's reply ends an
 undelivered notice. Read `returned` in `thread show` for unfinished returns.
 
 - With no acknowledgement, follow the notice's `pending-replies` command.
@@ -2145,9 +2245,10 @@ A host transfer carries held routes without delivering the input again.
 Closing the assistant's seat without transferring custody fails the route and ends
 any undelivered return. The lead can still use `thread post` if enabled.
 
-To reclaim an unfinished delegation, clear the lead, park the thread or
-change the live thread tags with `tag add` or `tag remove` so they no longer
-select only the original thread. Keep the change through the check and
+To reclaim an unfinished delegation, clear the lead or change the live
+thread tags with `tag add` or `tag remove` so they no longer select only
+the original thread. Parking can fail with `thread_pending_reply` while the
+lead holds the message. Keep the change through the check and
 wait for the return notice before answering. Delegated inputs are outside
 the pass and cannot be reclaimed with `assistant classify --correct`.
 
@@ -2163,7 +2264,8 @@ use the places they continue.
 
 The current lead and desk can use [send-design-link --thread](../../services/agent-orch/README.md#send-a-design-link)
 to post a verified Design preview directly in an open thread. The daemon files
-the publication to that exact thread.
+the publication to that exact thread. While Home is protected and routing is
+`on`, the desk is refused with `thread_lead_speaks` in a thread that has a lead.
 
 `general_question` stands alone for a knowledge question
 unrelated to existing work. It takes no ID. A question about work keeps
@@ -2199,7 +2301,9 @@ agent-orch thread-ledger tag remove --subject direct_message:<request-id> --stre
 ```
 
 The subject kinds are `operator_message`, `publication`, `direct_message`,
-`direct_reply`, `spec_completion`, `question`, `answer`, `ruling`, `tell` and `spec_change`.
+`direct_reply`, `spec_completion`, `question`, `answer`, `ruling`, `tell`,
+`spec_change`, `report`, `notice`, `delivery` and `request`. A seat other
+than the desk can name only `direct_message` and `direct_reply`.
 Use the
 publication key for a lane update and the lane event ID for a completion.
 Use the question ID for both a card and its answer, and the ruling request
@@ -2239,7 +2343,9 @@ agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.
 ```
 
 The update takes a nonempty JSON array on stdin, at most 16 KiB. Each change
-has a `kind` and the fields below. The command's `--help` shows a complete example. Text fields have at most 500 characters.
+has a `kind` and the fields below. The command's `--help` shows a complete example. Text fields are one line of at most 500 characters.
+They cannot be blank or hold line breaks or other control characters. A
+`check_id` has 1 to 128 letters, digits, `_`, `.`, `:` or `-`.
 The first save must contain an objective. Include only facts that changed.
 
 | Kind | Fields |
@@ -2249,7 +2355,8 @@ The first save must contain an objective. Include only facts that changed.
 | `decision` | `choice`, optional `reason`, optional `supersedes` point, `source` |
 | `idea` | `text`, optional `supersedes` point, `source` |
 | `filing` | `point`, `home`. See [Points](#points-and-where-they-were-filed). |
-| `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. An `outcome` with a `source` can carry `done: true`. |
+| `progress` | Either `result`, `next` and `owner` together, or `outcome` alone. Optional `source`. An `outcome` with a `source` can carry `done: true`. |
+| `mark` | `classification` of `query`, `decision` or `objective`, and `source`. See [Message coverage and reminders](#message-coverage-and-reminders). |
 
 A source has the exact `subject_kind`, `subject_stream` and `subject_id`
 of an occurrence in the thread's authorized timeline. The daemon resolves
@@ -2266,9 +2373,24 @@ transport-verified writer and generation. Retry an uncertain delivery with
 the exact key and original array. Reauthorization comes first. Reusing a key
 with a different writer, generation or array fails. With `done: true` the lead says
 that the discussion is over, which gives the desk its task for this thread. The
-receipt and the saved record do not show it. An unchanged save's
+`source` of that outcome must be the operator's newest message or card answer in
+the thread. With an older one the save is refused with `thread_revision_conflict`,
+and the error names the newest one as `latest_source`. The
+receipt and the saved record do not show `done`. An unchanged save's
 receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
 facts have contiguous thread-local sequences and one server save time.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_status_invalid` | The array, a change, a field or the key is malformed. |
+| `thread_status_objective_required` | The thread has no objective yet and the batch saves a fact without one. |
+| `thread_status_source_unavailable` | A source is not a visible occurrence of this thread. |
+| `thread_status_key_conflict` | The key was used before with another writer, generation or array. |
+| `thread_status_decision_invalid` | `supersedes` names no current point. |
+| `thread_status_mark_conflict` | A mark contradicts a fact saved from the same message. |
+| `thread_point_home_not_found` | The named spec or goal is not in the work index. |
+| `thread_point_drop_source_invalid` | The source of a drop is no visible operator message of this thread. |
+| `thread_point_unavailable` | A `home` or `filing` names something that is no point, or a point that was replaced. |
 
 The authenticated wire operations are `thread_ledger.thread.update` with
 `thread_id`, `key` and `changes`, and `thread_ledger.thread.status` with
@@ -2347,11 +2469,13 @@ never replaces a point or takes its number. A replaced point holds again while
 none of its successors has a visible message. After a merge the survivor's
 lead can cite only the survivor's own messages in a save.
 
-For the current lead and the desk, the first status page has `open_points`,
-which lists every point without a statement, and `filing_position`, which
+Once message coverage has started, the first status page for the current lead
+and the desk has `open_points`, which lists every point without a statement
+that has not been replaced, and `filing_position`, which
 moves with each saved point or statement. The thread revision does not move
-with them. Ideas appear only in point reads, because released clients refuse
-a status page with an unknown kind. A daemon that predates ideas shows one as
+with them. Ideas appear in `open_points` and in point reads. They never appear
+in `current` or `events`, because released clients refuse
+a status record with an unknown kind. A daemon that predates ideas shows one as
 an open check and keeps its number.
 
 Read points by their home or by their message:
@@ -2374,7 +2498,7 @@ thread and that the exact message is still visible to the reader, and
 omits the rest. The checks run again before the page is returned, and
 `next` follows from what is left. A point from several messages stays
 while one of them is visible. A drop whose message is gone shows a null
-`source`. Points of a merged thread keep their original thread and
+`source` inside its `home`. Points of a merged thread keep their original thread and
 number, and the survivor's lead can read them.
 
 ### The desk's review and the close check
@@ -2442,8 +2566,10 @@ any remaining filing. It does not reopen a completed filing.
 
 A missing delivery record
 for a current counted message stops a merge with `thread_ledger_source_unavailable`. A retired or untagged
-message is not current. An operator tell counts only while its delivery row
-exists, and retention deletes delivered rows beyond the newest 1000. With
+message is not current. Retention deletes delivered tell rows beyond the newest 1000. The service
+keeps the reservation time of a filed operator tell, so the tell still counts.
+An older tell that has lost both stops the merge, unless its admission position
+excludes it or an earlier mark or reminder in the same thread proves it. With
 coverage off nothing is refused.
 Stop rolling review before pausing a prerequisite. If you explicitly enabled
 the check or chose a trial, turn it off before turning coverage off.
@@ -2458,23 +2584,31 @@ the open tasks of threads that wait for the desk, whether or not reviews are
 on, and comes first in the text. Before rolling
 review is enabled, a thread is due when
 its next check has passed, or when it changed since the desk's last call and
-the operator left it for 3 hours while writing elsewhere. A thread without a
-review counts from its opening. The change is a new revision or filing
+the operator left it for 3 hours while writing elsewhere. A thread that the desk has never
+reviewed needs no change to be due. The 3 hours count from the operator's last
+message in the thread, or from its opening if there is none. The change is a new revision or filing
 position, so the desk's own call is none. Only proven operator messages count.
 Without proof that all admitted messages are filed, or when a source cannot be
-read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
+read, a thread is `unknown`. A kept-open thread is not due by silence
+or by its next check. It is still listed with the reason `unplaced` while its
+lead has answered and the thread has no lane or no objective. `missed` lists
 each message still pending after its one reminder reached the lead and that
 same lead finished a turn that began after the reminder.
 
 A thread with a lead but no lane or no objective is named by title and ID, in
 plain words, with the command that sets its lane. Its text comes right after
 the tasks, for the first five such threads and a count of the rest. The desk
-digest names this command and the same threads in `due_threads`. It copies
+digest carries `due_threads`: the command `agent-orch thread-ledger thread due`
+and the same lines for these threads. It copies
 nothing else from this read.
 
 Write the finish reason in plain words without internal IDs. The operator
-sees the wording directly. With `thread.close.notice` on, a desk finish with a reason
-records one `milestone` update on the home lane. It reads `Thread closed:` and
+sees the wording directly. With `thread.close.notice` on, a desk finish
+records one `milestone` update on the home lane. This includes a close that the
+operator approves on the desk's card. A finish without `--reason` uses the
+reason `Finished`. When the lead finishes its own thread with
+`--operator-source`, the phones get the notification and the lane gets no update.
+The update reads `Thread closed:` and
 the reason, cut at 280 characters, and carries the `thread_id`. Its source ID
 is `thread-finish:<thread ID>:<request ID>`, and a second update with that ID
 returns the first. The daemon then sends one notification with the thread
@@ -2521,7 +2655,8 @@ agent-orch thread-ledger thread due --json
 To require unchanged membership, pass the preview's `digest` as
 `--expected-review`. A mismatch in `open_ids` or `home_handoffs` refuses the
 transaction. The digest is optional for the bound desk and remains required
-for direct operator activation. Activation queues the existing opens once.
+for direct operator activation. Only the desk can read the preview. A missing or
+different digest is refused with `thread_review_preview_changed`. Activation queues the existing opens once.
 Compare the switch response's `reconciled` count with `open_count`, verify the
 setting and inspect the queue. An exact retry or restart keeps the queue.
 
@@ -2605,7 +2740,7 @@ Send a single explicit response using `thread_ledger.thread.review.answer`
 with `thread_id`, `revision`, stable `request_id`, `question_id`,
 `notification_id`, optional `selections` and optional `text`. Any words
 preserve the choice and go to the lead as feedback without granting any
-action. An unqualified `approve` applies only the exact proposed action.
+action. Without a reachable lead the feedback goes to the desk. An unqualified `approve` applies only the exact proposed action.
 `not_now` dismisses this suggestion until facts change, leaving it available
 for manual review with fresh IDs. `keep_open` protects this exchange from
 ordinary closure until a new operator message or ordinary card answer.
@@ -2693,8 +2828,8 @@ record preserves this distinction.
 With `thread.review.rolling` on, save progress with a decision or after
 processing an operator answer. Record the result, next action (including
 its date or dependency) and owner, or record the outcome when done.
-When the discussion itself is over, the lead adds `"done": true` and the
-`source` to that outcome. The desk then finishes the thread or lets the agent
+When the discussion itself is over, the lead adds `"done": true` and, as
+`source`, the operator's newest message to that outcome. The desk then finishes the thread or lets the agent
 go on. Work that is still running is no reason to wait with it.
 When the operator tells the lead to close the thread and itself, one request
 does both. The last answer is saved first, and what is still open passes to
@@ -2759,7 +2894,8 @@ sources keep their claim.
 
 ## Summaries of long messages
 
-The operator setting `message.summary.enabled` defaults to `off`. When it is
+The setting `message.summary.enabled` defaults to `off`. The operator or the
+front desk can change it and `message.summary.min_characters`. When it is
 on, an operator message of at least `message.summary.min_characters` (400)
 reaches its agent with a private request to summarize it. The request never
 shows in the operator's bubble, history or receipt. The front desk's own chat
@@ -2838,7 +2974,7 @@ with the last one seen.
 Both `thread_ledger.timeline` and `thread_ledger.assistant.home.history`
 return `has_more`. It is true only when an additional row matches the
 same access rules and filters beyond the page. A final nonempty page
-still carries `next_key`. Web shows “Load earlier” in Chat and Status
+still carries `next_key`. Web shows “Show earlier messages” in Chat and “More thread events” in Status
 only with positive evidence. If an older service omits the flag, Web
 may request one row after that exact key in the same scope. The probe
 must return a strictly older row in timeline order. It never advances
@@ -2851,7 +2987,7 @@ leaves an older page request in flight. A failed detail read or a background
 timeline timeout alone does not reopen a confirmed end. A revision can add
 older rows to a plain thread. If the refreshed page stops short of the old
 end, Web offers a retry. When a history read or probe leaves the boundary
-uncertain, shorter polls cannot restore it. Choose Retry to read from the
+uncertain, shorter polls cannot restore it. Choose “Try again” to read from the
 retained position. The archive stays open and keeps authorized rows when
 a continuation fails validation.
 A confirmed end removes any obsolete tail. A denial or change of scope
@@ -2884,7 +3020,9 @@ into `include_thread_origins: true` on `request_stream_events`. The optional
 sequence. A user input has `direction: "for"` and ordered distinct accessible
 ordinary `thread_ids`. The legacy `thread_id` scalar is present only for a
 genuine sole destination (legacy ordinary single origins may contain just that
-scalar). A publication with `direction: "from"` has one `thread_id`. Its
+scalar). An input that was handed over can also have `sent_thread_ids`, the
+listed threads that received it. A publication with `direction: "from"` has one
+`thread_id`. An answer that came back from a handover also has `handover: true`. Its
 authorized row can also include `title`, the current registry name of
 that same ordinary thread, and `color_key` from its filed home lane. Clients use the ID as the link. They can show
 the name and Open immediately, while a separate read checks the reply
@@ -2937,6 +3075,7 @@ Older servers can still send an unmarked publication.
 After classification, correction, publication or a relevant ledger change,
 the operator receives `assistant.thread_origins.changed` with `stream_id`.
 An explicit `refresh_only: true` preserves existing evidence during recheck.
+With `list_only: true` beside it, no message label changed.
 When it names a `publication_seq` already delivered with proof, a client can
 skip the compatibility refresh for that publication.
 A nonempty `affected_seqs` list scopes a withdrawal to those event sequences
@@ -2953,7 +3092,8 @@ Loss of access or a different reader retires the affected proof immediately.
 An ordinary lane inventory update can change the decoration without
 requiring another history request.
 The signal also follows a rename and a move to another home lane, but not a
-write that changes neither. Finishing, parking, reopening, a lane's color and
+write that changes neither. Opening, parking, reopening or finishing a thread,
+and removing its lead, send it with `refresh_only: true`. A lane's color and
 a new lead send none. Neither does a publication whose tags also file the
 message it answers, nor a closed seat whose unanswered messages lose their
 label.
@@ -2971,7 +3111,7 @@ To refresh labels without reading those windows again, use
 `rows` takes 1 to 500 different daemon sequences, and `request_id` at most 200
 printable characters. The rights and the proof of each row are those of the
 history page, and neither quoted text nor the scalar `thread_id` of an input is
-repeated. The answer never carries `duty`. Keep the one you hold from the
+repeated. `sent_thread_ids` and `handover` are repeated. The answer never carries `duty`. Keep the one you hold from the
 history page or from `message.duty`. After a reconnect take the duty from the
 history page again. A row that is missing has no label for this reader: no
 thread, not filed, merged away, not in this history or not accessible.
@@ -3206,11 +3346,13 @@ no successor copy.
 
 A proof-pending notice that passes the 30-minute settle deadline ends as
 `unproved_after_deadline` and is filed `undeliverable`, as is
-`tell_row_missing`. `cancelled` is reserved for deliberate supersession. The
+`tell_row_missing`. A notice that was superseded or folded into a digest is
+filed `superseded`. Any other terminal reason is filed `cancelled`. The
 `delivery_outcome` notice that reports an adverse terminal is not filed as a
 delivery of its own. `thread-ledger audit --outbox [--since <timestamp>]` lists
 terminal outbox rows, pending rows past the deadline and unconfirmed
-parent report notices in place of the coverage sections. See the
+parent report notices in place of the coverage sections. It shows at most the
+200 newest terminal rows and at most 200 overdue rows. See the
 [daemon README](../../services/chat-stream-v2/README.md#proof-pending-settlement).
 
 An attachment records the existing wake receipt and its held members. A
@@ -3247,6 +3389,8 @@ startup for a front desk successor when the input precedes the binding swap.
 
 The current front desk or operator can subscribe the primary desk to events
 from an exact work lane or from every lane with a qualifying bound lead.
+A lane that is not a current work lane, or a detail the kind does not allow,
+is refused with `thread_subscription_invalid`.
 
 ```sh
 agent-orch thread-ledger subscription set --all-led-lanes --kind tell --detail blocker --timing immediate
@@ -3255,10 +3399,13 @@ agent-orch thread-ledger subscription list
 agent-orch thread-ledger subscription remove --all-led-lanes --kind tell --detail blocker
 ```
 
-The event selectors are `spec_completion`, `lane_update`, `tell` and `failure`.
+The event selectors are `spec_completion`, `lane_update`, `tell`, `failure`
+and `notice`. The timings are `immediate`, `next_wake`, `record_only` and
+`dropped`.
 Use `--detail` for an exact detail. Lane updates include `lane_blocked`,
 `lane_unblocked`, `milestone` and `major_decision`. The tell selector covers
-blocker tells. A failure needs a proved lane. Heartbeat failures are seatless
+blocker tells. A failure needs a proved lane. Known behaviour: a `failure` row
+is stored and listed, but it queues no desk copy in this release. Heartbeat failures are seatless
 and retain their current route.
 
 Eligible tells to a bound lead file using the existing sender placement. A
@@ -3413,7 +3560,7 @@ agent-orch request "Need the gate slot for 1a2b3c4" [--blocked] [--lane <id> | -
 
 The daemon authenticates the sender and files one `request` entry with
 detail `blocked` or `none`. Placement follows the seat rules: the sender's
-work item, then its parent's place, then its own lane for a bound lead.
+work item, then its own lane for a bound lead, then its nearest parent's place.
 `--lane` or `--goal` overrides that. A goal places its lane when the goal
 observation names one. An unplaced request is filed with its reason. The
 request ID is the RPC request ID, so a transport replay files nothing new,
@@ -3454,8 +3601,10 @@ agent-orch thread-ledger rows remove --lane <id> --kind request --detail none
 The bound lead may manage its own lane's rows, and the desk and the
 operator may manage any lane's. A row has kind `request`, an exact detail
 and a timing of `immediate`, `next_wake`, `record_only` or `dropped`. The
-lane owner's `request:blocked` must stay `immediate`, and default rows
-cannot be removed.
+command also accepts `failure` with detail `report` and `lane_update` with
+detail `lane_blocked`. These two and the lane owner's `request:blocked` must
+stay `immediate`; another timing is refused with `thread_rows_floor`. Default
+rows cannot be removed.
 
 For one event and one subscriber, a matching user-set row replaces that
 subscriber's default rows, and the fastest matching user-set row wins.
@@ -3472,8 +3621,9 @@ requests out of the legacy lookup comparison.
 ## Desk heartbeat
 
 The [daemon installer](../../services/chat-stream-v2/deploy/desk-heartbeat.md#automatic-observation)
-schedules a check every five minutes. The observer checks the local desk’s
-transcript and pane only after verifying its binding. It never pastes text
+schedules a check every five minutes. In `on` or `passive` the observer checks
+the local desk’s transcript and pane after verifying its binding. In `off` it
+only pings the daemon. It never pastes text
 or sends email, even if you saved `on`. The operator or primary desk can
 inspect the last live ping and up to 20 recent receipts and change the
 persistent settings.
@@ -3510,8 +3660,10 @@ setting `passive` is refused with `heartbeat_timer_upgrade_required` unless a
 ping in the last 15 minutes came from a passive-capable timer. A daemon
 without passive support reads a stored `passive` as `off`.
 
-The ping reply carries `coverage` (`local`, `remote`, `unverified` or `none`)
-and `dispatch`, which is the oldest landed operator dispatch to the current desk
+The ping reply carries `coverage` (`local`, `remote`, `unverified` or `none`),
+`choice_wait`, which names an open choice that holds a queued operator message
+for the current desk, and `dispatch`. While `choice_wait` is set the timer does
+not paste. `dispatch` is the oldest landed operator dispatch to the current desk
 generation that has no publication yet and no assistant text or tool event
 from the desk since it landed. There is no age or row limit. Desk work after a
 dispatch removes it from the marker, so an older dispatch never hides a newer
@@ -3525,7 +3677,9 @@ sends one message in each case:
 - two consecutive due binding refusals;
 - two consecutive missed daemon pings (`daemon_unreachable`);
 - the same reported dispatch still unanswered 15 minutes after delivery while the
-  pane shows no running work (`dispatch_unanswered`).
+  pane shows no running work (`dispatch_unanswered`);
+- an open choice that has held a queued operator message for the local desk
+  for five minutes (`choice_wait`).
 
 Each email is keyed by its episode or dispatch and survives restarts. A
 healthy check or reply clears the episode. While the daemon is missing pings,
@@ -3537,8 +3691,8 @@ Only a unique live ping refreshes liveness. Rebuild uses
 `v2_heartbeat_runs` for delivery entries and `v2_heartbeat_failures` for
 failure entries. A confirmed paste files `delivery` with detail
 `immediate`. An uncertain paste uses `record_only`. Both point to the beat
-marker and use unknown placement for the seatless timer. Two consecutive
-definite refusals for a due beat open one `failure:heartbeat` keyed by the
+marker and use unknown placement for the seatless timer. Each email case
+above opens one `failure:heartbeat` keyed by the
 timer's failure ID. Mail results update that entry.
 
 After 15 minutes since the later of daemon boot and the last unique live
@@ -3588,7 +3742,7 @@ first replies on the primary assistant. Routing continues during a ledger outage
 `deferred_pending` count track work until healthy startup reconciles it.
 Corrections wait for recovery.
 
-The outbox advances up to 200 raw records per source per pass and checks up
+Filing advances up to 200 raw records per source per pass and checks up
 to 200 waiting replies and 200 waiting answers. An idle pass checks on the
 reader and skips the writer. Filing starts when the ledger first starts. It
 includes records stamped in or after that UTC second and resumes from stored
@@ -3684,7 +3838,9 @@ rollback. Filing can continue.
 
 ## Rollback
 
-Set `thread.first_reply_enforcement` to `off` first. New inputs outside a
+Set `thread.first_reply_enforcement` to `off` first. If the daemon refuses with
+`home_discussion_disable_first`, set `assistant.home.discussions` to `off` and
+repeat. New inputs outside a
 frozen pass use the previous reply behavior. Drain existing passes with
 `pending-replies`, verify zero deferred filings and preserve replayable
 receipts. Keep the receipt-aware reader through the replay window.
@@ -3709,20 +3865,30 @@ conversation has one box and one place for a pending recording. The Chat pane
 owns both and refuses a second box. The first message of a new thread uses the
 same box. An exact earlier source is read-only and has none.
 
-The words stay in the box until the message is accepted. A saved thread or a
+Send takes the words out of the box at once. The draft keeps them until the
+message is accepted. A saved thread or a
 first message is accepted once this device has stored it. An agent chat or a
-registered thread is accepted once its message row has taken the text. Then the
-box clears, unless it holds a newer edit. One draft gives up one message at a
-time, also after going back and reopening the conversation. Another Send in the
-meantime says "A message is already sending. Please wait." A second browser tab
+registered thread is accepted once its message row has taken the text. A
+message that is not accepted puts its words back in the box, in front of
+anything typed since, and the box says "Not sent" or the reason. Only a first
+message without pictures stays in the box until this device has stored it. One draft gives up its messages one after
+another, in the order of the taps, also after going back and reopening the
+conversation. A Send that cannot line up behind the earlier one, for example
+one with a picture, sends nothing and shows "Sending" until the earlier one is
+settled. A second browser tab
 shares the stored draft of a saved thread, and only one tab can claim a stored
-revision. Drafts of agent chats and registered threads live in the open page.
+revision. The draft of a registered thread is stored on this device as well. The draft
+of an agent chat lives in the open page. Only a message with a new picture or
+file that was sent from an agent chat is stored besides: if it did not arrive,
+a reload puts its words back in the box and names the files.
 
 A picture belongs to its draft from the moment it is picked or pasted. It stays
 there when the conversation is left, also while it is still being read or a
 Send with it did not go out. Pictures keep the order in which they were picked,
 at most five. They live in the open page, so a reload loses the ones that were
-not sent. Send waits until every picture is read. One that cannot be read, or
+not sent. If a Send with them was tried, the box names them afterwards, for
+example "<name> was not sent". While a picture is still being read, Send sends nothing and says "Wait for the
+images to finish loading before sending." Press Send again once it is read. One that cannot be read, or
 not within a minute, leaves the draft with a message; the words and the other
 pictures stay. A picture is not an edit of the words: one that is added while a
 message is on its way belongs to the next message. The same picture picked
@@ -3730,8 +3896,7 @@ twice counts as two. Once a message is stored on this device, its pictures are
 no longer in the draft, also when the conversation was left at that moment.
 
 If a saved thread is open in two boxes and one has no words of its own, its Send
-does not replace the words the other has stored. It shows them and says "Draft
-changed. Check your message and send again."
+does not replace the words the other has stored. It shows them and says "Not sent".
 
 An unsent draft belongs to the account that wrote it. The page asks the host for
 the account once its connection is open, after a reconnect and every 30 seconds.
@@ -3742,20 +3907,20 @@ answer goes to the first account that is named. If the account changes while
 the pictures of a message upload, no further picture is uploaded, the message is
 not sent and it stays in its draft. A reply to a line of the assistant chat does
 the same and leaves no failed row. A reply label to a thread is refused at once.
-An open thread or first message closes with its next reading, within about five
-seconds. A new name on an open connection can go unnoticed for up to 30 seconds.
+An open thread closes with its next reading, within about five seconds. A first
+message closes with the next reading of the list or its next edit. The list is
+read again after about five seconds, or after up to a minute in a tab that is
+told of list changes. A new name on an open connection can go unnoticed for up to 30 seconds.
 Until then the earlier words stay visible, and a message sent to an agent chat
 goes out under the new account. A host that names no account, for example one
 with several allowed logins, cannot tell them apart.
 
 Immediately before a message goes to a registered thread, a fresh contextual
 `thread.show` must name the original stream and generation as both chat and
-lead. Otherwise nothing is sent and the draft stays:
-
-| Reading | Message |
-| --- | --- |
-| Another agent, or no longer an open registered thread | The thread’s agent changed. |
-| No valid reading, or another account or connection | Couldn’t verify the thread’s agent. Your draft is saved. |
+lead. Otherwise nothing is sent, the words stay in the draft and the box says
+"Not sent". The message is the same for another agent, a thread that is no
+longer an open registered thread, a reading that is not valid, and another
+account or connection.
 
 A saved thread message that never left this device offers Retry and discard.
 Retry keeps its request ID. With an uncertain receipt neither is offered. The
@@ -3795,11 +3960,12 @@ its draft stay mounted while the panel is open. Status reads use
 ordinary thread ID. The current objective, checks, result and freshness are
 independent of the descending authored event page. The decisions filter and
 authored event log have independent exclusive `before` cursors; the ordinary
-timeline still uses its own `after_key`. Unknown freshness and denied optional
-reads have explicit display states. Neither opening the panel nor reading a
+timeline still uses its own `after_key`. A status read that fails or is
+denied shows "Status unavailable" with "Try again". Without a known save time
+the "Updated" line is left out. Neither opening the panel nor reading a
 source initiates a turn.
 
-In a registered Chat, linked Home questions and publications appear in time
+In a registered Chat, linked Home messages and publications appear in time
 order alongside the native messages. They are read only. The composer still
 sends to the registered chat. Only a fresh, authorized full timeline supplies
 these rows. The view identifies them by source stream, kind and ID, so two
@@ -3810,12 +3976,14 @@ Opening the view, returning to the foreground and reconnecting refresh the
 links. The open view also checks again five seconds after each refresh. It
 rechecks older loaded rows even when the thread revision stays the same.
 A correction removes the withdrawn rows and closes any picture they showed.
-A failed or denied read clears the linked history.
+A denied read or a lost connection clears the linked history. After a read
+that only failed, for example by a timeout, the rows stay until the next read,
+unless a change on the thread had put them in doubt.
 
 A saved objective, decision or check also reads as one line in the
 conversation, right after its source message: `Objective set`, `Decision`,
 `Superseded`, or for a check `Met` with a tick or `Open` with a ring, then the
-full saved text, and for a decision `P<sequence>`. Lines under one message run
+full saved text. Lines under one message run
 in sequence order. Opening a line shows the source message's full text; a
 preview row's line does not open. Lines come only from facts the client already
 holds (the current values and the status pages it has loaded). The conversation
