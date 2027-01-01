@@ -19,7 +19,7 @@ from store_assistant_binding import _seat_conn
 from store_lifecycle_authority import configured, effective
 
 
-NO_OTHER_AGENT = "Answer it yourself. Give this message to no other agent before the ruling on the refusal."
+NO_OTHER_AGENT = "Answer it yourself. The provider refused it, so give this message to no other agent."
 
 
 def enabled(conn):

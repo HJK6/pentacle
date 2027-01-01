@@ -600,7 +600,7 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
             continue
         if part["state"] == "queued":
             if any(p["reason"] == "planner_refused" for p in data["parts"]):
-                # The same message. Nobody else gets it before the ruling.
+                # The same message. Nobody else gets it after a refusal.
                 _stop(conn, stream, key, part, "planner_refused")
                 continue
             if delivery_expired:
