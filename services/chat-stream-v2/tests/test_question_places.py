@@ -14,9 +14,9 @@ from test_question_contract_d3 import _FakeSessions
 from test_work_lane_goals import adopt_with_goal, reconcile, scanner, write_goal, write_item
 from test_work_lane_updates import connect, daemon, rpc
 from test_work_lanes import run
-from work_lanes_projection import LANE_FRAME_CAP, build_frame, frame_for_reader
+from work_lanes_projection import LANE_FRAME_CAP, build_frame
 
-ASKED = {"count": 1, "first_question_id": "q-one", "operator": True, "shared": True}
+ASKED = {"count": 1, "first_question_id": "q-one"}
 LATER = {**ASKED, "count": 0, "first_question_id": None}
 
 
@@ -26,8 +26,8 @@ def lane(index, *specs, **fields):
             "_members": [{"spec_id": spec, "status": "in_progress", "title": "Item"} for spec in specs], **fields}
 
 
-def places(rows, questions, *, operator=True):
-    return frame_for_reader(build_frame(rows, {}, questions_by_spec=questions), operator=operator).get("question_places")
+def places(rows, questions):
+    return build_frame(rows, {}, questions_by_spec=questions)["question_places"]
 
 
 def test_goal_and_item_outside_every_preview(tmp_path):
@@ -77,39 +77,42 @@ def test_closed_lane_moved_item_and_unknown_goal():
 
 
 def test_a_closed_question_store_is_not_an_answer():
-    shown = frame_for_reader(build_frame([lane(1, SPEC)], {}, questions_by_spec=None), operator=True)
-    assert shown["question_places"] is None
+    assert places([lane(1, SPEC)], None) is None
     assert places([lane(1, SPEC)], {}) == {}
 
 
-def test_each_reader_learns_only_what_it_may_see(tmp_path):
+def test_every_reader_gets_the_place_of_every_question(tmp_path):
+    """A thread's question and one from a private chat are placed like any other, for people and agents alike."""
     async def body(env):
         row = await adopt_with_goal(env)
         write_goal(tmp_path, row["lane_id"])
-        for name in ("open", "thread", "private"):
+        names = {"span": {}, "thread": {"origin_thread_id": "thread-one"},
+                 "private": {"producer_stream_id": f"fixture:{DIRECT_SESSION_PREFIX}one"}}
+        for name in names:
             write_item(tmp_path, name)
         await reconcile(env.store, scanner(tmp_path))
         server = await daemon(env)
-        asked = {"spec_demo__open": ASKED, "spec_demo__thread": {**ASKED, "shared": False},
-                 "spec_demo__private": {**ASKED, "operator": False, "shared": False}}
+        async with questions(tmp_path) as (notify, _):
+            await ask(notify)
+            call = notify._db.call
 
-        async def read():
-            return asked
-        server.work_lanes.open_questions = read
-        operator, _ = await connect(server)
-        agent, snapshot = await connect(server, operator=False)
-        sent = {}
-        server._enqueue = lambda peer, kind, encoded: sent.setdefault(peer, []).append((kind, encoded))
-        await server.work_lanes.emit_if_changed()
-        both = {operator: {"spec_demo__open", "spec_demo__thread"}, agent: {"spec_demo__open"}}
-        for peer, expected in both.items():
-            pushed = [encoded for kind, encoded in sent[peer] if kind == "work_lanes.inventory"]
-            read_back = (await rpc(server, peer, "list_sessions"))["work_lanes"]
-            for frame in (json.loads(pushed[-1]), read_back):
-                assert set(frame["question_places"]) == expected
-                assert "_operator_places" not in frame
-        assert set(snapshot["snapshot"]["work_lanes"]["question_places"] if "snapshot" in snapshot
-                   else snapshot["work_lanes"]["question_places"]) == {"spec_demo__open"}
+            async def rows(method, *args, **kwargs):
+                found = await call(method, *args, **kwargs)
+                return [{**found[0], **change, "spec_id": f"spec_demo__{name}"} for name, change in names.items()
+                        ] if method == "list_agent_questions" else found
+            notify._db.call = rows
+            server.work_lanes.open_questions = notify.open_questions_by_spec
+            person, _ = await connect(server)
+            agent, hello = await connect(server, operator=False)
+            sent = {}
+            server._enqueue = lambda peer, kind, encoded: sent.setdefault(peer, []).append((kind, encoded))
+            await server.work_lanes.emit_if_changed()
+            frames = [hello.get("snapshot", hello)["work_lanes"]]
+            for peer in (person, agent):
+                frames.append(json.loads([encoded for kind, encoded in sent[peer] if kind == "work_lanes.inventory"][-1]))
+                frames.append((await rpc(server, peer, "list_sessions"))["work_lanes"])
+            for frame in frames:
+                assert set(frame["question_places"]) == {f"spec_demo__{name}" for name in names}
     run(body)
 
 
@@ -127,24 +130,6 @@ async def watched(root):
 
 
 @pytest.mark.asyncio
-async def test_audience_follows_the_asker(tmp_path):
-    async with questions(tmp_path) as (notify, _):
-        await ask(notify)
-        entry = (await notify.open_questions_by_spec())[SPEC]
-        assert entry["operator"] and entry["shared"]
-        call = notify._db.call
-
-        async def rows(method, *args, **kwargs):
-            found = await call(method, *args, **kwargs)
-            return [{**row, **change} for row in found] if method == "list_agent_questions" else found
-        notify._db.call = rows
-        for change, expected in (({"origin_thread_id": "thread-one"}, (True, False)),
-                                 ({"producer_stream_id": f"fixture:{DIRECT_SESSION_PREFIX}one"}, (False, False))):
-            entry = (await notify.open_questions_by_spec())[SPEC]
-            assert (entry["operator"], entry["shared"]) == expected
-
-
-@pytest.mark.asyncio
 async def test_every_change_of_a_question_is_told_once_committed(tmp_path):
     async with watched(tmp_path) as (notify, changed):
         db = notify._db
@@ -158,8 +143,9 @@ async def test_every_change_of_a_question_is_told_once_committed(tmp_path):
         assert await changed()
         await snooze(notify, until=None)
         assert await changed()
+        # Another agent takes the question over: its place stays.
         await db.call("transfer_open_questions_for_handoff", LEAD, LEAD, OTHER, OTHER)
-        assert await changed()
+        assert not await changed()
         await db.call("expire_open_questions_for_producer", OTHER)
         assert await changed()
         await ask(notify, "q-two")

@@ -55,7 +55,6 @@ if str(SERVICES_ROOT) not in sys.path:
 from _shared.report_review import ReviewError
 from _shared import secret_view as sv
 from secret_view_ask import SecretViewNotify
-from session_names import is_direct_stream
 from _shared.question_card import (
     CardFormatError, DESIGN_ID, QUESTION_SKIP_TEXT, SECRET_DECLINE_VALUE, check_report_at_ask, collect_blobs,
     option_extras, validate_question_card,
@@ -2724,19 +2723,13 @@ class Notify(SecretViewNotify):
             yield await self._db.call("wait_question_history", spec_id)
 
     async def open_questions_by_spec(self) -> dict[str, dict[str, Any]]:
-        """Keep every open item's key and count only questions that need an answer now.
-
-        `operator` and `shared` say who may learn that the item is asked about: a private chat's question
-        belongs to its one reader, a thread's to operators, any other to every lane reader."""
+        """Keep every open item's key and count only questions that need an answer now."""
         now = datetime.now(timezone.utc)
         out: dict[str, dict[str, Any]] = {}
         for question in await self._db.call("list_agent_questions", open_only=True):
             spec_id = question.get("spec_id")
             if spec_id:
-                entry = out.setdefault(spec_id, {"count": 0, "first_question_id": None, "operator": False, "shared": False})
-                if not is_direct_stream(question.get("producer_stream_id")):
-                    entry["operator"] = True
-                    entry["shared"] = entry["shared"] or not question.get("origin_thread_id")
+                entry = out.setdefault(spec_id, {"count": 0, "first_question_id": None})
                 until = question.get("snoozed_until")
                 if until is not None and datetime.fromisoformat(until) > now:
                     continue

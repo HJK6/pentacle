@@ -1119,7 +1119,7 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             # This connection's own triggers see every write to a question, whichever method makes it.
             self._questions_changed = False
             self._conn.create_function("note_question_change", 0, self._note_question_change)
-            for event in ("INSERT", "DELETE", "UPDATE OF state,snoozed_until,spec_id,producer_stream_id"):
+            for event in ("INSERT", "DELETE", "UPDATE OF state,snoozed_until,spec_id"):
                 self._conn.execute(
                     f"CREATE TEMP TRIGGER note_question_{event.split()[0].lower()} AFTER {event} "
                     "ON main.agent_questions BEGIN SELECT note_question_change(); END"

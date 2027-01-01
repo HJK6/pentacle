@@ -20,7 +20,6 @@ from `serve_forever()` so the ordering is enforceable, not aspirational.
 from __future__ import annotations
 
 from session_names import is_direct_stream
-from work_lanes_projection import frame_for_reader
 import store_host_transfer as host_transfer
 import qa_dispatch
 import desk_stamp
@@ -4305,10 +4304,6 @@ class Server:
     def _lane_updates_enabled(self, msg):
         return self.work_lanes is not None and msg.get("_client_websocket") in self.work_lanes.update_clients
 
-    async def _lanes_for_message(self, msg: dict[str, Any]) -> dict[str, Any]:
-        frame = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
-        return frame_for_reader(frame, operator=self._operator_authenticated(msg.get("_client_websocket")))
-
     def _work_lanes_capable_for_message(self, msg: dict[str, Any]) -> bool:
         """Lane data only for non-scoped, non-Dot clients that negotiated work_lanes_v1."""
         if self.work_lanes is None:
@@ -4530,10 +4525,8 @@ class Server:
                 project_visibility=True,
             ):
                 return None
-        if frame_type == "work_lanes.inventory":
-            if not self._client_work_lanes_v1.get(websocket, False):
-                return None
-            return frame_for_reader(payload, operator=self._operator_authenticated(websocket))
+        if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
+            return None
         if frame_type == "working.state" and self._uses_mobile_summary(websocket):
             return self._mobile_working_state(websocket, payload)
         return dict(payload)
@@ -5069,7 +5062,7 @@ class Server:
         if self._work_lanes_capable_for_message(msg):
             # The hello bootstrap carries the same projection as the push frame;
             # on a busy advisory reader the next frame is sent even if unchanged.
-            try: snapshot["work_lanes"] = await self._lanes_for_message(msg)
+            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_frame_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
@@ -5139,7 +5132,7 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            try: reply["work_lanes"] = await self._lanes_for_message(msg)
+            try: reply["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
