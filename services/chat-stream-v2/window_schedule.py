@@ -29,8 +29,10 @@ import question_guard
 import recurrence
 import review_runs as reviews
 import start_threads
+import thread_direct
 from cursor_admission import REFUSALS
 from message_envelopes import build_notice_body
+from session_names import is_direct_stream
 from sessions import VerbError
 from store_routing import _insert_outbound_notice_conn
 from store_specs import effective_assignment, normalize_spec_ids
@@ -99,6 +101,34 @@ def _public_schedule_run_result(result: dict[str, Any]) -> dict[str, Any]:
 
 def _row(value: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(value) if value is not None else None
+
+
+def _private_chat(row) -> str | None:
+    """The private chat whose agent made this schedule or rule, if any. An occurrence names its rule's maker."""
+    return next((row[key] for key in ("owner_stream_id", "created_by_stream_id")
+                 if key in row.keys() and is_direct_stream(row[key])), None)
+
+
+def _private_person(conn: sqlite3.Connection, row) -> str | None:
+    """None: not private. Otherwise the person who has the chat, "" when nobody is known."""
+    chat = _private_chat(row)
+    return chat and (thread_direct.audience(conn, thread_direct.membership(conn, chat)) or "")
+
+
+def _private_refused(conn: sqlite3.Connection, row, msg: dict[str, Any]) -> bool:
+    """What an agent was told to do later is as private as its chat: for that agent and for the chat's person."""
+    chat = _private_chat(row)
+    if chat is None:
+        return False
+    auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+    if auth.get("token_verified") is True:
+        return auth.get("stream_id") != chat
+    return not thread_direct.native_access(conn, chat, auth, allow_lead=False)
+
+
+def _for_reader(frame: dict[str, Any], person: str | None) -> dict[str, Any]:
+    """`Server.broadcast` sends a frame with `_reader` to that person alone."""
+    return frame if person is None else {**frame, "_reader": person}
 
 
 def _recovery_template_digest(row: dict[str, Any]) -> str:
@@ -401,8 +431,8 @@ class WindowSchedule:
         projected["prompt_preview"] = self._prompt_preview(base64.b64decode(row.get("prompt_b64") or "").decode("utf-8"))
         return projected
 
-    async def schedule_inventory(self) -> list[dict[str, Any]]:
-        """Return the complete schedule snapshot for an authenticated UI."""
+    async def schedule_inventory(self, reader: str | None = None) -> list[dict[str, Any]]:
+        """Return the complete schedule snapshot for the person signed in. Another person's private ones are left out."""
         if self.schema_health != "ok":
             return []
 
@@ -412,7 +442,7 @@ class WindowSchedule:
                 "FROM v2_schedules s LEFT JOIN v2_schedule_dispatches d "
                 "ON d.schedule_id=s.schedule_id AND d.generation=s.generation "
                 "ORDER BY s.fires_at_utc,s.schedule_id"
-            ).fetchall()]
+            ).fetchall() if _private_person(conn, row) in (None, reader)]
 
         rows = await self.store.submit(op)
         projected = await asyncio.gather(*(self._schedule_transport_row(row) for row in rows))
@@ -432,24 +462,26 @@ class WindowSchedule:
         if self.broadcast is None:
             return
 
-        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            return _row(conn.execute(
+        def op(conn: sqlite3.Connection) -> tuple[dict[str, Any] | None, str | None]:
+            row = _row(conn.execute(
                 "SELECT s.*,d.child_stream_id "
                 "FROM v2_schedules s LEFT JOIN v2_schedule_dispatches d "
                 "ON d.schedule_id=s.schedule_id AND d.generation=s.generation "
                 "WHERE s.schedule_id=?",
                 (schedule_id,),
             ).fetchone())
+            return row, row and _private_person(conn, row)
 
         try:
-            row = await self._schedule_transport_row(await self.store.submit(op))
+            row, person = await self.store.submit(op)
+            row = await self._schedule_transport_row(row)
             if row is None:
                 return
-            await self.broadcast({
+            await self.broadcast(_for_reader({
                 "type": "schedule.lifecycle",
                 "event": event,
                 "schedule": row,
-            })
+            }, person))
         except Exception:  # a committed mutation must not become a false RPC failure
             log.exception(
                 "schedule lifecycle broadcast failed schedule_id=%s event=%s",
@@ -647,7 +679,7 @@ class WindowSchedule:
         else:
             target_id = str(stored.get("target_id") or "")
             target = await self._schedule_target(target_id)
-            visible = self._schedule_visible(target, kind, actor)
+            visible = not await self._schedule_hidden(msg, target, kind, actor)
         if not visible:
             raise VerbError("not_found", "receipt not found")
         phase_result = _decode(stored.get("result_json"), {})
@@ -1078,6 +1110,10 @@ class WindowSchedule:
             raise VerbError("not_found", "schedule not found")
         return row
 
+    async def _schedule_hidden(self, msg: dict[str, Any], row: dict[str, Any], kind: str, actor: str) -> bool:
+        return not self._schedule_visible(row, kind, actor) or _private_chat(row) is not None and (
+            await self.store.read_feature(lambda conn: _private_refused(conn, row, msg)))
+
     @staticmethod
     def _schedule_visible(row: dict[str, Any], kind: str, actor: str) -> bool:
         return (
@@ -1099,7 +1135,7 @@ class WindowSchedule:
             return [dict(row) for row in conn.execute(
                 "SELECT * FROM v2_schedules ORDER BY fires_at_utc,schedule_id"
             ).fetchall()]
-        rows = await self.store.submit(op)
+        rows = await self.store.submit(lambda conn: [row for row in op(conn) if not _private_refused(conn, row, msg)])
         return {"type": "schedule.list.ok", "schedules": [
             _project_schedule(row) for row in rows if self._schedule_visible(row, kind, actor)
         ]}
@@ -1107,7 +1143,7 @@ class WindowSchedule:
     async def schedule_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
         row = await self._schedule_target(str(msg.get("schedule_id") or ""))
-        if not self._schedule_visible(row, kind, actor):
+        if await self._schedule_hidden(msg, row, kind, actor):
             raise VerbError("not_found", "schedule not found")
         include_prompt = kind == "operator" or row.get("owner_stream_id") == actor or row.get("owner_service_actor") == actor
         schedule = _project_schedule(row, include_prompt=include_prompt)
@@ -1120,7 +1156,7 @@ class WindowSchedule:
 
     async def _authorize_schedule_mutation(self, msg: dict[str, Any], row: dict[str, Any]) -> tuple[str, str]:
         kind, actor, _ = await self._actor(msg)
-        if not self._schedule_visible(row, kind, actor):
+        if await self._schedule_hidden(msg, row, kind, actor):
             raise VerbError("not_found", "schedule not found")
         if row.get("owner_stream_id") and kind == "seat" and row.get("owner_stream_id") != actor:
             raise VerbError("not_found", "schedule not found")
@@ -1940,6 +1976,9 @@ class WindowSchedule:
             try:
                 if kind != "operator" and not (kind == "seat" and self._bound_primary_fd_tx(conn, msg, actor)):
                     raise VerbError("not_authorized", "current primary desk or operator required")
+                rule = conn.execute("SELECT created_by_stream_id FROM v2_recurring_schedules WHERE recurring_id=?", (rid,)).fetchone()
+                if rule is not None and _private_refused(conn, rule, msg):
+                    raise VerbError("not_found", "recurring schedule not found")
                 if mutation:
                     digest = _payload_sha(msg)
                     prior = reviews.replay(conn, actor, request, digest)
@@ -1982,15 +2021,15 @@ class WindowSchedule:
     def _review_row(self, conn, row):
         return reviews.public(conn, row) if self.reviews_ready else row
 
-    async def recurring_inventory(self) -> list[dict[str, Any]]:
-        """Every rule, projected for the authenticated operator snapshot."""
+    async def recurring_inventory(self, reader: str | None = None) -> list[dict[str, Any]]:
+        """Every rule, projected for the person signed in. Another person's private ones are left out."""
         if self.schema_health != "ok":
             return []
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             return [self._review_row(conn, dict(row)) for row in conn.execute(
                 _RECURRING_SELECT + "ORDER BY r.created_at,r.recurring_id"
-            ).fetchall()]
+            ).fetchall() if _private_person(conn, row) in (None, reader)]
 
         return [_project_recurring(row) or {} for row in await self.store.submit(op)]
 
@@ -2061,7 +2100,7 @@ class WindowSchedule:
             row = _row(conn.execute(
                 _RECURRING_SELECT + "WHERE r.recurring_id=?", (str(msg.get("recurring_id") or ""),),
             ).fetchone())
-            fd = self._bound_primary_fd_tx(conn, msg, actor) if row is not None else None
+            fd = self._bound_primary_fd_tx(conn, msg, actor) if row is not None and not _private_chat(row) else None
             if fd is None:
                 raise
             return row, fd
@@ -2074,7 +2113,8 @@ class WindowSchedule:
         ).fetchone())
         if row is None or (kind == "seat" and row.get("created_by_stream_id") != actor
                            and (not retirement or not row.get("created_by_stream_id")
-                                or row["created_by_stream_id"] not in self._retirement_creators_tx(conn, msg, actor))):
+                                or row["created_by_stream_id"] not in self._retirement_creators_tx(conn, msg, actor))
+                           ) or _private_refused(conn, row, msg):
             raise VerbError("not_found", "recurring schedule not found")
         saved_routing = routing_schedule.template(row)
         if (kind == "service" and saved_routing is not None
@@ -2107,10 +2147,12 @@ class WindowSchedule:
             row = row or await self._recurring_row(recurring_id)
             if row is None:
                 return
-            await self.broadcast({
+            person = (await self.store.read_feature(lambda conn: _private_person(conn, row))
+                      if _private_chat(row) else None)
+            await self.broadcast(_for_reader({
                 "type": "schedule.lifecycle", "event": event,
                 "recurring": _project_recurring(row),
-            })
+            }, person))
         except Exception:  # a committed mutation must not become a false RPC failure
             log.exception("recurring lifecycle broadcast failed recurring_id=%s event=%s", recurring_id, event)
 
@@ -2432,7 +2474,7 @@ class WindowSchedule:
                 every = kind != "seat" or self._bound_primary_fd_tx(conn, msg, actor) is not None
                 rows = conn.execute(_RECURRING_SELECT + "ORDER BY r.created_at,r.recurring_id").fetchall()
                 return [_project_recurring(self._review_row(conn, dict(row))) or {} for row in rows
-                        if every or row["created_by_stream_id"] in creators]
+                        if (every or row["created_by_stream_id"] in creators) and not _private_refused(conn, row, msg)]
             finally:
                 conn.rollback()
         async with self.store.front_desk_fence():

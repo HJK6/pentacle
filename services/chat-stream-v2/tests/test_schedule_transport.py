@@ -30,7 +30,7 @@ class Inventory:
         self.schema_health = "ok"
         self.calls = 0
 
-    async def schedule_inventory(self) -> list[dict[str, Any]]:
+    async def schedule_inventory(self, _reader=None) -> list[dict[str, Any]]:
         self.calls += 1
         return [{
             "schedule_id": "sched-visible",

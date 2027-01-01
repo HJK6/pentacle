@@ -2561,7 +2561,7 @@ class Server:
                 websocket in self._client_status_log_v1,
                 bool(self._client_assistant_input_results_v1.get(websocket, False)),
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
-                # A private chat's question, its mark on an item and its report are for its own person only.
+                # A private chat's question, its mark on an item, its report and its schedule are for its own person only.
                 reader_view(frame, self._lane_reader(websocket)) if frame_type == "work_lanes.inventory"
                 else ("_reader" in frame or frame_type == "notification"
                       and "_thread_direct_audience" in (frame.get("notification") or {}))
@@ -5064,10 +5064,11 @@ class Server:
             and self._operator_authenticated(websocket)
             and self.window_schedule is not None
         ):
-            snapshot["schedules"] = await self.window_schedule.schedule_inventory()
+            reader = self._lane_reader(websocket)
+            snapshot["schedules"] = await self.window_schedule.schedule_inventory(reader)
             recurring_inventory = getattr(self.window_schedule, "recurring_inventory", None)
             if recurring_inventory is not None:
-                snapshot["recurring"] = await recurring_inventory()
+                snapshot["recurring"] = await recurring_inventory(reader)
         if "limits.update" not in exclude_event_types:
             snapshot["limits"] = self.limits.snapshot() if self.limits else [
                 {"id": "claude", "label": "Claude", "pct": None, "resets_at_iso": None, "resets_text": None, "upstream_reported_at": None, "probed_at": None},
