@@ -12,11 +12,14 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 Stable versions, newest first, and the dated section each one cut (the manifest
 stays authoritative; see [releasing](docs/releasing.md)):
 
+- 3.1.1: 2027-01-01
 - 3.1.0: 2026-12-31
 - 3.0.0: 2026-12-28
 - 2.0.0: 2026-12-25
 
 ## Unreleased
+
+## 2027-01-01
 
 ### Chats and threads
 
