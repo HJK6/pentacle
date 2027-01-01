@@ -201,7 +201,7 @@ def judged(row, key):
     return saved.get("discussion_only") and saved["input"] == key
 
 
-def decision(conn, identity, key, reason):
+def decision(conn, identity, key, reason, *, dated=False):
     """Keep the judgment when a staffing request shares or replaces the same task."""
     from thread_staffing import DONE, _causes, _drop, open_task
 
@@ -217,7 +217,7 @@ def decision(conn, identity, key, reason):
     owed = [row[0] for row in conn.execute("""SELECT p.owed_id FROM v2_promise_threads p
         JOIN v2_assistant_owed o USING(owed_id) WHERE p.thread_id=? AND o.state='open'""", (identity,))
         if row[0] in named]
-    saved = dict(input=key, reason=reason, owed=owed, at=tags.timestamp(), discussion_only=True)
+    saved = dict(input=key, reason=reason, owed=owed, at=tags.timestamp(), discussion_only=True, dated=dated)
     conn.execute("UPDATE v2_thread_review_jobs SET judgment=?,early_input=NULL WHERE thread_id=?",
                  (json.dumps(saved), identity))
     _drop(conn, task, DONE, kind="reviewed", input=key, reason=reason)

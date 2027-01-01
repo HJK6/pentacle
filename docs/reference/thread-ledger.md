@@ -1460,8 +1460,9 @@ message or verified card answer. If there is none, count from opening
 or reopening. Lead replies and work updates never move the deadline.
 After an upgrade, the desk reconsiders pre-upgrade decisions once.
 A decision to keep the thread open stands until the exchange changes,
-for six hours or until the `--next-check` of the desk's record, whichever is
-later. Then the assistant is asked again. A new operator input supersedes
+for six hours or until the `--next-check` named with it or after it,
+whichever is later. Then the assistant is asked again. A date from before the
+decision only stays as a reminder. A new operator input supersedes
 an older assessment even at the same timestamp.
 A timer cannot close a thread.
 
@@ -2831,8 +2832,9 @@ record preserves this distinction.
 With `thread.review.rolling` on, save progress with a decision or after
 processing an operator answer. Record the result, next action (including
 its date or dependency) and owner, or record the outcome when done.
-A decision whose source is no operator input, such as the lead's own answer,
-is covered by any progress saved after it.
+A decision whose source is no operator input, such as the lead's own answer
+or a card answer another agent passed on, is covered by any progress saved
+after it.
 When the discussion itself is over, the lead adds `"done": true` and, as
 `source`, the operator's newest message to that outcome. The desk then finishes the thread or lets the agent
 go on. Work that is still running is no reason to wait with it.
