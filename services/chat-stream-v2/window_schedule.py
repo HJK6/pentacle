@@ -1782,7 +1782,9 @@ class WindowSchedule:
         # alert: the seat that has the creator's name today may be another one.
         origin = {"original_target": creator or RECURRING_OWNER, "original_generation":
                   _decode(created[0], {}).get("owner_session_generation") if created else None}
-        name = self._prompt_preview(str(rule["name"])) if rule else str(recurring_id or schedule_id)
+        # The front desk gets this once that seat is closed. The name of a private chat's rule is not for it.
+        name = (self._prompt_preview(str(rule["name"])) if rule and not is_direct_stream(creator)
+                else str(recurring_id or schedule_id))
         notice = f"schedule-failed:{schedule_id}"
         code = schedule["last_error_code"]
         # A Cursor refusal reads as its sentence; the code stays on the schedule row.

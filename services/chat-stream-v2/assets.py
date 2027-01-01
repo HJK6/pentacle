@@ -444,6 +444,8 @@ class Assets:
             prior = await self._call("submit_replay", msg=dict(msg, stream_id=target["stream_id"],
                                                                asset_id=_asset_id(msg)))
             if prior:
+                if await self._private_refused({"stream_id": target["stream_id"]}, msg["_auth_context"]):
+                    raise AssetNotFound(_asset_id(msg))
                 if prior.get("origin_thread_id"):
                     record = await self._require_record(msg, replay=True)
                     if not self.same_publication(record, prior):
@@ -631,6 +633,7 @@ class Assets:
             fields.update(origin_thread_id=origin, author_generation=generation)
         elif fields["content_type"] == "report":
             await thread_assets.require_legacy_writer(getattr(self.notify, "thread_ledger", None))
+        await self._keep_private_rows_apart(fields, auth)
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg, home_report)
@@ -965,7 +968,8 @@ class Assets:
         if key is None:
             return False
         return (self._record_in_session(record, key)
-                or not is_direct_stream(record["stream_id"]) and _nullable_text(record.get("spec_id")) in set(self._session_spec_ids(key)))
+                or _nullable_text(record.get("spec_id")) in set(self._session_spec_ids(key))
+                and not await self._private_refused(record, {"token_verified": True, "stream_id": asker}))
 
     # -- helpers -----------------------------------------------------------
 
@@ -985,6 +989,16 @@ class Assets:
                 return thread_direct.membership(conn, caller) == thread_direct.membership(conn, owner) is not None
             return thread_direct.native_access(conn, owner, auth, allow_lead=False)
         return not await store.read_feature(allowed)
+
+    async def _keep_private_rows_apart(self, fields: dict, auth: dict) -> None:
+        """The store writes a same item and asset ID into the row that is there. A private chat shares none with others."""
+        if not fields["asset_id"] or not fields["spec_id"]:
+            return
+        for row in await self._call("find_assets_by_id", asset_id=fields["asset_id"]):
+            if row.get("spec_id") == fields["spec_id"] and row["stream_id"] != fields["stream_id"] and (
+                    await self._private_refused(row, auth) if is_direct_stream(row["stream_id"])
+                    else is_direct_stream(fields["stream_id"])):
+                raise InvalidAsset("this asset_id is already used on the item, choose another one")
 
     async def _for_reader(self, record: dict, frame: dict) -> dict:
         """The notice of a private chat's report names its person. `Server.broadcast` sends it to nobody else."""

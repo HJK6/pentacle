@@ -914,6 +914,11 @@ class Notify(SecretViewNotify):
             client_record.pop("question", None)
             return client_record
         question = await self._agent_question_for_notification(record)
+        from thread_direct import audience, membership, reserved_name
+        if question is not None and reserved_name(producer := _nullable_text(question.get("producer_stream_id"))):
+            # Also for a card that is withheld below: its title and words stay in the record.
+            client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
+                lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
         if question is not None and _unservable_secret(question):
             # A stored secret card that no longer passes the checker is not served at all: without its
             # card a client would draw a plain question, with a text box, voice and Later.
@@ -924,10 +929,6 @@ class Notify(SecretViewNotify):
             client_record["question"] = self._question_client_payload(question)
             # The bound assistant is hidden; its cards belong to the composite chat.
             producer = _nullable_text(question.get("producer_stream_id"))
-            from thread_direct import audience, membership, reserved_name
-            if reserved_name(producer):
-                client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
-                    lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
             origin = question.get("origin_thread_id")
             home = False
             if origin and self.thread_ledger and self.thread_ledger.protected_home:

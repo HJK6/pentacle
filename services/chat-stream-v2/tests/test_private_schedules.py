@@ -114,3 +114,23 @@ def test_nobody_else_lists_reads_or_changes_them(tmp_path):
                 assert done["type"] == "schedule.cancel.ok", done
                 assert (await ana.rpc("schedule.recurring.delete", recurring_id=rule))["type"] == "schedule.recurring.delete.ok"
     run(body)
+
+
+def test_a_failed_run_does_not_name_it_to_the_front_desk(tmp_path):
+    """The notice goes to the front desk as soon as the chat's own agent is closed."""
+    async def body(env):
+        async with schedules(env, tmp_path) as p:
+            rules = {stream: (await made(p, stream))[1] for stream in (PRIVATE, OPEN)}
+
+            def fail(conn):
+                with conn:
+                    for stream, rule in rules.items():
+                        row = dict(conn.execute("SELECT * FROM v2_schedules WHERE owner_stream_id=?", (stream,)).fetchone())
+                        conn.execute("UPDATE v2_recurring_schedules SET last_schedule_id=? WHERE recurring_id=?", (row["schedule_id"], rule))
+                        p.surface._alert_failed_occurrence_tx(conn, {**row, "state": "failed", "last_error_code": "x",
+                                                                     "owner_service_actor": "recurring", "created_by_stream_id": stream})
+                    return dict(conn.execute("SELECT recipient_stream_id,body FROM v2_outbound_notices").fetchall())
+            told = await env.store.submit(fail)
+            assert ORDER[OPEN] in told[OPEN]
+            assert ORDER[PRIVATE] not in told[PRIVATE] and rules[PRIVATE] in told[PRIVATE]
+    run(body)

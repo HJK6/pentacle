@@ -2525,7 +2525,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool, bool, str | bool | None], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool, bool, str | bool | None, Any], list[Any],
         ] = {}
         origin_credentials = None
         if frame_type in ORIGIN_FRAMES or _thread_summary(frame_type, frame):
@@ -2566,6 +2566,9 @@ class Server:
                 else ("_reader" in frame or frame_type == "notification"
                       and "_thread_direct_audience" in (frame.get("notification") or {}))
                 and self._lane_reader(websocket),
+                # A restricted connection never shares a copy. `_frame_for_client` decides for it alone.
+                websocket if websocket in self._client_dot_connections or websocket in self._client_scoped_connections
+                or websocket in self._contact_proof_clients else None,
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():

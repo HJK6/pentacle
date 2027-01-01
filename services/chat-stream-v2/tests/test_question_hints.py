@@ -260,3 +260,46 @@ def test_a_private_question_is_sent_to_its_person_alone(tmp_path, order):
                     assert not [f for f in text if "_thread_direct_audience" in f]
                 assert got == {"Ana": {"q-ana", "q-all"}, "Ben": {"q-all"}, "agent": {"q-all"}}
     run(body)
+
+
+@pytest.mark.parametrize("first", ["agent", "restricted"])
+@pytest.mark.parametrize("kind", ["dot", "scoped"])
+def test_a_restricted_connection_never_shares_a_copy(tmp_path, kind, first):
+    """Its hello can look like that of an ordinary agent. Each gets what it may see, whoever was there first."""
+    from test_work_lane_updates import LocalPeer
+
+    async def body(env):
+        async with service(env, tmp_path, [("q-all", "mixed", "open")]) as p:
+            server, peers, sent = p.server, {"agent": LocalPeer(), "restricted": LocalPeer()}, []
+            restricted = peers["restricted"]
+            if kind == "dot":
+                server._client_dot_connections.add(restricted)
+                server._client_authenticated_streams[restricted] = "fixture:v2-dot"
+            else:
+                server._client_scoped_connections.add(restricted)
+                server._connection_trust[restricted] = operator_auth.ConnectionTrust(
+                    "v2", "scoped", "pentacle-mobile", operator_trusted=True, scope={"stream": "fixture:v2-one"})
+            server._clients = dict.fromkeys(sorted(peers.values(), key=lambda peer: peer is not peers[first]))
+            server._enqueue = lambda peer, kind, encoded: sent.append((peer, kind))
+            await server.broadcast({"type": "session.died", "stream_id": "fixture:v2-agent"})
+            await server.broadcast({"type": "host.status", "host": "fixture"})
+            assert {peer for peer, _ in sent} == {peers["agent"]} and len(sent) == 2
+    run(body)
+
+
+def test_a_withheld_private_card_leaves_no_words_for_others(tmp_path, monkeypatch):
+    import notify as notify_module
+
+    async def body(env):
+        async with service(env, tmp_path, [("q-ana", "private", "private")]) as p:
+            p.notify.thread_ledger = SimpleNamespace(write=env.store.read_feature, protected_home=False)
+            p.notify._broadcast = p.server.broadcast
+            monkeypatch.setattr(notify_module, "_unservable_secret", lambda question: True)
+            question = await p.notify._db.call("get_agent_question", "q-ana")
+            async with reading(p, "Ana") as ana, reading(p, "Ben") as ben, reading(p, "agent") as agent:
+                await p.notify._broadcast_notification_by_id(question["notification_id"])
+                for socket, count in ((ana[0], 1), (ben[0], 0), (agent[0], 0)):
+                    await pushed(socket)
+                    frames = [json.loads(f) if isinstance(f, (str, bytes)) else f for f in socket.received]
+                    assert len([f for f in frames if f.get("type") == "notification"]) == count
+    run(body)

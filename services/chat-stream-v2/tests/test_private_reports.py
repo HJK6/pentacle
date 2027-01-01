@@ -95,3 +95,51 @@ def test_nobody_else_opens_lists_or_changes_it(tmp_path):
                                             "_auth_context": {"stream_id": PRIVATE, "token_verified": True}})
                 assert own["type"] == "asset.get.ok", own
     run(body)
+
+
+@pytest.mark.parametrize("first,then", [(PRIVATE, OPEN), (OPEN, PRIVATE)])
+def test_a_private_chat_shares_no_row_with_another_agent(tmp_path, first, then):
+    """The same item and the same ID would otherwise put one report into the row of the other."""
+    async def body(env):
+        async with reports(env, tmp_path) as p:
+            await publish(p, first, spec_id="spec_demo__roof")
+            with pytest.raises(AssertionError, match="already used on the item"):
+                await publish(p, then, spec_id="spec_demo__roof")
+            row, = await p.assets._call("find_assets_by_id", asset_id="note")
+            assert (row["stream_id"], row["title"], row["revision"]) == (first, TITLE[first], 1)
+            await publish(p, first, spec_id="spec_demo__roof")
+            await publish(p, then, spec_id="spec_demo__roof", asset_id="other")
+    run(body)
+
+
+def test_the_chats_next_agent_keeps_its_reports(tmp_path):
+    from session_names import DIRECT_SESSION_PREFIX
+
+    after = f"fixture:{DIRECT_SESSION_PREFIX}ana-next"
+
+    async def body(env):
+        async with reports(env, tmp_path) as p:
+            await publish(p, PRIVATE, spec_id="spec_demo__roof")
+            await env.store.submit(lambda conn: conn.execute("""INSERT INTO v2_thread_direct_attempts(turn_id,stream_id,send_key)
+                SELECT turn_id,?,'next' FROM v2_thread_direct_turns""", (after,)) and conn.commit())
+            p.assets._session_spec_ids = lambda _seat: ["spec_demo__roof"]
+            row = await p.assets.report_row(PRIVATE, "note")
+            assert await p.assets.report_may_read(after, row) and not await p.assets.report_may_read("fixture:v2-agent", row)
+            await publish(p, after, spec_id="spec_demo__roof", title="The birthday", body=BODY[PRIVATE])
+    TITLE.setdefault(after, TITLE[PRIVATE]), BODY.setdefault(after, BODY[PRIVATE])
+    run(body)
+
+
+def test_a_stored_receipt_is_for_her_alone(tmp_path, monkeypatch):
+    async def body(env):
+        async with reports(env, tmp_path) as p:
+            await publish(p, PRIVATE)
+            call = p.assets._call
+
+            async def stored(method, **fields):
+                return {"result": {"submit_id": "one", "revision": 1}} if method == "submit_replay" else await call(method, **fields)
+            monkeypatch.setattr(p.assets, "_call", stored)
+            async with reading(p, "Ana") as (ana, _), reading(p, "Ben") as (ben, _):
+                got = [await socket.rpc("asset.review.submit", stream_id=PRIVATE, asset_id="note", submit_id="one") for socket in (ana, ben)]
+                assert got[0]["type"] == "asset.review.submit.ok" and got[1].get("error_code") == "asset_not_found"
+    run(body)
