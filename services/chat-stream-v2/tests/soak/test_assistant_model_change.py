@@ -230,7 +230,7 @@ def test_the_assistant_changes_its_own_model_when_it_is_asked(desk):
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL], ids=["stopped", "killed"])
 def test_a_service_that_ends_during_the_change_leaves_one_assistant(desk, sig):
     old = desk.seat()
-    ask(desk, "find a trail")
+    earlier = ask(desk, "find a trail")
     until(lambda: desk.got(old, "find a trail"))
     desk.cell.set_mode("hold_ready")
     change = desk.start_model(SECOND)
@@ -244,8 +244,8 @@ def test_a_service_that_ends_during_the_change_leaves_one_assistant(desk, sig):
     until(lambda: len([s for s in desk.seats() if s[1] == "open"]) == 1, 240)
     only = next(s[0] for s in desk.seats() if s[1] == "open")
     assert desk.seat() == only
-    until(lambda: desk.got(only, "and a map"), 120)
-    for text in ("find a trail", "and a map"):
+    for text, message in (("find a trail", earlier), ("and a map", later)):
+        wait_for_dispatch(desk, only, text, message["optimistic_id"])
         desk.answer(only, text, "Answer to " + text)
     assert len(desk.cell.sql("SELECT 1 FROM v2_assistant_composite_publications WHERE reply_to_message_id=?",
                              (later["optimistic_id"],))) == 1
@@ -257,7 +257,7 @@ def test_a_service_that_ends_during_the_change_leaves_one_assistant(desk, sig):
 def wait_for_dispatch(desk, name, text, message):
     # The provider can read input before it becomes eligible for classification.
     until(lambda: desk.got(name, text) and desk.cell.sql(
-        "SELECT 1 FROM v2_assistant_composite_routes WHERE input_identity=? AND delivery_state='landed'", (message,)))
+        "SELECT 1 FROM v2_assistant_composite_routes WHERE input_identity=? AND delivery_state='landed'", (message,)), 120)
 
 
 def reboot(desk):
