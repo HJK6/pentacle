@@ -144,3 +144,16 @@ def test_unknown_arguments_never_echo(tmp_path):
     for name in ("MARKERVALUE", "MISTYPEDVALUE", "AGENT_ORCH_MISTYPEDVALUE"):
         result = invoke(tmp_path, "--file", path, name)
         assert (result.returncode, result.stdout, result.stderr) == (0, "1 entry with an unknown name\n", "")
+
+
+def test_video_and_retention_settings_are_known(tmp_path):
+    path = tmp_path / "daemon.env"
+    path.write_text(f"PENTACLE_OPERATOR_VIDEOS=1\nPENTACLE_RETENTION_BATCH={MARK}\n")
+    names = ["PENTACLE_OPERATOR_VIDEOS", "PENTACLE_OPERATOR_VIDEO_RECEIVERS",
+             *("PENTACLE_CHAT_VIDEO_" + name for name in (
+                 "MAX_BYTES", "FREE_FLOOR_BYTES", "NOTICE_BYTES", "PREPARE_SECONDS", "FFMPEG", "FFPROBE")),
+             *("PENTACLE_RETENTION_" + name for name in (
+                 "INTERVAL_S", "FIRST_DELAY_S", "BATCH", "MAX_ROWS", "TAIL_KEEP", "VACUUM_MIN_BYTES"))]
+    result = invoke(tmp_path, "--file", path, *names)
+    given = {"PENTACLE_OPERATOR_VIDEOS", "PENTACLE_RETENTION_BATCH"}
+    assert result.stdout == "".join(f"{name}\t{'set' if name in given else 'not set'}\n" for name in sorted(names))
