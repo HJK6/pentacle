@@ -40,7 +40,7 @@ request alone does not establish the effective configuration.
 
 The release owner records the reviewed PR head SHA, the hosted run's matching
 head SHA, and the actual checkout SHA/tree. `Public checks` runs on pull requests
-and pushes to `main`. Its four isolated partitions must all succeed, including
+and pushes to `main`. Its six jobs must all succeed, including
 their required steps and source-integrity guards. The final `checks` aggregate
 fails unless every expected partition succeeds; a green label from an unrelated
 head or incomplete run is insufficient. Retain the per-job summaries and review
@@ -97,7 +97,7 @@ mapping receipts.
 ### Failed checks and evidence reuse
 
 Treat a failed, missing, skipped or cancelled required partition as incomplete
-admission; the fail-closed aggregate must succeed with all four partitions.
+admission; the fail-closed aggregate must succeed with all six jobs.
 Inspect the first failed predicate and distinguish a product regression from a
 test harness or cleanup failure before changing code or retrying. Preserve the
 failed run and its input identities. A test-oracle failure proves neither a

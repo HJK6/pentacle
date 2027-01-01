@@ -421,8 +421,8 @@ Each enrolled host has a private mode-0700 directory containing its mode-0600
   the returned UUID is pinned and before the minimal subscription turn. Email is
   checked in memory and omitted from readbacks. If both expectations are supplied,
   both must match.
-- `browser_helper`, with the installed shared `account_browser.py` path and its
-  SHA256, and a configured `claude_usage_command` using the existing usage adapter.
+- `browser_helper`, with the path of a browser helper you install yourself and its
+  SHA256 (this release includes none), and a configured `claude_usage_command` using the existing usage adapter.
   Existing secure browser/profile and Keychain setup remains host-owned.
 
 For a bound Claude observation, the host passes its original freshness timestamp
@@ -691,11 +691,10 @@ its revision and emits the existing alert before the usual enrollment path.
 Ordinary usage observations never clear `auth_unhealthy`, and neither this path
 nor enrollment clears `identity_conflict` or a disabled generation.
 
-The shared `recover-codex`/`recover-claude --account ALIAS` wrappers submit bound
-requests to this same daemon path. They do not run another login loop. Managed
-`credwatch` uses an explicit provider/account/generation matrix and a fixed
-host-watcher principal with a private token file. Its mode is
-`CREDWATCH_MANAGED_ACCOUNTS=1`; `CREDWATCH_MANAGED_CELLS` supplies that matrix.
+This release ships no recovery wrapper and no credential watcher. Repair an
+account with `agent-orch account probe` and `agent-orch account relogin` as shown
+above. A watcher you run yourself uses a fixed host-watcher principal with a
+private token file.
 The policy's `watchers` maps `host:account-watcher` to `host` and `token_file`.
 Only that authenticated host watcher can submit trusted observations/failures;
 ordinary workers may report only their own launch cell. Pending requests keep

@@ -129,7 +129,9 @@ Five lines always show, on Web and phone and whatever is set for system rows:
 the plan notice, `Cursor turn failed` or the refusal below, `Cursor turn
 interrupted`, `Cursor chat identity mismatch` and `Cursor seat exited`.
 
-The phone shows turn times when **Show turn duration** is on. Web shows none.
+The phone shows turn times when **Show turn duration** is on. Web shows a turn
+time such as `Worked for 13s`. When Cursor gives no duration, Web shows no line
+for the end of the turn.
 
 A turn ends with its answer and a turn time (`Worked for 13s`, or `Turn
 finished` when Cursor gives no duration), or with one of the last four lines. An
