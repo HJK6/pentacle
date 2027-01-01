@@ -256,13 +256,22 @@ def project(conn, ledger, items, auth, *, include_recap=False):
 
 
 def _intent(raw):
-    if not isinstance(raw, dict) or not isinstance(raw.get("kind"), str) or raw["kind"] not in KINDS:
-        raise ValueError(INVALID)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{INVALID}: Supply one review object with kind and reason.")
+    if "kind" not in raw:
+        raise ValueError(f"{INVALID}: The review is missing kind.")
     kind = raw["kind"]
+    if not isinstance(kind, str) or kind not in KINDS:
+        raise ValueError(f"{INVALID}: Choose a review kind from {', '.join(sorted(KINDS))}.")
     required = {"kind", "reason"} | KINDS[kind]
     allowed = required | {"defer": {"return_event"}, "finish": {"ruling_message_id"}}.get(kind, set())
-    if not required <= set(raw) <= allowed:
-        raise ValueError(INVALID)
+    problems = []
+    if missing := required - raw.keys():
+        problems.append(f"The {kind} review is missing {', '.join(sorted(missing))}.")
+    if extra := raw.keys() - allowed:
+        problems.append(f"The {kind} review does not allow {', '.join(sorted(extra))}.")
+    if problems:
+        raise ValueError(f"{INVALID}: {' '.join(problems)}")
     for field in required:
         status._text(raw[field])
     intent = dict(raw)
@@ -381,14 +390,19 @@ def place(conn, ledger, args, desk, report, finished):
     identity = args["thread_id"]
     intent = _intent(args["review"]) if "review" in args else None
     reference = args.get("show_first_message_id")
-    if "show_first_message_id" in args and (reference is None or intent or args.get("places") or
-            set(args) - status.TRANSPORT_FIELDS - {
-                "thread_id", "expected_revision", "filing_position", "places", "show_first_message_id"}):
-        raise ValueError(INVALID)
+    if "show_first_message_id" in args:
+        if reference is None:
+            raise ValueError(f"{INVALID}: Supply a message ID for show_first_message_id.")
+        extra = set(args) - status.TRANSPORT_FIELDS - {
+            "thread_id", "expected_revision", "filing_position", "places", "show_first_message_id"}
+        if args.get("places"):
+            extra.add("places")
+        if extra:
+            raise ValueError(f"{INVALID}: Do not combine show_first_message_id with {', '.join(sorted(extra))}.")
     ordinary = {k: v for k, v in args.items() if k not in ("review", "show_first_message_id")}
     actor, generation = desk
     if intent and ("keep_open" in args or "keep_open_until" in args):
-        raise ValueError(INVALID)
+        raise ValueError(f"{INVALID}: A review and a hold cannot be sent together. Send them one after the other.")
     if reference is None and not (intent and intent["kind"] in ENDS):
         events.guard_home(conn, ledger, [identity])
     prior = review._record(conn, identity)
