@@ -34,6 +34,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - A question from a private chat now reaches the person who has that chat, and nobody else. Before, with more than one sign-in on an installation, its text could also go to another signed-in person, or its own person got no notice. It depended on who had connected first.
 - A report from a private chat is now for the person who has that chat and for the chat’s own agent. Before, everyone heard its title, and another signed-in person or an agent on the same item could open, change or delete it.
 - A schedule or a repeating rule made in a private chat is now for the person who has that chat and for the chat’s own agent. Before, every signed-in person could read, change, run or delete it.
+- An outside agent and a sign-in limited to one chat now receive only what they may see. Before, they could also get messages and notices from other chats, or keep an ordinary agent from getting its own. It depended on who had connected first.
 
 ### Setup and work
 
