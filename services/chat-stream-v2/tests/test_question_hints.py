@@ -216,3 +216,22 @@ def test_unknown_readers_are_not_an_answer(tmp_path, monkeypatch):
                     reply = await socket.rpc(verb, lane_id=p.lane)
                     assert reply["error_code"] == "work_lanes_busy", reply
     run(body)
+
+
+@pytest.mark.parametrize("kind", ["elevated token", "token beside a sign-in"])
+def test_an_agent_is_no_person(tmp_path, kind):
+    """Its token can carry operator rights, and it may not open a person's or a thread's question."""
+    async def body(env):
+        async with service(env, tmp_path) as p:
+            p.server._seat_operator_authority = kind == "elevated token"
+            if kind != "elevated token":
+                p.hellos["agent"] = {**p.hellos["Ana"], "from_stream_id": "fixture:v2-agent", "stream_token": TOKEN}
+            async with reading(p, "agent") as (socket, first):
+                check("agent", "first answer", first, OPEN)
+                async for way, frame in asked_for(p, socket):
+                    check("agent", way, frame, OPEN)
+                await pushed(socket)
+                p.server.work_lanes._force_emit = True
+                await p.server.work_lanes.emit_if_changed()
+                check("agent", "push", (await pushed(socket))[-1], OPEN)
+    run(body)

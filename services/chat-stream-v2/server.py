@@ -521,7 +521,7 @@ async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
 def _lane_read_by(msg: dict[str, Any]) -> str | None:
     """`Server._lane_reader` for a read, which may not carry its connection."""
     auth = msg.get("_auth_context") or {}
-    return auth.get("operator_principal") if auth.get("operator_authenticated") is True else None
+    return auth.get("operator_principal") if auth.get("operator_authenticated") is True and not auth.get("token_verified") else None
 
 
 @dataclass
@@ -4317,8 +4317,10 @@ class Server:
         return frame_for_reader(frame, self._lane_reader(msg.get("_client_websocket")))
 
     def _lane_reader(self, websocket):
-        """The person whose own questions a lane may show on this connection, None for anyone not signed in."""
-        return f"operator:{self._connection_trust[websocket].credential_id}" if self._operator_authenticated(websocket) else None
+        """The person whose own questions a lane may show on this connection, None for an agent or anyone not signed in."""
+        if not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams:
+            return None
+        return f"operator:{self._connection_trust[websocket].credential_id}"
 
     def _work_lanes_capable_for_message(self, msg: dict[str, Any]) -> bool:
         """Lane data only for non-scoped, non-Dot clients that negotiated work_lanes_v1."""
