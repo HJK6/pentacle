@@ -228,6 +228,27 @@ class StartThreads:
         except Exception:
             log.exception("subsystem=start_threads action=count_failed stream=%s:%s", host, session_name)
 
+    async def settled(self, host, session_name, kept):
+        """A start is saved in the chat before it counts as delivered. Only now is a thread's start known to be private.
+
+        Clients get the same event again with its mark, and the session summary forgets the text. Never fails the start."""
+        if not (kept and kept.get("front_desk") and kept.get("thread_id")):
+            return
+        server, stream = self.ledger.server, f"{host}:{session_name}"
+        try:
+            row = await server.store.submit(lambda conn: conn.execute(
+                """SELECT t.event_id FROM sessions s JOIN session_event_tail t
+                       ON t.stream_id=? AND t.session_created_at=s.created_at
+                   WHERE s.host=? AND s.session_name=? AND json_extract(t.event_json,'$.kind') IN ('USER','TELL')
+                   ORDER BY t.event_id LIMIT 1""", (stream, host, session_name)).fetchone())
+            event = row and await server.store.fetch_projected_session_event(stream, row["event_id"])
+            if event and event["raw"].get("private_thread_start"):
+                server.sessions.drop_message_summary(stream, row["event_id"])
+                await server.broadcast({"type": "chat.event", "event": event})
+                await server.sessions.emit_inventory(immediate=True)
+        except Exception:
+            log.exception("subsystem=start_threads action=hide_start_failed stream=%s", stream)
+
 
 def audit(conn, since=None):
     starts = [{"launched_at": row["launched_at"], "stream_id": f"{row['host']}:{row['session_name']}",

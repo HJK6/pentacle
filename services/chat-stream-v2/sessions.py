@@ -947,6 +947,14 @@ class Sessions:
             return None if row is None else {key: row.get(key) for key in (
                 "session_generation", "operator_activity_at", "operator_activity_generation")}
 
+    def drop_message_summary(self, stream_id: str, seq: int) -> None:
+        """Forget the preview that this event gave. A newer message keeps its own."""
+        with self._inventory_context():
+            row = self._inv.get(stream_id)
+            if row is not None and row.get("_last_message_seq") == seq:
+                for key in MESSAGE_SUMMARY_FIELDS:
+                    row.pop(key, None)
+
     async def apply_report_state(self, report):
         with self._inventory_context():
             row = self._inv.get(report["from_stream_id"])

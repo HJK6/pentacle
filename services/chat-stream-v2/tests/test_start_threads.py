@@ -11,6 +11,9 @@ import uuid
 
 import pytest
 
+from claude_jsonl_norm import normalize_claude_jsonl_record
+from ingest import append_ingested_event
+from inventory import InventoryEmitter
 from main import assemble_server
 from sessions import VerbError
 from submission_events import EventProof, EventWatermark
@@ -19,6 +22,7 @@ from test_thread_brief import OPERATOR
 from test_thread_registry import ENABLED, UNKNOWN
 from test_window_schedule_contract import FakeComms, FakeSpawn, future_time
 from test_work_lane_assignment import agent, env, front_desk, lane, seat  # noqa: F401 - env is a fixture
+from v2_runtime import iso_now
 from window_schedule import WindowSchedule
 
 SWITCH = "thread.start.require.mode"
@@ -627,6 +631,92 @@ async def test_a_prompted_start_keeps_its_choice_through_the_refresh_before_the_
         outcome, = await rows(env.store, "SELECT state,delivery_evidence FROM v2_spawn_outcomes")
         assert outcome["state"] == "delivered"
         assert await desk.counted() == [("peer:child", "Routine check")]
+
+
+class Transcript(Proof):
+    """The agent's saved transcript shows the pasted start, and only that proves the start."""
+    def __init__(self, desk):
+        self.desk, self.seq, paste = desk, None, desk.tmux.paste
+
+        async def pasted(name, text, *args, **kwargs):
+            self.text = text
+            return await paste(name, text, *args, **kwargs)
+
+        async def staged(_path, _data):
+            return None
+        desk.tmux.paste, desk.tmux.stage_text = pasted, staged
+
+    async def says(self, role, text, **message):
+        event, = normalize_claude_jsonl_record({
+            "type": role, "sessionId": "native", "uuid": text[-8:], "timestamp": iso_now(),
+            "message": {"role": role, "content": [{"type": "text", "text": text}], **message}},
+            host="peer", session_name="child")
+        return await append_ingested_event(self.desk.store, self.desk.server.broadcast, event, recent_limit=100,
+                                           sessions=self.desk.sessions)
+
+    async def wait(self, stream_id, **_kwargs):
+        if self.seq is None:
+            self.seq = await self.says("user", self.text)
+            self.summary = self.desk.sessions.get(stream_id)["last_text"]
+        return EventProof("proven", stream_id, 0, event_id=self.seq, event_ts="2026-12-24T00:00:00Z")
+
+    lookup = wait
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled", ["at once", "after a restart"])
+@pytest.mark.parametrize("private", [True, False])
+async def test_the_private_start_of_a_thread_leaves_the_summary(env, private, settled):
+    """The start is saved before it counts as delivered, so only afterwards it is known to be private."""
+    desk = await Desk.open(env)
+    frames, stream, settle = [], "peer:child", env.store.set_spawn_outcome
+
+    async def broadcast(frame):
+        frames.append(frame)
+    env.monkeypatch.setattr(desk.server, "broadcast", broadcast)
+    desk.sessions.set_inventory_emitter(InventoryEmitter(desk.sessions, broadcast))
+    desk.ctl.hosts, desk.ctl.submission_proof = Peer(desk.tmux), Transcript(desk)
+    proof = desk.ctl.submission_proof
+    start = dict(host="peer", key="start", provider="claude", model="claude-opus-5-5", command="", prompt="Look. " * 1000,
+                 **({"thread_id": await desk.thread()} if private else {"no_thread_reason": "Routine check"}))
+    if settled == "at once":
+        assert (await desk.spawn(**start))["type"] == "spawn.ok"
+    else:
+        async def stopped(host, name, state, **fields):
+            if state == "delivered":
+                raise asyncio.CancelledError
+            return await settle(host, name, state, **fields)
+        env.monkeypatch.setattr(env.store, "set_spawn_outcome", stopped)
+        with pytest.raises(asyncio.CancelledError):
+            await desk.spawn(**start)
+        env.monkeypatch.setattr(env.store, "set_spawn_outcome", settle)
+        reservation, = await env.store.reservations(include_expired=True)
+        desk.ctl.instance_id = "next-daemon"
+
+        async def nonce(*_args):
+            return True, reservation["nonce"]
+        env.monkeypatch.setattr(desk.ctl, "_tmux_nonce", nonce)
+        await change(env.store, "UPDATE v2_stream_reservations SET expires_at=0")
+        await desk.ctl.reconcile_spawn_intents()
+    assert await desk.kept()
+    assert "pentacle-prompt-stage" in proof.summary
+
+    row = desk.sessions.get(stream)
+    assert ("last_text" in row, "last_kind" in row) == (not private, not private)
+    # An open page already holds the text. The same event comes again with the mark.
+    sent = [(frame["event"]["daemon_seq"], frame["event"]["raw"].get("private_thread_start", False))
+            for frame in frames if frame["type"] == "chat.event"]
+    assert sent == [(proof.seq, False)] + [(proof.seq, True)] * private
+    if private:
+        # The new summary follows at once. Until then the page would repeat the text from the old one.
+        assert frames[-1]["type"] == "session.inventory"
+        assert "last_text" not in next(row for row in frames[-1]["sessions"] if row["stream_id"] == stream)
+    # The next daemon reads the summary from the saved chat.
+    rebuilt, = [row for row in await env.store.list_open_sessions_with_event_summary() if row["stream_id"] == stream]
+    assert ("last_text" in rebuilt) is not private
+
+    await proof.says("assistant", "The map is ready.", stop_reason="end_turn")
+    assert desk.sessions.get(stream)["last_text"] == "The map is ready."
 
 
 @pytest.mark.asyncio

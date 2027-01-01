@@ -55,7 +55,7 @@ def visible_message(event: dict[str, Any]) -> tuple[str, str] | None:
         from claude_jsonl_norm import _classify_user_string
         if _classify_user_string(text) != "user":
             return None
-    if raw.get("daemon_notice"):
+    if raw.get("daemon_notice") or raw.get("private_thread_start"):
         return None
     return text, kind
 

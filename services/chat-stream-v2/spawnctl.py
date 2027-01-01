@@ -4546,6 +4546,8 @@ class SpawnCtl:
             request_payload_hash=(self._spawn_payload_hash(msg) if _idem_key else None),
             start_thread=msg.get("_start_thread"),
         )
+        if self.start_threads is not None:
+            await self.start_threads.settled(host, name, msg.get("_start_thread"))
         # `resolution` carries the byte-parity launch-tuple fields (v1
         # daemon_worker_boot: spawn_profile / catalog_version / resolution_source
         # / requested_/resolved_/actual_launch_tuple). Empty for the explicit-
@@ -5791,6 +5793,8 @@ class SpawnCtl:
             **({"delivery_receipt": receipt} if isinstance(receipt, dict) else {}),
             start_thread=intent.get("start_thread"),
         )
+        if state == "delivered" and self.start_threads is not None:
+            await self.start_threads.settled(host, name, intent.get("start_thread"))
         return "adopted"
 
     def _adoption_receipt_watermark(
