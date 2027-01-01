@@ -25,6 +25,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - When your assistant keeps a thread open until a date, it is no longer asked about it again every six hours. A decision an agent took from its own answer no longer counts as unfinished once later progress is saved.
 - When your assistant reopens a thread with `--home-lane null`, the thread comes back without a lane, as a new thread does. The help names this choice.
 - In a private thread whose agent is gone, recovering a waiting message no longer starts a new agent. It is refused like any other new start there, and the thread stays readable.
+- If the agent for a new idea starts but your message does not reach it, your assistant can now answer you itself. Before, you got its acknowledgment and then nothing more.
 
 ### Setup and work
 

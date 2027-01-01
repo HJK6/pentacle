@@ -1239,11 +1239,14 @@ that started late and never makes a second one. A desk that took over after
 the planner had started cannot use that key. The item then shows
 `blocked: "launch_lost"` and no command. Open a chat by hand and answer the
 message as usual. The same holds if the repeat finds that the planner of the
-first launch is gone. Known behaviour: if `failure` starts with `staging:` or
-`opening:` and the item has no command, the first turn did not reach the
-planner. The final stays refused until the Start is withdrawn, which needs a
-later message of the operator, or the switch is turned off. The command keeps
-the dispatch and revision only. It accepts no delivery flags.
+first launch is gone. The command keeps the dispatch and revision only. It
+accepts no delivery flags.
+
+If the planner started but nothing proves that it got its first turn, the item
+shows `blocked: "opening_lost"`. Nothing is sent again. Open a chat by hand and
+answer the message as usual. If the proof arrives before that answer, the item
+offers the command again and the planner keeps the answer. After your answer a
+late turn changes nothing: that planner stays hidden.
 
 The new Chat starts without a home lane, and the daemon never guesses
 one. A Home Chat takes no title hint, since its title comes from the saved
