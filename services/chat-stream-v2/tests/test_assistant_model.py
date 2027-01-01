@@ -213,6 +213,67 @@ def test_a_stopped_service_finishes_the_change_after_its_restart(tmp_path, monke
     journey(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_same_model_is_unconfirmed_on_either_side_of_an_unfinished_handoff(tmp_path, monkeypatch, moved):
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        reached = asyncio.Event()
+        move = h.model.move
+
+        async def interrupt(receipt):
+            if moved:
+                await move(receipt)
+            reached.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.model, "move", interrupt)
+            await order(h, SECOND)
+            await reopened(h, reached, patch)
+        current = SECOND if moved else FIRST
+        assert (await order(h))["model"] == current.split("/")[1]
+        with pytest.raises(VerbError) as error:
+            await order(h, current)
+        assert error.value.code == assistant_model.UNCONFIRMED and h.model._task is None
+        await resumed(h, "handoff")
+        assert (await order(h, SECOND))["change"] is None
+        assert (await h.composite.binding())["revision"] == 1
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_same_model_is_unconfirmed_while_a_successor_is_starting(tmp_path, monkeypatch):
+    async def body(h):
+        key = "assistant-model:starting"
+        claim = await h.store.atomic_claim_or_replay(
+            HOST, "starting", idempotency_key=key, request_id=key, request_payload_hash="first", ttl_s=60,
+            handoff_source=SEAT_A, handoff_source_generation=h.gen[SEAT_A], successor_generation="starting")
+        assert claim["status"] == "claimed"
+        with pytest.raises(VerbError) as error:
+            await order(h, FIRST)
+        assert error.value.code == assistant_model.UNCONFIRMED and h.model._task is None
+        assert await h.store.release_stream_id_fenced(HOST, "starting", key)
+        assert (await order(h, FIRST))["change"] is None
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_same_model_requires_an_unchanged_binding(tmp_path, monkeypatch):
+    async def body(h):
+        async def healthy(stream, generation):
+            await h.store.recover_assistant_binding(name=h.composite.env_config.name, target_stream_id=stream,
+                                                    target_generation=generation)
+            return False, "healthy", None, None
+
+        h.composite.input_death_proof = healthy
+        with pytest.raises(VerbError) as error:
+            await order(h, FIRST)
+        assert error.value.code == assistant_model.UNCONFIRMED and h.model._task is None
+
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_the_assistant_must_finish_its_turn_first(tmp_path, monkeypatch):
     async def body(h):
         monkeypatch.setattr(assistant_model, "IDLE_WAIT", timedelta(seconds=1))

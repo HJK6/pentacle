@@ -115,6 +115,9 @@ class AssistantModel:
             if not restart and health != "healthy":
                 raise VerbError(UNAVAILABLE, "The assistant is not running")
         if _tuple(seat) == target and not restart:
+            await self._confirm_current(binding)
+            if self._joined(target):
+                return
             self.change = None
             return
         if seat["status"] != "open" or seat.get("presumed_dead_at") or seat.get("bootstrap_state") != "ready":
@@ -133,6 +136,30 @@ class AssistantModel:
         self.change = dict(state="starting" if restart else "waiting", target=target,
                            began=time.monotonic(), ended=None)
         self._task = asyncio.create_task(self._run(binding, seat, target, owner), name="assistant-model")
+
+    async def _confirm_current(self, binding):
+        """A live pane can be either side of an interrupted change. Leave recovery to its owner."""
+        seat = binding["stream_id"], binding["generation"]
+
+        def pending(conn):
+            # Before delivery the reservation is the only evidence of a start.
+            if conn.execute("""SELECT 1 FROM v2_handoff_successors JOIN v2_stream_reservations USING(host,session_name)
+                               WHERE source_stream_id=? AND source_generation=?""", seat).fetchone():
+                return True
+            for _, receipt in handoffs.candidates(conn, self.sessions.local_host):
+                if seat in ((receipt.get("predecessor"), receipt.get("source_generation")),
+                            (receipt.get("successor"), receipt.get("successor_generation"))):
+                    return True
+            return False
+
+        try:
+            if await self.store.read_feature(pending):
+                raise VerbError(UNCONFIRMED)
+            current = await self.composite.binding()
+        except (ValueError, TimeoutError) as exc:
+            raise VerbError(UNCONFIRMED) from exc
+        if any(current[k] != binding[k] for k in ("stream_id", "generation", "revision")):
+            raise VerbError(UNCONFIRMED)
 
     def _joined(self, target):
         if self._task is None or self._task.done():
