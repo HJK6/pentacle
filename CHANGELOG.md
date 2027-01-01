@@ -32,6 +32,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - The help for `agent-orch account --timeout` shows the real waiting times. A new sign-in waits up to 415 seconds, so you no longer cut it short by trusting the help.
 - The help for `agent-orch spawn --resume` names Cursor too. Reopening a closed Cursor agent already worked.
 - The settings check lists the settings for videos and for keeping old chats by name, each as set or not set.
+- A subscription to failures is refused, because it never delivered anything. A failure still goes to the agent that gave the work and to the owner of its lane. Rows saved earlier show as inactive and can be removed.
 
 ## 2027-01-01
 

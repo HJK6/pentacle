@@ -3406,14 +3406,16 @@ agent-orch thread-ledger subscription list
 agent-orch thread-ledger subscription remove --all-led-lanes --kind tell --detail blocker
 ```
 
-The event selectors are `spec_completion`, `lane_update`, `tell`, `failure`
-and `notice`. The timings are `immediate`, `next_wake`, `record_only` and
+The event selectors are `spec_completion`, `lane_update`, `tell` and
+`notice`. The timings are `immediate`, `next_wake`, `record_only` and
 `dropped`.
 Use `--detail` for an exact detail. Lane updates include `lane_blocked`,
 `lane_unblocked`, `milestone` and `major_decision`. The tell selector covers
-blocker tells. A failure needs a proved lane. Known behaviour: a `failure` row
-is stored and listed, but it queues no desk copy in this release. Heartbeat failures are seatless
-and retain their current route.
+blocker tells. A failure goes to the agent that gave the work and to the owner
+of its lane, so there is no copy to set. `subscription set --kind failure` is
+refused with `thread_subscription_kind_unavailable`. A row saved earlier can
+still be listed and removed. Heartbeat failures are seatless and retain their
+current route.
 
 Eligible tells to a bound lead file using the existing sender placement. A
 blocker matches when its proved recipient lane agrees with that placement.

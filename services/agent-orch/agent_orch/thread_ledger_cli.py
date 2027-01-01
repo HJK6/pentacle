@@ -334,7 +334,9 @@ def register(subparsers, handler):
         scope.add_argument("--lane", help="Select an exact work lane")
         scope.add_argument("--all-led-lanes", action="store_true", default=None,
                            help="Select every lane with a bound lead")
-        command.add_argument("--kind", choices=("spec_completion", "lane_update", "tell", "failure", "notice"))
+        kinds = ("spec_completion", "lane_update", "tell", "notice")
+        # A failure row from before can still be listed and removed.
+        command.add_argument("--kind", choices=kinds if name == "set" else (*kinds, "failure"))
         command.add_argument("--detail", help="Select an exact entry detail")
         command.add_argument("--timing", required=name == "set", choices=("immediate", "next_wake", "record_only", "dropped"))
 

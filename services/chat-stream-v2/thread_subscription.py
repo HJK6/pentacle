@@ -236,7 +236,7 @@ def _validate_filters(lane, all_led, kind, detail, timing):
 
 def _row_result(conn, composite, row, recipient):
     lane, kind, detail, timing = (row[key] for key in ("lane", "kind", "detail", "timing"))
-    effective = recipient and (lane is None or _lane(conn, composite, lane) is not None)
+    effective = recipient and kind != "failure" and (lane is None or _lane(conn, composite, lane) is not None)
     selector = row.get("selector") or ("all_led_lanes" if lane is None else "lane")
     return {"lane": lane, "all_led_lanes": selector == "all_led_lanes",
             "role": "desk", "selector": selector, "selector_value": lane or "", "is_default": False,
@@ -313,6 +313,10 @@ def request(conn, composite, action, args, *, actor="operator"):
         previous = next((row for row in saved if (row["lane"], row["kind"], row["detail"]) ==
                          (lane, kind, detail)), None)
         if action == "subscription.set":
+            if kind == "failure":
+                # Nothing admits such a copy. Rows from before can still be listed and removed.
+                raise ValueError("thread_subscription_kind_unavailable: a failure goes to the agent that gave the work "
+                                 "and to the owner of its lane, so there is no copy to set")
             if timing is None or (lane is not None and _lane(conn, composite, lane) is None):
                 raise ValueError(INVALID)
             if implicit and previous is None:

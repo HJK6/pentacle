@@ -469,6 +469,7 @@ def test_blocker_row_delivers_an_original_input_once(tmp_path, monkeypatch):
 def test_subscription_rows_use_filing_cutoffs_and_publication_details(tmp_path):
     from store_work_lanes import _publish_update_conn
     from test_thread_filing import insert_lane_event
+    from thread_subscription import _save_desk_row
 
     async def body(h):
         ledger, filing = await setup_filing(h)
@@ -494,9 +495,16 @@ def test_subscription_rows_use_filing_cutoffs_and_publication_details(tmp_path):
         # The wildcard row was stored before this lane had a qualifying lead.
         await _bind_lane_lead(h, SEAT_B)
         extra = {"lane": LANE, "kind": "failure", "detail": "report", "timing": "immediate"}
-        await ledger.request("subscription.set", extra, OPERATOR)
+        # No copy of a failure ever reaches the desk, so a new row is refused. One from before can still be seen and removed.
+        with pytest.raises(ValueError, match="^thread_subscription_kind_unavailable: "):
+            await ledger.request("subscription.set", extra, OPERATOR)
+
+        def saved_before(conn):
+            with conn:
+                _save_desk_row(conn, {**extra, "after_position": 0}, "operator", tags.timestamp())
+        await h.store.submit(saved_before)
         listed = (await ledger.request("subscription.list", {"lane": LANE, "kind": "failure"}, OPERATOR))["rows"]
-        assert len(listed) == 1 and listed[0]["detail"] == "report"
+        assert len(listed) == 1 and listed[0]["detail"] == "report" and listed[0]["effective_timing"] is None
         assert not (await ledger.request("subscription.remove", {**extra, "timing": "next_wake"}, OPERATOR))["removed"]
 
         admitted = ("lane_blocked", "lane_unblocked", "milestone", "major_decision")
