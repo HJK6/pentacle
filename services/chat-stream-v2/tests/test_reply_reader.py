@@ -205,7 +205,7 @@ def test_contextual_show_during_filing_and_at_both_deadlines(tmp_path, monkeypat
                         patch.setattr(c.filing, "_replies_decision", held)
                         blocker = asyncio.create_task(c.filing._ask_replies(NOW))
                     elif case == "queued":
-                        blocker = asyncio.create_task(h.store.read_feature(hold, slow=True))
+                        blocker = asyncio.create_task(h.store._read_feature(h.store._operator, hold, None))
                     else:
                         blocker = None
                         original = h.store.read_feature
@@ -231,14 +231,16 @@ def test_contextual_show_during_filing_and_at_both_deadlines(tmp_path, monkeypat
                         release.set()
                         if blocker:
                             await blocker
-                await h.store.read_feature(lambda conn: None, slow=True)
+                await h.store._read_feature(h.store._operator, lambda conn: None, None)
                 async with asyncio.timeout(2):
                     while not records():
                         await asyncio.sleep(0.01)
                 [row] = records()
                 assert c.tid not in json.dumps(row)
-                first_read, read = row["reader_waits"]
-                assert first_read["reader"] == "feature" and read["reader"] == "slow"
+                *earlier, read = row["reader_waits"]
+                # Both reads of the request share the operator reader, so a held one stops the first.
+                assert len(earlier) == (case != "queued")
+                assert {wait["reader"] for wait in row["reader_waits"]} == {"operator"}
                 assert read["timed_out"] == (case != "filing")
                 if case == "queued":
                     assert 150 <= read["queue_ms"] <= 200 and read["execution_ms"] == 0

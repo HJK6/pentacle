@@ -3415,7 +3415,8 @@ class Server:
                 if self._rejected_rpc(websocket, verb):
                     return [self._auth_error_frame(verb, request_id, "authentication_required")]
                 if verb in {"send", "thread_ledger.thread.append.v2", "thread_ledger.thread.post",
-                            "thread_ledger.thread.show", "thread_ledger.timeline", "thread_ledger.assistant.home.history"}:
+                            "thread_ledger.thread.show", "thread_ledger.thread.status", "thread_ledger.thread.list",
+                            "thread_ledger.timeline", "thread_ledger.assistant.home.history", "asset.list"}:
                     timing = request_timing.get()
                     if timing is not None:
                         timing.foreground_reads = self._registered_operator_trust(websocket, auth) is not None
