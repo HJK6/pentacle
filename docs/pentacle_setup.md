@@ -7,10 +7,11 @@ working directories.
 
 ## Local setup
 
-Follow [developer onboarding](developer_onboarding.md) for a scratch daemon and
-web host. The root [quick start](../README.md#quick-start) is the complete
-developer walkthrough. The web host prints the local URL to open in a browser;
-for a shared HTTPS deployment, use the [web host guide](https://github.com/HJK6/pentacle-web#start-a-local-host)
+To install Pentacle, follow the [quick start](../README.md#quick-start). For a
+scratch daemon with disposable state, follow [developer onboarding](developer_onboarding.md).
+When the web host prints `[desktop] service listening`, open the address from
+your host descriptor. The quick start uses `http://127.0.0.1:7795`. For a shared
+HTTPS deployment, use the [web host guide](https://github.com/HJK6/pentacle-web#start-a-local-host)
 and its authentication requirements.
 
 ## BRANDING

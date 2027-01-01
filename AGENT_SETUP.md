@@ -132,7 +132,8 @@ or change the vendored dependency to make installation work.
 Follow the exact [two-phase own-assistant recipe](docs/assistant.md#bootstrap-your-own-assistant)
 after installing dependencies and signing in to the provider. Run the checked-in wrapper with explicit
 endpoint, owner-only operator credential, physical host label, name,
-provider/model/effort, private workspace and instructions file. Dry-run has no
+provider, private workspace and instructions file. Model and effort are
+optional. Dry-run has no
 mutation. Activation uses authenticated operator spawn, returns the actual ready
 backend stream/generation and writes owner-only config. The owner restarts the
 same daemon/stores and verifies binding before the first input. The wrapper

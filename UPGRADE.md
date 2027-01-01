@@ -8,9 +8,10 @@ handy for Doctor findings.
 
 ## Before stopping anything
 
-For a [fresh install](README.md#quick-start), start with the README. For
-**2.0.0 to 3.0.0**, use this guide from the target release. The bundled
-checklist starts the old Web host.
+For a [fresh install](README.md#quick-start), start with the README. The
+checklist always moves to the latest stable release. **From 2.0.0**, use
+this guide from the target release. The bundled checklist starts the old
+Web host.
 
 - Check the [Web build requirements](https://github.com/HJK6/pentacle-web#build)
   on the Web host, including Node 22.x (22.18 or later) and Python 3.13.
@@ -19,7 +20,7 @@ checklist starts the old Web host.
 - Save drafts and record your browser address, profile path, login method,
   catalog and Design paths. Keep the original configuration, credentials,
   binding files and launch command for rollback.
-- For a normal **3.0.0** install, keep the existing `../pentacle-web` checkout
+- For a normal **3.0.0 or 3.1.0** install, keep the existing `../pentacle-web` checkout
   and save any local changes before updating. Step 7 needs a clean checkout.
   When moving from bundled Web in **2.0.0**, leave that path unused.
   Step 7 installs the matching Web version in either case. A Tailscale
@@ -29,9 +30,26 @@ checklist starts the old Web host.
   [managed procedure](#managed-web) below. Do not run the sibling
   checkout steps or stop the job first.
 
-## From 3.0.0 to 3.1.0
+## From 3.1.0 to 3.1.1
 
 Use the [checklist below](#upgrade-a-local-checkout) to update the daemon
+and Web together. Keep the same browser profile. 3.1.1 needs no
+preparation.
+
+**Threads your assistant opens.** An installation set up with 3.1.0 keeps
+its saved model. On a new installation these threads start on Fable with
+Claude or Astra with Codex. To see or change the model,
+[check automatic threads](docs/assistant.md#3-check-automatic-threads).
+
+**Scripts.** The JSON output of assistant setup no longer contains
+`new_threads`. Change any script that reads it.
+
+From 3.0.0, read the next section too.
+
+## From 3.0.0 to 3.1.0
+
+Skip this section if you already run 3.1.0 or later. Use the
+[checklist below](#upgrade-a-local-checkout) to update the daemon
 and Web together. Keep the same browser profile.
 
 **Before the upgrade**, check the assistant’s scheduled tasks. Give each
@@ -229,7 +247,7 @@ open SQLite stores; backup verifies copies only after both processes stop.
 
 8. Start the daemon with the plan’s `start-upgraded-daemon.sh`.
 
-   **From 3.0.0**, reuse your Web descriptor and private profile. Keep
+   **From 3.0.0 or 3.1.0**, reuse your Web descriptor and private profile. Keep
    the same profile path, daemon credential, endpoint, Web address and
    browser profile for your drafts. If you paired a local browser, keep
    `thread-local-browser.v1.json` beside the profile. Skip to **Validate
