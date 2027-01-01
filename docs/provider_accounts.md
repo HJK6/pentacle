@@ -80,9 +80,10 @@ unclassified. Keep review notes and log files outside the repository.
 ## Shell command protection
 
 A separate Codex Bash hook runs the same `tools/search_root_guard.py` as
-managed Claude accounts. It refuses searches rooted at the filesystem root,
-home or configured extra roots, and `plutil` extractions that overwrite their
-input. The helper supplies the same explanation to both clients. This check
+managed Claude accounts. It refuses searches rooted at the filesystem root, home or an extra root, and
+`plutil` extractions that overwrite their input. List extra roots in
+`~/.config/pentacle-stream/search-guard-roots` on that host, one absolute path
+per line. If one line is not an absolute path, the whole file is ignored. The helper supplies the same explanation to both clients. This check
 is independent of work status. Ship both helpers with the host release.
 
 ## Controls
@@ -101,7 +102,7 @@ Authenticated operators can also read the inventory used by the pickers. Invento
 authorization failures remain visible instead of presenting an empty account list.
 
 Pool controls are the authority for restrictions and percentage limits, which
-apply to agents and orchestration. Both web New Chat pickers show each account
+apply to agents and orchestration. On Web, **New chat** and **New thread** show each account
 by name alone and preselect the host's saved default whether or not its pool
 is restricted. A spawn on a restricted account, including that default, names
 the account on the ordinary spawn request, and the daemon admits a directly
@@ -616,9 +617,11 @@ cache returns `provider_cache_stale` and a failed collection, preserving account
 health. Actual identity disagreement still refuses and marks the account unsafe.
 Neither result clears an existing authentication or identity failure.
 
-The observe host alarm is 180 seconds, its daemon command deadline 200 seconds,
-and the `account probe` CLI default 210 seconds. Other account actions keep their
-prior deadlines. An explicit shorter timeout is honored. Time queued behind
+A bound observation may run 180 seconds on the host, and the service waits 200
+seconds for it. Without `--timeout`, `agent-orch account` waits 210 seconds for
+`probe`, `revalidate-health` and `upgrade`, 415 seconds for `relogin` and
+`repin`, 330 seconds for `pin-set` and `pin-status` with `--pin-file`, and 30
+seconds for every other action. An explicit shorter timeout is honored. Time queued behind
 another cell can exceed the caller's deadline; that is a caller timeout, not an
 identity failure or permission to retry login. The daemon operation remains
 bounded. Enrollment retains its prior budget and immediate identity readbacks;
@@ -667,7 +670,7 @@ The front desk can request targeted repair when ready:
 ```sh
 agent-orch account probe --host host-a --provider codex --account primary --login-generation active
 agent-orch account relogin --host host-a --provider codex --account primary \
-  --login-generation active --operation-id repair-one --timeout 330
+  --login-generation active --operation-id repair-one
 ```
 
 When relogin must start enrollment, it verifies actual auth failure, uses

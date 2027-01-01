@@ -366,8 +366,13 @@ at least four history events, a provider fixture that echoes the synthetic turn
 and a capable lane projection. No other process should replace or forward this
 session: the generation comparison is an admission check, not an atomic wire
 fence for `send`. Use a private temporary directory and a new checkpoint file.
-Set `FIXTURE_URL`, `FIXTURE_KEY_FILE`, `FIXTURE_STREAM`, `FIXTURE_GENERATION`
-and `FIXTURE_CHECKPOINT` to the resources your fixture owns:
+The five names below are shell variables of this example; the service does not
+read them. Set `FIXTURE_URL`, `FIXTURE_KEY_FILE` (your own file with mode
+`0600`) and `FIXTURE_STREAM` to the resources your fixture owns. Set
+`FIXTURE_GENERATION` to the `session_generation` of that stream's row in the
+snapshot's `sessions` list. Set `FIXTURE_CHECKPOINT` to the path of a file that
+does not exist yet: `start` creates it and stops if it is already there,
+`resume` reads it:
 
 ```sh
 probe=services/chat-stream-v2/tools/independent_client_example.py

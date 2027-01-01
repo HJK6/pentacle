@@ -342,6 +342,10 @@ retry limits, so a resubmitted send after a move can deliver twice. See
 
 ### Question-card rulings
 
+Without an advisor, or with the advisor turned off, a question from your
+assistant is published at once. The rest of this section applies only if you
+chose an advisor.
+
 A `prompt.ask` from the authenticated bound direct primary is held after
 validation and producer admission, before a question is created. The advisor
 receives the frozen card and may approve, revise, or deny it. Approval publishes
@@ -562,9 +566,13 @@ whitespace normalization is refused with `assistant_publish_duplicate_text`
 and the earlier event id. An identical request-key replay returns its receipt.
 The daemon verifies the bound seat and its generation on every publish.
 
-The advisor lists recent `other` notes and their reasons with a read-only,
-index-bounded query; set `COMPOSITE_STREAM_ID` to the composite stream id (here the last seven days;
-it never reads `kv`):
+You or your advisor can list recent `other` notes and their reasons with a
+read-only, index-bounded query. Set `COMPOSITE_STREAM_ID` to the composite
+stream id, and replace the path with your own `sessions.db`: the file given to
+`--db` when the service starts, for example `$PRIVATE_STATE/sessions.db` from
+[setup](../assistant.md#bootstrap-your-own-assistant). The example path is the
+default of the service installer. The query covers the last seven days and
+never reads `kv`:
 
 ```sh
 python3 - ~/.local/share/pentacle-stream/sessions.db "$COMPOSITE_STREAM_ID" <<'PY'
@@ -630,8 +638,10 @@ installation record and the shared files in this release before delivery.
 The planner file can include the private text appended during installation.
 If a shared file is missing or has changed, review it and run
 `bin/pentacle update --install-rules` from the installed checkout.
-An explicit `PENTACLE_ASSISTANT_GUIDELINES_ENABLED=1` retains manual file
-selection without the automatic check. Use it only for a set you maintain yourself.
+`PENTACLE_ASSISTANT_GUIDELINES_ENABLED` has three states. Unset: delivery is
+automatic once your assistant is set up, as long as each list starts with its
+default file. `1`: your own file lists are delivered without the automatic
+check; use it only for a set you maintain yourself. `0`: delivery is off.
 The daemon finds the memory repository through
 agent-orch's existing `AGENT_ORCH_MEMORY_REPO` or `memory_repo_path` configuration.
 `PENTACLE_ASSISTANT_GUIDELINES_FRONT_DESK_FILES` and

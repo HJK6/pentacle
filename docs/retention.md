@@ -1,7 +1,14 @@
-# Receipt and route retention
+# Retention
 
-The retention cadence archives settled send-receipt history and terminal
-assistant routes. The service runs it every six hours, starting six hours after
+The retention job keeps the service database small. In one pass it moves
+settled send receipts and finished assistant routes that are at least 30 days
+old to the archive file `sessions_archive.db` beside the database, deletes
+finished schedule records 30 days after they ended, and moves closed sessions
+and their events to the same archive. For an open agent session it keeps the
+newest 2,000 events in the database; the assistant's own chat is not trimmed.
+Last, it removes chat file uploads that were never sent; those rules are in
+[Managed attachment retention](chat_file_delivery_retention.md). Most of this
+page is about receipts and routes. The service runs the job every six hours, starting six hours after
 it starts. To turn it off, start the service with `--disable-retention`. Make the
 paired backup below before you upgrade to a version with this archive, and turn
 retention off before you roll back. A deployment owner also checks the compatible

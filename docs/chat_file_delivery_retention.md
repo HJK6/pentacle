@@ -2,7 +2,7 @@
 
 ## Managed-only deletion
 
-The existing retention job adds a separate bounded managed-attachment batch. It
+The existing [retention job](retention.md) adds a separate bounded managed-attachment batch. It
 does not delete chat history or change schedule retention durations. Eligibility
 is 24 hours since every surviving upload receipt's server `uploaded_at`, never
 file mtime. A fresh receipt for the same digest protects deduplicated bytes.
@@ -81,7 +81,7 @@ as a full-suite pass.
 
 ## Prepare the mobile fixture
 
-From the reviewed daemon checkout, with its Python dependencies installed:
+From the root of this repository, with its Python dependencies installed:
 
     python3 test/e2e/file_delivery/prepare_mobile_fixture.py --root /tmp/NEW_PRIVATE_FIXTURE
 
@@ -98,14 +98,14 @@ exact bytes `%PDF synthetic mobile file gate`, and an actually published
 contains receipt IDs, hashes, event IDs and the required synthetic composite
 environment. Do not seed or point this tool at a live data root.
 
-The fleet runs its already qualified isolated loopback daemon with this fixture's
-DB/blob paths and manifest environment. Its notifications/assets/credential
+To use the fixture, start a separate test service on 127.0.0.1 with this fixture's
+DB/blob paths and the environment from `fixture-manifest.json`. Its notifications/assets/credential
 stores must also be disposable, provider/remote/background workers disabled, and
 its harness app authenticated only to that fixture. This preparer does not
 configure or enroll the app. Reuse the isolated gate launcher rather than the
 production service configuration.
 
-In the matching mobile checkout, use `test/e2e/file_delivery/run.py` and its README
+The phone part is not in this repository. In a checkout of the phone app, use `test/e2e/file_delivery/run.py` and its README
 for the fresh installed-artifact receipt, exact simulator UUID and local Maestro
 command. The runner checks actual cached download bytes, unavailable state and
 the native share sheet. Source tests and an iOS JavaScript export are not native
