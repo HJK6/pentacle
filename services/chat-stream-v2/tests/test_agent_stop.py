@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import json
+import logging
 from pathlib import Path
 import threading
 import time
@@ -22,10 +23,15 @@ from outbound_notices import OutboundNoticeQueue
 from routing_integrity import RoutingIntegrity
 from sessions import VerbError
 from spawnctl import SpawnCtl
-from test_assistant_composite_addressing import SEAT_A, SEAT_B
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER
 from test_outbound_notices import _config, _RecordingComms
-from test_thread_record import OPERATOR, opened, rpc
+import test_thread_assets as cards
+from test_thread_direct import close_lead
+from test_thread_overlap import restart
+from test_thread_record import APPEND, OPERATOR, opened, rpc
 from test_thread_task import case
+import thread_leads
+import thread_tags as tags
 
 SERVICE = Path(agent_stop.__file__).parent
 LUNA = ("gpt-6-luna", "medium")
@@ -40,6 +46,16 @@ async def refused(call):
 async def drift(world):
     world.write(turn(*LUNA))
     await world.guard.catch_up(world.agent)
+
+
+async def lifted_before(store, stream_id):
+    """The desk cleared this agent with the lift of an earlier version."""
+    def lift(conn):
+        with conn:
+            agent_stop.lift(conn, stream_id, DESK, "Settled", agent_stop.stamp())
+            agent_refusals.migrate(conn)  # The start of this version after it.
+            return None, None
+    await store.agents.change(stream_id, store.submit(lift))
 
 
 # -- keys ------------------------------------------------------------------
@@ -248,7 +264,7 @@ def test_a_resumed_claude_agent_is_stopped_only_for_a_new_refusal(tmp_path, at) 
         earlier = [claude(1), claude(2, stop_reason="refusal"), claude(3)]
         await read(*earlier)
         assert world.stop(LEAD)["stop_cause"] == "refusal"
-        await world.guard.lift_stop({"stream_id": LEAD, "cause": "refusal", "reason": "Settled", "_auth_context": await world.auth(DESK)})
+        await lifted_before(world.store, LEAD)
         row = await world.store.fetch_session(HOST, "lead")
         await world.store.mark_closed(HOST, "lead", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
                                       expected_generation=row["session_generation"])
@@ -1080,6 +1096,67 @@ def test_only_a_record_of_the_assistant_can_be_a_refusal() -> None:
     assert "stop_reason" not in event["raw"]
 
 
+# -- a refusal that people report ------------------------------------------
+
+async def report_stop(world, by=DESK, stream_id=AGENT, reason="The answer in its chat at 12:00Z", **auth):
+    return await world.guard.report_stop({"stream_id": stream_id, "reason": reason,
+                                          "_auth_context": await world.auth(by) | auth})
+
+
+@pytest.mark.parametrize("by", [DESK, LEAD])
+def test_the_desk_and_the_lead_report_a_refusal(tmp_path, by) -> None:
+    async def scenario(world):
+        answer = await report_stop(world, by)
+        assert (world.stop()["stop_cause"], world.stop()["stop_code"]) == ("refusal", "reported")
+        assert answer["incident"] == world.stop()["episode_id"] and answer["stopped"] is True
+        assert (await refused(Terminal(world).paste("agent", "work"))).code == agent_stop.STOPPED
+        assert world.sessions.get(AGENT)["routing_integrity"] == "stopped"
+        assert await world.told() == {DESK: 1, LEAD: 1}
+        # Also when the other one reports it, or the agent was closed meanwhile, it is the same incident.
+        for again in (DESK, LEAD):
+            assert (await report_stop(world, again))["incident"] == answer["incident"]
+        row = await world.store.fetch_session(HOST, "agent")
+        await world.store.mark_closed(HOST, "agent", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                      expected_generation=row["session_generation"])
+        assert (await report_stop(world))["incident"] == answer["incident"]
+        assert await world.told() == {DESK: 1, LEAD: 1}
+    play(tmp_path, scenario)
+
+
+def test_nobody_else_reports_a_refusal(tmp_path) -> None:
+    async def scenario(world):
+        other = (await world.seat("other"))["stream_id"]
+        for by, auth in [(other, {}), (AGENT, {}), (LEAD, {"token_verified": False}), (LEAD, {"session_generation": "earlier"}),
+                         (DESK, {"token_verified": False})]:
+            assert (await refused(report_stop(world, by, **auth))).code == "agent_stop_report_unauthorized"
+        assert (await refused(report_stop(world, stream_id=f"{HOST}:unknown"))).code == "agent_stop_agent_unknown"
+        assert world.stop() is None and await world.told() == {}
+    play(tmp_path, scenario)
+
+
+def test_the_reason_of_a_report_stays_in_its_audit_row(tmp_path) -> None:
+    async def scenario(world):
+        for reason, code in [(" ", "agent_stop_reason_required"), ("one\ntwo", "agent_stop_reason_invalid"),
+                             ("x" * 201, "agent_stop_reason_invalid")]:
+            assert (await refused(report_stop(world, reason=reason))).code == code
+        await report_stop(world, LEAD, reason="Seen at noon")
+        assert await world.sql("SELECT actor, reason FROM v2_routing_integrity_audit") == [(LEAD, "Seen at noon")]
+        listed = await world.guard.list_stops({"_auth_context": await world.auth(DESK)})
+        bodies = [row[0] for row in await world.sql("SELECT body FROM v2_outbound_notices")]
+        assert len(bodies) == 2 and "Seen at noon" not in json.dumps([bodies, listed, world.stop()])
+    play(tmp_path, scenario)
+
+
+def test_a_report_after_a_refusal_of_the_provider_is_the_same_incident(tmp_path) -> None:
+    async def scenario(world):
+        world.write(refusal("cyber_policy"))
+        await world.guard.catch_up(AGENT)
+        first = world.stop()["episode_id"]
+        assert (await report_stop(world))["incident"] == first and world.stop()["stop_code"] == "cyber_policy"
+        assert await world.told() == {DESK: 1, LEAD: 1}
+    play(tmp_path, scenario)
+
+
 def test_a_changed_model_and_a_refusal_in_one_reading_leave_two_rows(tmp_path) -> None:
     async def scenario(world):
         world.write(turn(*LUNA), refusal("cyber_policy"))
@@ -1100,6 +1177,40 @@ def judged(tmp_path, monkeypatch, scenario):
     case(tmp_path, monkeypatch, journey)
 
 
+async def flag(world, stream_id=SEAT_B, by=SEAT_A):
+    return (await world.guard.report_stop({"stream_id": stream_id, "reason": "Seen in its chat",
+                                           "_auth_context": world.auth(by)}))["incident"]
+
+
+async def rule(world, incident, result="clean", by=SEAT_A, **fields):
+    return await world.guard.rule_stop({"incident": incident, "result": result, "evidence": "review-1", **fields,
+                                        "_auth_context": world.auth(by)})
+
+
+async def close(world, stream_id=SEAT_B):
+    await close_lead(world.h, dict(stream_id=stream_id, generation=world.h.gen[stream_id]))
+
+
+async def renew(world):
+    world.h.composite.thread_ledger, _ = await restart(world.h, world.h.ledger)
+    world.guard = CodexGuard(world.h.store, world.h.sessions, local_host=HOST)
+    world.guard.thread_ledger = world.h.ledger
+
+
+async def forget(world, *names):
+    """A row that never knew this. The table itself would refuse such a change."""
+    def change(conn):
+        with conn:
+            conn.execute("DROP TRIGGER v2_agent_refusals_set")
+            conn.execute(f"UPDATE v2_agent_refusals SET {','.join(f'{name}=NULL' for name in names)}")
+            agent_refusals.migrate(conn)
+    await world.h.store.submit(change)
+
+
+async def row_of(world, incident):
+    return await world.read(lambda conn: dict(conn.execute("SELECT * FROM v2_agent_refusals WHERE incident=?", (incident,)).fetchone()))
+
+
 async def listed(world):
     return (await world.guard.list_stops({"_auth_context": world.auth(SEAT_A)}))["stops"]
 
@@ -1109,8 +1220,115 @@ async def told(world, stream_id=SEAT_A):
         "SELECT body FROM v2_outbound_notices WHERE kind='agent_stop' AND recipient_stream_id=? ORDER BY rowid", (stream_id,))])
 
 
+async def questions(world):
+    return [body for body in await told(world) if "Ask the operator: second rejection" in body]
+
+
+async def rulings(world):
+    return await world.read(lambda conn: [tuple(row) for row in conn.execute(
+        "SELECT json_extract(metadata,'$.result'), reason FROM v2_routing_integrity_audit WHERE event_type='agent_stop_ruled' ORDER BY rowid")])
+
+
 async def lead(world):
     return (await rpc(world.h, "thread.show", OPERATOR, thread_id=world.h.thread))["lead"]
+
+
+async def give(world, stream_id=SENDER, thread=None, by=None):
+    await rpc(world.h, "thread.lead.set", world.auth(by) if by else OPERATOR, thread_id=thread or world.h.thread, stream=stream_id)
+
+
+async def merge(world, source, survivor):
+    args = dict(thread_id=source, survivor_id=survivor)
+    plan = await rpc(world.h, "thread.merge.preview", OPERATOR, **args)
+    return await rpc(world.h, "thread.merge", OPERATOR, **args, request_id=f"join-{source}", reason="Related",
+                     expected_revision=plan["expected_revision"], expected_survivor_revision=plan["expected_survivor_revision"])
+
+
+def test_an_agent_is_stopped_also_while_the_thread_of_another_refusal_cannot_be_read(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        await flag(world)
+        await forget(world, "thread_id")
+
+        def broken(*_):
+            raise RuntimeError("not now")
+        monkeypatch.setattr(thread_leads, "last_led", broken)
+        assert await flag(world, SENDER) == world.h.store.agents.stop(SENDER)["episode_id"]
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_the_thread_of_an_open_agent_is_not_settled_yet(tmp_path, monkeypatch) -> None:
+    """While it is open it can still be made the lead of a thread."""
+    async def scenario(world):
+        incident = await flag(world, SENDER)
+        await world.guard.tick()
+        assert (await row_of(world, incident))["thread_id"] is None
+        other = await opened(world.h, "Another thread")
+        await give(world, SENDER, other)
+        await close(world, SENDER)
+        await world.guard.tick()
+        assert (await row_of(world, incident))["thread_id"] == other
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_the_desk_hears_once_how_many_old_refusals_were_recorded(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        async def earlier(*names, event="agent_stopped"):
+            def write(conn):
+                with conn:
+                    conn.executemany("INSERT INTO v2_routing_integrity_audit VALUES (?,?,?,?,'daemon:agent_stop','refused:x',?,?)", [
+                        (f"{event}-{name}", "localhost:old", name, event, json.dumps({"stop_cause": "refusal"}) if event.endswith("lifted")
+                         else "{", "2020-01-01T00:00:00Z") for name in names])
+            await world.h.store.submit(write)
+            await renew(world)
+            for _ in range(2):
+                await world.guard.tick()
+
+        async def lines():
+            return [body.partition("\n")[2] for body in await told(world) if "from before this version" in body]
+        await flag(world)
+        await earlier()
+        assert await lines() == []
+        await earlier("old-1", "old-2", "old-3")
+        several = "3 refusals from before this version were recorded. They hold up no thread and need no ruling."
+        assert await lines() == [several] and len(await listed(world)) == 1
+        await earlier()
+        # After a step back to that version and forward again only what is new counts.
+        await earlier("old-4")
+        assert await lines() == [several, "1 refusal from before this version was recorded. It holds up no thread and needs no "
+                                 "ruling."]
+        await earlier("old-5", event="agent_stop_lifted")
+        # A ruling that nobody needs is one like any other.
+        assert (await rule(world, "old-1"))["thread_id"] is None and len(await lines()) == 2
+    judged(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("heard", ["alone", "in a list"])
+def test_the_desk_hears_once_more_of_a_stop_that_needs_a_ruling_now(tmp_path, monkeypatch, heard) -> None:
+    """An earlier version told it to lift the stop or to replace the agent, and that is refused now."""
+    async def scenario(world):
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_stop, "_record", lambda *_: None)
+            incident = await flag(world)
+
+        def old(conn):
+            with conn:
+                if heard == "in a list":
+                    agent_stop.tell(conn, {"stream_id": "", "episode_id": incident, "parent_stream_id": None}, f"{incident}:refusal",
+                                    "1 agents are stopped.")
+                conn.execute("DROP TABLE v2_agent_refusals")
+        await world.h.store.submit(old)
+        before = await told(world)
+        async def heard_at():
+            return await world.read(lambda conn: conn.execute("SELECT notified_at FROM v2_routing_integrity").fetchone()[0])
+        for start in range(2):  # Every start fills the table, and only the first one makes the row.
+            await world.h.store.submit(lambda conn: (agent_refusals.migrate(conn), conn.commit()))
+            assert (await heard_at() is None) is (start == 0)
+            for _ in range(2):
+                await world.guard.tick()
+        [line] = (await told(world))[len(before):]
+        assert SEAT_B in line and agent_stop.command(incident) in line and "\n1 agent is stopped.\n" in line
+        assert (await row_of(world, incident))["holds"] == 1 and len(await listed(world)) == 1
+    judged(tmp_path, monkeypatch, scenario)
 
 
 def test_the_line_about_old_refusals_waits_for_a_desk(tmp_path, monkeypatch) -> None:
@@ -1126,6 +1344,20 @@ def test_the_line_about_old_refusals_waits_for_a_desk(tmp_path, monkeypatch) -> 
     judged(tmp_path, monkeypatch, scenario)
 
 
+def test_a_thread_that_cannot_be_read_never_costs_the_stop(tmp_path, monkeypatch, caplog) -> None:
+    async def scenario(world):
+        def broken(*_):
+            raise thread_leads.ThreadLeadError("thread_lead_record_incomplete")
+        monkeypatch.setattr(thread_leads, "lead_thread_of", broken)
+        with caplog.at_level(logging.ERROR):
+            incident = await flag(world)
+        assert world.h.store.agents.stop(SEAT_B)["episode_id"] == incident and len(await told(world)) == 1
+        assert "thread of a refused agent" in caplog.text
+        # The record of the run still names its thread afterwards.
+        assert (await listed(world))[0]["thread_id"] == world.h.thread
+    judged(tmp_path, monkeypatch, scenario)
+
+
 async def resumed(world, provider, native=NATIVE):
     terminal = Terminal(world)
     error = await refused(SpawnCtl(world.store, world.sessions, tmux=terminal).spawn({
@@ -1134,6 +1366,340 @@ async def resumed(world, provider, native=NATIVE):
         "request_id": "again", "idempotency_key": "again", "_auth_context": await world.auth(DESK)}, HOST))
     assert terminal.effects == []
     return error.code
+
+
+# -- the ruling ------------------------------------------------------------
+
+def test_only_the_desk_rules_and_only_on_a_known_incident(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        incident = await flag(world)
+        for by in (SEAT_B, SENDER):
+            assert (await refused(rule(world, incident, by=by))).code == "agent_stop_desk_only"
+        assert (await refused(rule(world, "agent-stop-unknown"))).code == "agent_stop_incident_unknown"
+        assert (await refused(rule(world, incident, "perhaps"))).code == "agent_stop_result_invalid"
+        assert (await refused(rule(world, incident, evidence=" "))).code == "agent_stop_evidence_required"
+        assert (await refused(rule(world, incident, same_work="agent-stop-unknown"))).code == "agent_stop_same_work_unknown"
+        assert await rulings(world) == []
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_the_same_ruling_twice_is_one_row(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        incident = await flag(world)
+        first = await rule(world, incident)
+        assert first | {"request_id": None} == await rule(world, incident) | {"request_id": None}
+        assert await rulings(world) == [("clean", "review-1")] and await questions(world) == []
+        # What was cleared stays cleared: the thread may have its new agent already.
+        assert (await refused(rule(world, incident, "refused"))).code == "agent_stop_ruled_clean"
+        [stop] = await listed(world)
+        assert (stop["ruling"], stop["closed"]) == ("clean", False)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_a_refusal_is_ruled_and_not_lifted(tmp_path) -> None:
+    async def scenario(world):
+        incident = (await report_stop(world))["incident"]
+        error = await refused(world.guard.lift_stop({"stream_id": AGENT, "cause": "refusal", "reason": "Checked",
+                                                     "_auth_context": await world.auth(DESK)}))
+        assert error.code == "agent_stop_rule_required" and f"agent-stop rule --incident {incident}" in str(error)
+        assert world.stop()["stop_cause"] == "refusal"
+    play(tmp_path, scenario)
+
+
+def test_the_messages_say_who_acts_next(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        await world.h.store.update_session(*SEAT_B.split(":"), parent_stream_id=SENDER)
+        incident = await flag(world, by=SENDER)
+        [desk], [parent] = await told(world), await told(world, SENDER)
+        common = ("The provider refused a turn of this agent, or its lead reported one. It is stopped. "
+                  "Its thread gets no other agent before the front desk has ruled.")
+        command = f"agent-orch agent-stop rule --incident {incident} --result clean|refused --evidence REF"
+        assert common in desk and "Assign an independent reviewer now. Do not ask the operator." in desk and command in desk
+        assert common in parent and "Assign" not in parent and "agent-stop rule" not in parent
+        assert "--same-work" not in desk and "lift" not in desk + parent
+        error = await refused(world.h.store.agents.change(SEAT_B, world.h.store.submit(
+            lambda conn: agent_stop.gate_report(conn, SEAT_B, None, None))))
+        assert "file it again" not in str(error)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_two_reports_of_one_closed_run_are_one_incident(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        await close(world)
+        incident = await flag(world)
+        await renew(world)
+        assert await flag(world) == incident and len(await listed(world)) == 1
+    judged(tmp_path, monkeypatch, scenario)
+
+
+# -- the second rejection --------------------------------------------------
+
+async def word(world, key="operator-word"):
+    """A real message of the operator on this thread."""
+    await rpc(world.h, APPEND, thread_id=world.h.thread, request_id=key, input="Go on with it")
+    return key
+
+
+async def again(world):
+    """A first refusal that was cleared, and then the new agent of the thread refuses as well."""
+    first = await flag(world)
+    await close(world)
+    await rule(world, first)
+    await give(world)
+    return first, await flag(world, SENDER)
+
+
+def test_a_second_refusal_on_a_thread_names_the_first(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        first, second = await again(world)
+        assert first in (await told(world))[-1] and "--same-work" in (await told(world))[-1]
+        [stop] = await listed(world)
+        assert (stop["incident"], stop["earlier"]) == (second, [first])
+        error = await refused(rule(world, second))
+        assert error.code == "agent_stop_same_work_required" and first in str(error)
+        # Another work is a first refusal of its own.
+        assert (await rule(world, second, same_work="no"))["ask_operator"] is False
+        assert await questions(world) == []
+        await rpc(world.h, "thread.lead.clear", OPERATOR, thread_id=world.h.thread)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("at_once", [False, True])
+def test_the_same_work_refused_again_asks_the_operator(tmp_path, monkeypatch, at_once) -> None:
+    async def scenario(world):
+        first, second = await again(world)
+        early = await word(world, "before-the-question")
+        if at_once:
+            # The question is asked with this ruling, so no earlier word can answer it.
+            assert (await refused(rule(world, second, same_work=first, operator=early))).code == "agent_stop_operator_invalid"
+            assert len(await questions(world)) == 1
+        else:
+            assert (await refused(rule(world, second, same_work=first))).code == "agent_stop_operator_required"
+            # It is stored before the answer, so a later word does not take it back.
+            assert (await refused(rule(world, second, same_work="no"))).code == "agent_stop_changed"
+            assert (await refused(rule(world, second, same_work=first, operator=early))).code == "agent_stop_operator_invalid"
+        assert (await listed(world))[0]["ask_operator"] is True and [row[0] for row in await rulings(world)] == ["clean"]
+        proof = await word(world)
+        for _ in range(2):
+            await rule(world, second, same_work=first, operator=proof)
+        [question] = await questions(world)
+        assert first in question
+        await close(world, SENDER)
+        await world.h.sessions.open(*SEAT_B.split(":"), provider="claude", pane_status="pane_alive")
+        await world.h.sessions.refresh()
+        await give(world, SEAT_B)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_unverified_card_is_not_proof(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        world.h.ledger.questions_path = str(tmp_path / "notifications.db")
+        async with cards.services(world.h, tmp_path) as (notify, _):
+            incident = await flag(world)
+            await close(world)
+            await rule(world, incident, "refused")
+            asked = await notify.prompt({**cards._ask("choice", producer=SEAT_A), "_auth_context": world.auth(SEAT_A)})
+            assert asked["type"] == "prompt.ask.ok", asked
+            done = await notify.prompt({"type": "prompt.answer", "question_id": "choice", "request_id": "answer-choice",
+                                        "selections": ["yes"], "_auth_context": OPERATOR})
+            assert done["type"].endswith(".ok"), done
+            question_row = tags.question_row
+
+            def unverified(conn, reference):
+                row = dict(question_row(conn, reference))
+                answer = json.loads(row["answer"])
+                assert answer.pop("actor_verified") is True
+                return row | {"answer": json.dumps(answer)}
+            with monkeypatch.context() as patch:
+                patch.setattr(tags, "question_row", unverified)
+                assert (await refused(rule(world, incident, operator="choice"))).code == "agent_stop_operator_invalid"
+            await rule(world, incident, operator="choice")
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_one_question_for_all_rejections_of_one_work(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        first, second = await again(world)
+        await rule(world, second, "refused", same_work=first)
+        await rule(world, first) # A repeat changes nothing.
+        assert len(await questions(world)) == 1
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_after_clean_the_ruling_stays_as_it_is(tmp_path, monkeypatch) -> None:
+    """The work may go on already, so nobody can say afterwards that it had been refused before."""
+    async def scenario(world):
+        first, second = await again(world)
+        await rule(world, second, same_work="no")
+        ruled = await row_of(world, second)
+        for late in (dict(same_work=first), dict(result="refused", same_work="no"), dict(result="refused", same_work=first)):
+            assert (await refused(rule(world, second, **late))).code == "agent_stop_ruled_clean"
+        answer = await rule(world, second, same_work="no")
+        assert answer["result"] == "clean" and answer["ask_operator"] is False
+        assert await row_of(world, second) == ruled and await questions(world) == []
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_a_late_ruling_never_replaces_a_newer_one(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        incident = await flag(world)
+        await close(world)
+        before = await row_of(world, incident)
+        await rule(world, incident)
+        ruled = await row_of(world, incident)
+        for fields in (dict(rejected_at="later"), dict(same_work="first"), dict(cleared_at="later", evidence="x", proof="y")):
+            with pytest.raises(VerbError, match="Another ruling came first"):
+                await world.read(lambda conn, fields=fields: agent_stop._set(conn, dict(before), "cleared_at", **fields))
+        assert await row_of(world, incident) == ruled
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_a_question_that_was_asked_before_the_earlier_work_was_named_is_the_question(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        first, second = await again(world)
+        await rule(world, second, "refused", same_work="no")
+        answer = await word(world)
+        assert (await refused(rule(world, second, same_work=first))).code == "agent_stop_operator_required"
+        assert len(await questions(world)) == 1 and (await row_of(world, first))["asked_at"] is None
+        await rule(world, second, same_work=first, operator=answer)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+async def damage(world, incident, **fields):
+    """What no writer of the service does: a field that is set gets another value."""
+    def change(conn):
+        with conn:
+            conn.execute("DROP TRIGGER v2_agent_refusals_set")
+            for name, value in fields.items():
+                conn.execute(f"UPDATE v2_agent_refusals SET {name}=? WHERE incident=?", (value, incident))
+            agent_refusals.migrate(conn)
+    await world.h.store.submit(change)
+
+
+async def third(world, same_work="no", **fields):
+    """A second refusal is cleared as well, and then the third agent of the thread refuses."""
+    first, second = await again(world)
+    if same_work == "first":
+        assert (await refused(rule(world, second, same_work=first))).code == "agent_stop_operator_required"
+        fields["operator"] = await word(world, "second-answer")
+    await rule(world, second, same_work=first if same_work == "first" else same_work, **fields)
+    await close(world, SENDER)
+    host, name = SEAT_B.split(":")
+    await world.h.sessions.open(host, name, provider="claude", pane_status="pane_alive", claude_session_id="third-native")
+    await world.h.sessions.refresh()
+    await give(world, SEAT_B)
+    return first, second, await flag(world)
+
+
+@pytest.mark.parametrize("result", ["clean", "refused"])
+@pytest.mark.parametrize("other", ["second", "no"])
+def test_a_ruling_never_names_another_work_than_the_one_stored(tmp_path, monkeypatch, other, result) -> None:
+    async def scenario(world):
+        first, second, last = await third(world)
+        assert (await listed(world))[0]["earlier"] == [first, second]
+        assert (await refused(rule(world, last, same_work=first))).code == "agent_stop_operator_required"
+        answer, before = await word(world), await row_of(world, last)
+        error = await refused(rule(world, last, result, same_work=second if other == "second" else "no", operator=answer))
+        assert error.code == "agent_stop_changed" and first in str(error)
+        assert await row_of(world, last) == before and (await row_of(world, second))["asked_at"] is None
+        await rule(world, last, same_work=first, operator=answer)
+        ruled = await row_of(world, last)
+        for late in (second, "no"):
+            error = await refused(rule(world, last, same_work=late, operator=answer))
+            assert error.code == "agent_stop_ruled_clean" and first in str(error)
+        await rule(world, last, same_work=first, operator=answer)
+        assert await row_of(world, last) == ruled and len(await questions(world)) == 1
+    judged(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("hours, zone, older", [(-1, 5, True), (-1, 0, True), (0, -5, False), (0, 0, False), (0, None, False)])
+def test_the_time_of_a_refusal_counts_as_an_instant(tmp_path, monkeypatch, hours, zone, older) -> None:
+    """An earlier version can have written it in another form. What cannot be read is never older than an answer."""
+    from datetime import datetime, timedelta, timezone
+
+    async def scenario(world):
+        first, _, last = await third(world, "first")
+        at = "no time" if zone is None else (datetime.now(timezone.utc) + timedelta(hours=hours)).astimezone(
+            timezone(timedelta(hours=zone))).isoformat(timespec="microseconds")
+        await damage(world, last, refused_at=at)
+        ruling = rule(world, last, same_work=first, operator="second-answer")
+        if older:
+            await ruling
+        else:
+            assert (await refused(ruling)).code == "agent_stop_operator_invalid"
+        assert len([body for body in await told(world) if "Ask the operator again" in body]) == (not older)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_an_answer_from_before_the_question_never_counts(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        incident = await flag(world)
+        await close(world)
+        answer = await word(world)
+        await rule(world, incident, "refused")
+        assert (await refused(rule(world, incident, operator=answer))).code == "agent_stop_operator_invalid"
+        await damage(world, incident, asked_at="no time")
+        assert (await refused(rule(world, incident, operator=answer))).code == "agent_stop_operator_invalid"
+    judged(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("name", ["asked_at", "refused_at"])
+def test_no_answer_counts_when_a_time_is_at_the_edge_of_the_calendar(tmp_path, monkeypatch, name) -> None:
+    async def scenario(world):
+        first, second = await again(world)
+        assert (await refused(rule(world, second, same_work=first))).code == "agent_stop_operator_required"
+        await damage(world, first if name == "asked_at" else second, **{name: "0001-01-01T00:00:00+05:00"})
+        ruling = rule(world, second, same_work=first, operator=await word(world))
+        assert (await refused(ruling)).code == "agent_stop_operator_invalid"
+    judged(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("cleared", [True, False])
+def test_a_new_desk_is_not_asked_once_more(tmp_path, monkeypatch, cleared) -> None:
+    async def scenario(world):
+        h = world.h
+        first, _, last = await third(world, "first")
+        assert (await refused(rule(world, last, same_work=first))).code == "agent_stop_operator_required"
+        answer = await word(world, "third-answer")
+        if cleared:
+            await rule(world, last, same_work=first, operator=answer)
+        assert len([body for body in await told(world) if "Ask the operator again" in body]) == 1
+        host, name = SENDER.split(":")
+        h.gen[SENDER] = (await h.sessions.open(host, name, provider="claude", pane_status="pane_alive"))["session_generation"]
+        await h.sessions.refresh()
+        await h.store.recover_assistant_binding(name=h.composite.config.name, target_stream_id=SENDER, target_generation=h.gen[SENDER])
+        await h.composite.load_binding()
+        if cleared:
+            assert (await rule(world, last, by=SENDER, same_work=first, operator=answer))["ask_operator"] is False
+        else:
+            assert (await refused(rule(world, last, by=SENDER, same_work=first))).code == "agent_stop_operator_required"
+        assert not [body for body in await told(world, SENDER) if "Ask the operator again" in body]
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_every_rejection_stays_in_the_history(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        incident = await flag(world)
+        await close(world)
+        for review in ("review-1", "review-2", "review-2"):
+            await rule(world, incident, "refused", evidence=review)
+        assert await rulings(world) == [("refused", "review-1"), ("refused", "review-2")] and len(await questions(world)) == 1
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_a_refusal_after_a_merge_names_the_first_of_the_other_thread(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        h = world.h
+        first = await flag(world)
+        await close(world)
+        await rule(world, first)
+        other = await opened(h, "Another thread")
+        await give(world, SENDER, other)
+        await merge(world, h.thread, other)
+        second = await flag(world, SENDER)
+        assert first in (await told(world))[-1] and (await listed(world))[0]["earlier"] == [first]
+        assert (await refused(rule(world, second))).code == "agent_stop_same_work_required"
+    judged(tmp_path, monkeypatch, scenario)
 
 
 # -- one place for each effect ---------------------------------------------

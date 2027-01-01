@@ -1298,6 +1298,7 @@ async def run(args: argparse.Namespace) -> int:
     )
     from codex_guard import CodexGuard
     codex_guard = store.agents.guard = CodexGuard(store, sessions, local_host=args.local_host)
+    codex_guard.thread_ledger = server.thread_ledger
     server.handlers.update(codex_guard.wire_handlers())
     server.handlers.update(blobs.wire_handlers())
     # The blob store owns partial upload state; the server tears a closed
