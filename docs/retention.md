@@ -47,7 +47,11 @@ for its two-argument `json_valid` index. Check the installed interpreter before 
 
 The existing session/event/schedule retention budgets and cadence are unchanged.
 Receipt/route input work has its own fixed ceiling; a low legacy batch setting
-can reduce work, never increase the fixed limits. No routine pass runs `VACUUM`
+(`PENTACLE_RETENTION_BATCH`) can reduce work, never increase the fixed limits.
+The cadence reads `PENTACLE_RETENTION_INTERVAL_S` (21600, six hours),
+`PENTACLE_RETENTION_FIRST_DELAY_S`, `PENTACLE_RETENTION_BATCH`,
+`PENTACLE_RETENTION_MAX_ROWS` (20000), `PENTACLE_RETENTION_TAIL_KEEP` and
+`PENTACLE_RETENTION_VACUUM_MIN_BYTES` (67108864). The 30 days can’t be changed. No routine pass runs `VACUUM`
 or `wal_checkpoint(TRUNCATE)`. Existing safe checkpoint behavior is unchanged;
 freelist and file-size reporting remain available. Compact only in a separately
 owned offline maintenance window.
