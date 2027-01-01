@@ -19,6 +19,16 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+### Chats and threads
+
+- The private start of a thread’s new agent no longer appears as the latest message in lists and chats.
+- When your assistant keeps a thread open until a date, it is no longer asked about it again every six hours. A decision an agent took from its own answer no longer counts as unfinished once later progress is saved.
+
+### Setup and work
+
+- If the service refuses a model change for your assistant during startup or shutdown, the command asks you to try again later. A request that reaches the service after startup runs normally. The command checks for an unfinished change before confirming that your assistant already uses the model you chose.
+- Model comparisons now show how many samples were dropped since startup and make clear that they track model choices, not delivery. A client can recognize its own thread agent change after a lost reply by reading `replacement.request_id` with the same operator login.
+
 ## 2027-01-01
 
 ### Chats and threads
@@ -27,8 +37,6 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - When you change a thread’s agent, the request you enter appears once in the conversation after the new agent takes over. Pending replies follow the confirmed lead.
 - If an update starts or the default agent changes while a thread is opening, the thread can still finish opening. If no lane fits, your assistant can leave the thread outside the existing lanes.
 - A reply to a private reminder stays hidden even when delivery confirmation arrives late. Pasting the reminder yourself keeps the reply visible.
-- The private start of a thread’s new agent no longer appears as the latest message in lists and chats.
-- When your assistant keeps a thread open until a date, it is no longer asked about it again every six hours. A decision an agent took from its own answer no longer counts as unfinished once later progress is saved.
 - A shared answer stays linked to both questions if the clock moves back. A lead saving an outdated completion gets the current message reference.
 - Calculating time worked on lanes no longer pauses the service. A thread with a lead keeps its discussion separate from published updates.
 - On iPhone, record a video with the camera and send it where [video sending is on](docs/chat_protocol.md#sending-from-the-operator). It can be up to 200 MB, about 2 minutes, and is also saved to Photos if you allow the app to save there. A video shows **Sent** once it has arrived.
@@ -39,8 +47,6 @@ stays authoritative; see [releasing](docs/releasing.md)):
 ### Setup and work
 
 - On a new installation, threads your assistant opens start on Fable with Claude or Astra with Codex. Setup no longer copies your assistant’s model for them. An installation set up with 3.1.0 keeps its saved model until you [choose another](docs/assistant.md#3-check-automatic-threads).
-- If the service refuses a model change for your assistant during startup or shutdown, the command asks you to try again later. A request that reaches the service after startup runs normally. The command checks for an unfinished change before confirming that your assistant already uses the model you chose.
-- Model comparisons now show how many samples were dropped since startup and make clear that they track model choices, not delivery. A client can recognize its own thread agent change after a lost reply by reading `replacement.request_id` with the same operator login.
 - An item in Atlas lists the agents working right now first.
 - If a thread review is missing a field or includes one that isn’t allowed, the error explains the problem. The command help now says to submit the review and change the hold in separate steps. If an agent fails to start for a new automatic thread, your assistant gets the reason when the service has one.
 - The JSON output of assistant setup no longer contains `new_threads`.
