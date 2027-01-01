@@ -633,14 +633,31 @@ describes the implementation and live validation boundary.
 
 ## Stopped agents
 
-`agent.stop.list` and `agent.stop.lift` need the verified token of the bound front desk. Any other
-caller gets `agent_stop_desk_only`.
+`agent.stop.list`, `agent.stop.rule` and `agent.stop.lift` need the verified token of the bound front
+desk. Any other caller gets `agent_stop_desk_only`. `agent.stop.report` also takes the open agent that is
+the parent of the reported one. Anyone else gets `agent_stop_report_unauthorized`.
 
-- `agent.stop.list` returns `agent.stop.list.ok` with `stops`.
+- `agent.stop.list` returns `agent.stop.list.ok` with `stops`. A refusal also has `incident`, `thread_id`,
+  `closed`, `ruling` (`clean`, `refused` or null), `ask_operator` and the `earlier` incidents of its thread.
+  Refusals of closed agents stay in the list until they are ruled `clean`. Those taken over from a version
+  without rulings are not in it.
+- `agent.stop.report` takes `stream_id` and `reason`, one line of at most 200 characters. It returns
+  `agent.stop.report.ok` with `stream_id`, `incident` and `stopped`, which is false for a closed agent.
+  A repeat for the same run returns the same incident.
+- `agent.stop.rule` takes `incident`, `result` (`clean` or `refused`) and `evidence`, and when needed
+  `same_work` (an incident or `no`) and `operator` (a message of the operator, or the ID of a
+  question card that they answered). It returns
+  `agent.stop.rule.ok` with `incident`, `result`, `stream_id`, `thread_id` and `ask_operator`. It answers
+  `agent_stop_incident_unknown`, `agent_stop_ruled_clean` for `refused` or another `same_work` after `clean`,
+  `agent_stop_changed` for another `same_work` than the stored one,
+  `agent_stop_same_work_required`, `agent_stop_same_work_unknown`, `agent_stop_operator_required` or
+  `agent_stop_operator_invalid`. Before the last two a second rejection is stored.
+  It and `agent.stop.list` answer `agent_stop_thread_not_read` while the thread of a refusal cannot be read.
 - `agent.stop.lift` takes `stream_id`, `cause` (`model` or `refusal`) and `reason`. It returns
   `agent.stop.lift.ok` with `stream_id`, `cause` and `episode_id`. Without a reason it answers
   `agent_stop_reason_required`, without a stop `agent_not_stopped`, and `agent_stop_changed` when
-  the agent is stopped for another cause than the named one.
+  the agent is stopped for another cause than the named one. A refusal is not lifted and answers
+  `agent_stop_rule_required`.
 
 A satellite may add `model_guard` to `event.push`, only together with a valid `source_host_proof`.
 The acknowledgement carries `model_guard` with the stored `places` and the open requests `asked`.

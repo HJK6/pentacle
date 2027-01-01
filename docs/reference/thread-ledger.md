@@ -1580,9 +1580,10 @@ finish it. A scheduled deferral does not free the seat.
 | `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired, a prepared transfer target or the seat of another private direct thread. |
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
 | `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
+| `thread_refusal_unruled` | An agent in this thread was stopped because its AI provider refused the work. Until the front desk has ruled on it with `agent-orch agent-stop rule`, the thread gets no other lead and is not merged. See [After a refusal](../../services/chat-stream-v2/README.md#after-a-refusal). |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
-| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command or setting repairs it. Report the damaged thread. |
+| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park`, `finish` and every merge of or into that thread, because the daemon cannot identify the seat it named. No thread command or setting repairs it. Report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
 ### Replace a thread's agent
@@ -1672,6 +1673,7 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 | `thread_replace_required` | This agent leads a thread. Use `thread replace` instead of `spawn --handoff`. |
 | `thread_ledger_unauthorized` | The caller is not the operator, the bound desk or the living lead of this thread. |
 | `thread_replacement_pending` | A replacement of this thread is already running, or this message waits for its end. |
+| `thread_refusal_unruled` | An agent in this thread was stopped because its AI provider refused the work. Replace its agent after the front desk has ruled. |
 | `thread_replacement_unchanged` | The living agent already has this selection. Its own request may keep it. |
 | `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run, or it asked for its own replacement and is no longer alive. The operator and the desk can still replace a dead agent. |
 | `thread_replacement_invalid` | The request is malformed, or the model of the current agent is unknown and none was given. |
