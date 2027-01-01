@@ -236,7 +236,7 @@ class StartThreads:
             return
         server, stream = self.ledger.server, f"{host}:{session_name}"
         try:
-            row = await server.store.submit(lambda conn: conn.execute(
+            row = await server.store.read_feature(lambda conn: conn.execute(
                 """SELECT t.event_id FROM sessions s JOIN session_event_tail t
                        ON t.stream_id=? AND t.session_created_at=s.created_at
                    WHERE s.host=? AND s.session_name=? AND json_extract(t.event_json,'$.kind') IN ('USER','TELL')
