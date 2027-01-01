@@ -16,7 +16,12 @@ NOTICE_KIND = "thread_delivery"  # The one outbox carrier for resolver deliverie
 ACTIONS = frozenset({"request", "rows.list", "rows.set", "rows.remove"})
 WRITES = frozenset({"request", "rows.set", "rows.remove"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
-FLOOR = ("request", "blocked")
+# What always reaches the lane owner at once, and how a refusal names it.
+FLOOR = {
+    ("request", "blocked"): "a request that blocks",
+    ("failure", "report"): "a report of a failure",
+    ("lane_update", "lane_blocked"): "the news that a lane is blocked",
+}
 ROW_KINDS = frozenset({"request"})
 ROW_TIMINGS = ("immediate", "record_only", "dropped")
 MAX_WORDS = 2000
@@ -225,16 +230,16 @@ def rows(conn, composite, action, args, *, role, actor, generation):
         return {"lane": lane, "rows": listed, "text": "\n".join(map(_row_line, listed))}
 
     kind, detail, timing = args.get("kind"), args.get("detail"), args.get("timing")
-    if kind not in ROW_KINDS and (kind, detail) not in {("failure", "report"), ("lane_update", "lane_blocked")}:
+    if kind not in ROW_KINDS and (kind, detail) not in FLOOR:
         raise ValueError("thread_rows_kind_unavailable: this event kind has no editable lane rows")
     if not isinstance(detail, str) or not tags.GENERIC_ID.fullmatch(detail):
         raise ValueError("thread_rows_invalid")
-    floor = (kind, detail) in {FLOOR, ("failure", "report"), ("lane_update", "lane_blocked")}
+    floor = (kind, detail) in FLOOR and f"thread_rows_floor: {FLOOR[kind, detail]} always reaches the lane owner at once"
     if action == "rows.set":
         if timing not in ROW_TIMINGS and timing != "next_wake":
             raise ValueError("thread_rows_invalid")
         if floor and timing != "immediate":
-            raise ValueError("thread_rows_floor: blocked requests always reach the lane owner immediately")
+            raise ValueError(floor)
         if not led:
             raise ValueError("thread_rows_unled: the lane has no lead to receive its rows")
         row = subscriptions.save_lane_row(conn, lane, kind, detail, timing, actor)
@@ -249,7 +254,7 @@ def rows(conn, composite, action, args, *, role, actor, generation):
         conn.execute(f"DELETE FROM {LEADS} WHERE row_id=?", (identity,))
         return {"removed": True, "text": "Row removed. The default applies again."}
     if floor:
-        raise ValueError("thread_rows_floor: blocked requests always reach the lane owner immediately")
+        raise ValueError(floor + ". This default row cannot be removed")
     if any((item["kind"], item["detail"]) == (kind, detail) for item in defaults):
         raise ValueError("thread_rows_default: default rows cannot be removed")
     return {"removed": False, "text": "No matching row."}

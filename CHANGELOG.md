@@ -33,6 +33,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - The help for `agent-orch spawn --resume` names Cursor too. Reopening a closed Cursor agent already worked.
 - The settings check lists the settings for videos and for keeping old chats by name, each as set or not set.
 - A subscription to failures is refused, because it never delivered anything. A failure still goes to the agent that gave the work and to the owner of its lane. Rows saved earlier show as inactive and can be removed.
+- When a lane setting that must stay immediate is refused, the message names the right event: a request that blocks, a report of a failure or the news that a lane is blocked.
 
 ## 2027-01-01
 

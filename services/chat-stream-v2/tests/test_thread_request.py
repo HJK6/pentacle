@@ -216,9 +216,16 @@ def test_lead_edits_only_its_own_lane_rows_above_the_floor(tmp_path):
             with pytest.raises(ValueError) as refused:
                 await ledger.request("rows.set", args, lead)
             assert str(refused.value).startswith(code)
-        with pytest.raises(ValueError) as refused:
-            await ledger.request("rows.remove", {"lane": LANE, "kind": "request", "detail": "blocked"}, lead)
-        assert str(refused.value).startswith("thread_rows_floor")
+        for kind, detail, words in (("request", "blocked", "a request that blocks"), ("failure", "report", "a report of a failure"),
+                                    ("lane_update", "lane_blocked", "the news that a lane is blocked")):
+            row = {"lane": LANE, "kind": kind, "detail": detail}
+            with pytest.raises(ValueError) as refused:
+                await ledger.request("rows.set", {**row, "timing": "record_only"}, lead)
+            assert str(refused.value) == f"thread_rows_floor: {words} always reaches the lane owner at once"
+            with pytest.raises(ValueError) as refused:
+                await ledger.request("rows.remove", row, lead)
+            assert str(refused.value) == (f"thread_rows_floor: {words} always reaches the lane owner at once. "
+                                          "This default row cannot be removed")
         with pytest.raises(ValueError) as refused:
             await ledger.request("rows.list", {"lane": LANE}, h.peer())
         assert str(refused.value).startswith("thread_ledger_unauthorized")
