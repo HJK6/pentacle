@@ -54,7 +54,8 @@ class Desk(fm.FdCell):
             "--credential-file", str(self.operator_token), "--physical-host", LOCAL_HOST, "--name", "Nova",
             "--provider", "claude", "--private-workspace", str(self.workspace),
             "--instructions-file", str(self.instructions), *extra], capture_output=True, text=True, timeout=200,
-            env={**rm.cli_env(self.cell, None), "PYTHONPATH": os.environ["PYTHONPATH"]})
+            env={**rm.cli_env(self.cell, None),
+                 "PYTHONPATH": os.environ.get("PYTHONPATH", str(ROOT / "services" / "agent-orch"))})
         assert done.returncode == 0, done.stderr
         assert extra or f"Nova will run {FIRST}. To choose another model, add --model and --effort." in done.stderr
         return json.loads(done.stdout)
