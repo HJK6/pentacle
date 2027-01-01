@@ -204,9 +204,11 @@ home path, account name or host name:
 `version` and `doctor` hold the `--json` outputs of each pass. Doctor's JSON
 omits credentials, URLs and personal names; review the file once more before
 freezing it. Freeze it (`chmod 444`), then hash it with `shasum -a 256`. The
-SHA256 goes into the manifest entry through `--evidence`; the entry's `commit`,
-`tested_update_from` and `changelog_sections` must equal the receipt's `c2`,
-`start` and `changelog_section`.
+SHA256 goes into the manifest entry through `--evidence`. The entry's `commit`
+and `changelog_sections` must equal the receipt's `c2` and `changelog_section`.
+Its `tested_update_from` must name the receipt's `start`: as the version of
+that stable release, or as the same full commit ID. A start that is not a
+stable release can only be named by its commit ID.
 
 Clean up: stop every process the rehearsal started, `tmux -S "$R/tmux.sock"
 kill-server`, confirm both ports are free, and remove `$R`.
