@@ -441,6 +441,56 @@ def test_a_reopened_thread_gives_its_lead_the_chat(tmp_path, monkeypatch, known)
     _run(tmp_path, run, front_desk=True)
 
 
+@pytest.mark.parametrize("parent", [True, False])
+@pytest.mark.parametrize("words", ["Look at the map.", "Look at the map. " * 40])
+@pytest.mark.parametrize("native", [True, False])
+def test_each_start_of_a_thread_is_marked_and_no_words_of_a_person(tmp_path, monkeypatch, native, words, parent):
+    """By any way in and at any length, with the sender line of a parent or without one."""
+    from unittest.mock import AsyncMock
+    from start_threads import StartThreads
+    from thread_turns import mark_private_line
+
+    async def body(h, client, read, hand_over):
+        h.store.mark_last_line, h.store.on_spawn_delivered = mark_private_line, StartThreads.launched
+        brief = SpawnCtl._compose_spawn_brief(words, parent_stream_id="fixture:desk" if parent else "", spawn_id="any-key")
+        wire, receipt = await h.server.spawnctl._prepare_brief(brief, AsyncMock(), stage_host="fixture", delivery_receipt={},
+                                                               native_initial_prompt=native)
+        assert receipt["transport"] == ("native_argv" if native else "staged" if len(words) > 256 else "direct")
+
+        async def first_seen(name, text, *, desk=True, thread=h.first["thread_id"], started=True):
+            """The marks of a chat in which these texts came in, one after the other."""
+            stream = "fixture:" + name
+            await h.store.open_session("fixture", name, provider="claude", pane_status="pane_alive")
+            if started:
+                await h.store.set_spawn_outcome("fixture", name, "delivered", request_id="any-key", delivery_receipt=receipt,
+                    start_thread={"front_desk": desk, **({"thread_id": thread} if thread else {"no_thread_reason": "Check"})})
+            for number, item in enumerate(text):
+                await says(h, stream, item, f"{name}-{number}", role="user")
+            rows = await h.store.project_session_events(await h.store.fetch_session_event_tail(stream, limit=30))
+            return [row["raw"].get("private_thread_start", False) for row in rows]
+
+        # The start itself, and the same words again from a person who types them in the terminal.
+        assert await first_seen("start", [wire, wire, wire + " And the legend?"]) == [True, False, False]
+        # A person who writes first, with words that begin like the start, equal a part of it or hold it.
+        assert await first_seen("longer", [wire + " And the legend?"]) == [False]
+        assert await first_seen("shorter", [wire[:-1]]) == [False]
+        assert await first_seen("quoted", ["> " + wire]) == [False]
+        # The very words of a start, in a chat that the service did not start with them.
+        assert await first_seen("person", [wire], started=False) == [False]
+        assert await first_seen("no-thread", [wire], thread=None) == [False]
+        assert await first_seen("not-the-desk", [wire], desk=False) == [False]
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("binding", ["client_origin", "optimistic_id", "request_id", "receipt_id"])
+def test_what_an_app_sent_is_never_taken_for_a_start(monkeypatch, binding):
+    import thread_turns
+
+    monkeypatch.setattr(thread_turns.tags, "bound_event", lambda *args: pytest.fail("nothing to look up"))
+    event = {"kind": "USER", "text": "Look at the map.", "daemon_seq": 1, "raw": {}, binding: "app"}
+    assert thread_turns.mark_private_line(None, event) is event
+
+
 @pytest.mark.parametrize("delivered", [True, False])
 def test_reopening_start_is_private_in_chat_and_after_another_lead(tmp_path, monkeypatch, delivered):
     from unittest.mock import AsyncMock

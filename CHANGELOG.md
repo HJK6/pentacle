@@ -21,7 +21,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ### Chats and threads
 
-- The private start of a thread’s new agent no longer appears as the latest message in lists and chats.
+- The private start of a thread’s new agent no longer appears as the latest message in lists and chats, also when the agent runs on Codex or the start is short. Starts from before the update disappear too.
 - When your assistant keeps a thread open until a date, it is no longer asked about it again every six hours. A decision an agent took from its own answer no longer counts as unfinished once later progress is saved.
 - When your assistant reopens a thread with `--home-lane null`, the thread comes back without a lane, as a new thread does. The help names this choice.
 - In a private thread whose agent is gone, recovering a waiting message no longer starts a new agent. It is refused like any other new start there, and the thread stays readable.

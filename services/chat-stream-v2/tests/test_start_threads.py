@@ -666,7 +666,8 @@ class Transcript(Proof):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settled", ["at once", "after a restart"])
 @pytest.mark.parametrize("private", [True, False])
-async def test_the_private_start_of_a_thread_leaves_the_summary(env, private, settled):
+@pytest.mark.parametrize("prompt", ["Look. " * 1000, "Look."])
+async def test_the_private_start_of_a_thread_leaves_the_summary(env, prompt, private, settled):
     """The start is saved before it counts as delivered, so only afterwards it is known to be private."""
     desk = await Desk.open(env)
     frames, stream, settle = [], "peer:child", env.store.set_spawn_outcome
@@ -677,7 +678,7 @@ async def test_the_private_start_of_a_thread_leaves_the_summary(env, private, se
     desk.sessions.set_inventory_emitter(InventoryEmitter(desk.sessions, broadcast))
     desk.ctl.hosts, desk.ctl.submission_proof = Peer(desk.tmux), Transcript(desk)
     proof = desk.ctl.submission_proof
-    start = dict(host="peer", key="start", provider="claude", model="claude-opus-5-5", command="", prompt="Look. " * 1000,
+    start = dict(host="peer", key="start", provider="claude", model="claude-opus-5-5", command="", prompt=prompt,
                  **({"thread_id": await desk.thread()} if private else {"no_thread_reason": "Routine check"}))
     if settled == "at once":
         assert (await desk.spawn(**start))["type"] == "spawn.ok"
@@ -699,7 +700,8 @@ async def test_the_private_start_of_a_thread_leaves_the_summary(env, private, se
         await change(env.store, "UPDATE v2_stream_reservations SET expires_at=0")
         await desk.ctl.reconcile_spawn_intents()
     assert await desk.kept()
-    assert "pentacle-prompt-stage" in proof.summary
+    # A long start is staged as a file and the chat holds a pointer to it. A short one is there word for word.
+    assert ("pentacle-prompt-stage" in proof.summary) is (len(prompt) > 256) is ("Look." not in proof.summary)
 
     row = desk.sessions.get(stream)
     assert ("last_text" in row, "last_kind" in row) == (not private, not private)
