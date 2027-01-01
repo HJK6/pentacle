@@ -94,6 +94,43 @@ def test_confirmed_planner_survives_failed_registration_tick(tmp_path, monkeypat
     journey_of(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("end", ["refused", "closed"])
+def test_a_planner_that_ended_before_its_thread_gives_the_message_back(tmp_path, monkeypatch, end):
+    from test_home_idea_chat import CODEX, planner, planner_ends
+
+    async def body(h, client):
+        h.planner_provider = "codex"
+        await rpc(h, "setting.set", name=handover.tags.PLANNER, value=CODEX)
+        pane = planner(h, tmp_path, monkeypatch)
+        row, own = await say(h, client, "opening")
+        await classify(h, row, own, {"places": [{"new": "Travel"}]})
+        due = handover.deadline((await mark(h, "opening"))[0])
+        send = h.server.comms.send
+
+        async def then_ends(msg):
+            sent = await send(msg)
+            target = msg["to_stream_id"]
+            await h.store.agents.change(target, h.store.submit(lambda conn: planner_ends(conn, target, end)))
+            return sent
+
+        with monkeypatch.context() as scope:
+            scope.setattr(h.server.comms, "send", then_ends)
+            await pump(h)
+        await handover.drain(h.ledger, now=due + 1)
+        await handover.drain(h.ledger, now=due + 2)
+        reason = "planner_refused" if end == "refused" else "planner_unavailable"
+        # The desk has the message back once, and the service starts nobody else for it.
+        route, (part,) = await mark(h, "opening")
+        assert (route["state"], part["state"], part["reason"]) == ("returned", "returned", reason)
+        told, = await notices(h)
+        assert reason in told["body"] and ("no other agent" in told["body"]) == (end == "refused")
+        assert not await warnings(h)
+        opening, = await query(h, "SELECT target,thread_id,stopped FROM v2_home_discussions WHERE input_id='opening'")
+        assert opening["thread_id"] is None and opening["stopped"] == reason
+        assert pane.created == h.inputs_at(opening["target"]) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_transient_proof_outage_after_paste_does_not_return_or_resend(tmp_path, monkeypatch):
     async def body(h, client):
         row = await pair(h, client, monkeypatch)

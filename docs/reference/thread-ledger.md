@@ -1251,6 +1251,12 @@ offers the command again and the planner keeps the answer. After your answer a
 late turn changes nothing in the chat, but that planner works on unseen. Close it
 once you have answered.
 
+If the planner was stopped or closed before its Chat was registered, no repeat can
+register it, even when it got its first turn. After a refusal the item shows
+`blocked: "planner_refused"`, otherwise `blocked: "planner_unavailable"`. Answer the
+message yourself. After a refusal, give it to no other agent before
+[the ruling](../../services/chat-stream-v2/README.md#after-a-refusal).
+
 The new Chat starts without a home lane, and the daemon never guesses
 one. A Home Chat takes no title hint, since its title comes from the saved
 decision.
@@ -1755,6 +1761,8 @@ discussions in `candidates`. Titles and goals are data.
 - The service starts a new planner when requested. It checks the original
   sender, lead assignment and receipt. No second command or manual paste
   is needed. A delivery attempt alone never earns a sent label.
+  A planner that is stopped or closed before its thread exists gives the
+  message back to you with the reason `planner_refused` or `planner_unavailable`.
 - Each lead answers normally in their Chat. Only a final proven to answer that
   single delivered input also appears in Home. Both answers to a two-thread
   message point to the same parent. The first is a partial answer. Joint

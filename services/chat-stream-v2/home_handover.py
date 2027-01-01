@@ -379,6 +379,8 @@ def _return(conn, ledger, key, data):
     identity = first["thread_id"] or "new"
     note = ", ".join((p["thread_id"] or "new discussion") + " (" + p["reason"] + ")" for p in parts)
     note += ". Tags include " + ", ".join(_public(conn, stream, key, parts)[0]["tags"])
+    if any(p["reason"] == "planner_refused" for p in parts):
+        note += ". " + discussion.NO_OTHER_AGENT
     conn.execute("""INSERT INTO v2_thread_lead_returns
         (stream_id,message_id,thread_id,returned_at,reason,acknowledged) VALUES (?,?,?,?,?,0)""",
         (stream, key, identity, tags.timestamp(), first["reason"]))
@@ -619,6 +621,9 @@ def _advance(conn, ledger, key, now, failed=None, index=0):
             from thread_filing import REPLY_WINDOW
             if now >= (tags.instant(part["landed_at"]) + REPLY_WINDOW).timestamp():
                 _stop(conn, stream, key, part, "timeout")
+        elif part["new"] and (out := discussion._planner_out(conn, discussion._opening(conn, stream, key))):
+            # Proven or not, nobody is left to register. The desk answers.
+            _stop(conn, stream, key, part, out)
         elif delivery_expired or failed == part["request_id"]:
             opening = discussion._opening(conn, stream, key) if part["new"] else None
             if opening and opening["claimed_at"] and discussion._confirmed(conn, opening):
