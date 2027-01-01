@@ -1,7 +1,7 @@
 # Cursor CLI
 
-Cursor is off by default. Setting the local Cursor launcher enables **Cursor**
-in **New chat** on Web and on phones that support it. Cursor runs locally with
+Cursor is off by default. Setting the local Cursor launcher, `cursor_agent_bin`
+in step 3, enables **Cursor** in **New chat** on Web and on phones that support it. Cursor runs locally with
 the account signed in on the daemon machine. New thread supports only Claude
 and Codex. Use the Cursor command line to sign in.
 
@@ -33,8 +33,8 @@ and Codex. Use the Cursor command line to sign in.
    before the first dot). The entry must have no `ssh_target`. Use your own
    absolute launcher path and the exact version from step 2.
 4. Restart your daemon after current chats are idle. Reopen **New chat**
-   on Web or a compatible phone. Choose **Cursor** and the default model
-   (shown as **Cursor Auto** on Web). If Cursor is missing, check the local
+   on Web or a compatible phone. Choose **Cursor** and the default model,
+   shown as **Cursor Auto**. If Cursor is missing, check the local
    name and configuration source. An empty `available_models.cursor` list in
    `services/_shared/spawn_defaults.local.json` also hides it. Remove only
    that restriction if you want the picker to offer Cursor.

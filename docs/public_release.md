@@ -1,8 +1,9 @@
 # Public runtime and support boundary
 
 Pentacle Web uses the bundled `pentacle-chat-core` reducers, renderer
-`ChatStoreController` and shared transcript view. The Node web host connects to
-the configured daemon through `main/chat_stream_client.js` and exposes shared
+`ChatStoreController` and shared transcript view. The Node web host, in the separate
+[Pentacle Web](https://github.com/HJK6/pentacle-web) repository, connects to
+the configured daemon through its `main/chat_stream_client.js` and exposes shared
 handlers through the per-connection `/cc` bridge. There is no in-memory
 substitute for spawning, sending, naming or closing sessions. Unavailable
 services return explicit errors.
