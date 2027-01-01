@@ -1193,7 +1193,9 @@ topic with no existing thread.
   Only a whole transcript keeps its voice duration. An optional private
   `fix_reason` records a separate clear action.
 - `continue` needs one `reference`: an earlier Home `message:ID` from the
-  same operator, or an existing ordinary `thread:ID`.
+  same operator, or an existing ordinary `thread:ID`. A referenced thread must be one
+  of the input's `about_thread_ids`. Otherwise the batch is refused with
+  `assistant_mark_thread_mismatch`.
 - `direct_action` needs a private `reason` on one nonblank line of at
   most 200 characters.
 - `no_action` takes no other fields.
@@ -1204,8 +1206,10 @@ the saved decision, even after the switch is turned off. The daemon's
 source pin is never part of the replay. A correction can change the
 decision of an unanswered member only. A tag-only correction keeps the
 decision. Removing `idea` from a saved Start is refused in every mode.
-Turning the switch off permanently retires pending Starts. An unanswered
-input can still change to another decision. Correcting it back to a Start
+Turning the switch off permanently retires pending Starts. While the
+switch is off, a correction that carries `home_decision` is refused with
+`assistant_classify_tags_invalid`. Once the switch is on again, an unanswered
+input can change to another decision. Correcting it back to a Start
 returns `home_discussion_retired`. Editing tags alone never reopens it.
 
 Each Start creates one durable duty. Acknowledge the reply set within 60
@@ -1245,7 +1249,7 @@ reply set's usual `ack_command`. The launch command appears only after
 the acknowledgment. When the planner's first answer is verified, the item
 includes the exact `final_message`. Publish it once as the Start's final.
 The writer rejects any other text, a grouped final and a result. That final
-answers the Start. While Home is on, any later final or result that covers
+answers the Start. While the switch is on, any later final or result that covers
 it returns `home_discussion_completed`. A grouped attempt can be rejected
 earlier by the ordinary membership checks. A retry with the same request ID
 still replays the credited final.
@@ -1254,6 +1258,27 @@ An unclaimed Start, or one whose launch ended without a planner, includes
 its `command` only for the original owner of the reply pass or its
 host-transfer successor. A desk rebound after the pass sees the duty with `blocked: "owner_unavailable"` and no command. It cannot start the launch. Any current desk can repeat
 the command for an already claimed Start to read back or finish its proof.
+
+| Refusal | Meaning |
+| --- | --- |
+| `home_decision_required` | A listed Home input has no `home_decision`, or a correction adds one to an input saved without it. |
+| `home_decision_start_invalid` | A Start lacks the `idea` tag or carries an unknown field. |
+| `home_decision_selection_required` | A Start gives neither `"whole": true` nor `quotes`, or gives both. |
+| `home_decision_quote_invalid` | A quote is blank, is not found exactly once in the input, or is out of order. |
+| `home_decision_attachments_invalid` | `attachment_ids` is missing, repeats a key or names an image the input does not have. |
+| `home_decision_selection_empty` | The selection has no text and no image. |
+| `home_decision_reference_invalid` | The `continue` reference is not an earlier Home message of the same operator or an existing ordinary thread. |
+| `home_decision_invalid` | The decision has an unknown `kind` or fields that do not belong to its kind. |
+| `home_decision_source_unverified` | The original Home message could not be proven from its receipt. |
+| `home_decision_source_changed` | The Home message no longer matches what was saved with the decision. |
+| `home_discussion_unauthorized` | The caller is not the current bound desk. |
+| `home_discussion_not_pending` | No open Start exists for this dispatch, the message already has its final, or the switch is off. |
+| `home_discussion_start_required` | The saved decision is not a Start. |
+| `home_discussion_ack_required` | The reply set of the Start is not acknowledged yet. |
+| `home_discussion_open_required` | A final or result covers a Start whose Chat has not opened. |
+| `home_discussion_answer_required` | The final is not the exact `final_message`, is grouped or is a result. |
+| `home_discussion_delivery_unconfirmed` | The first turn of the planner is not proven delivered yet. |
+| `assistant_classify_revision_conflict` | `--expected-revision` is not the current revision. Read `pending-replies` again. |
 
 After acknowledgment, withdraw a Start only for a later operator
 cancellation or correction.
@@ -1475,6 +1500,14 @@ agent-orch thread-ledger thread lead set <thread-id> --stream <agent> \
 The key comes from the task and covers one loss and one run of one agent. The
 reference is the message in which that agent told the desk that it has read the
 thread. This form assigns nobody, and an ordinary assignment ends no task.
+Only the bound desk can use it. A repeat with the same values returns the
+same result.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_ready_invalid` | `--stream`, `--ready-for` or `--reference` is missing. |
+| `thread_ready_stale` | The key no longer fits: the task has ended, the agent is not the current lead, the lead does not qualify or the agent is stopped. Read `thread due` again. |
+| `thread_ready_reference_invalid` | The reference is not a message from that agent to the desk, or it is older than the assignment or the loss. |
 
 An agent that leads an open thread is not closed without force. The answer
 names the thread, which has to be finished or given to another agent first. A
@@ -1496,12 +1529,14 @@ lead-bound message that was refused before input also carries `delivery: "not_de
 in a surviving thread after a merge. Every other row omits the field.
 Other entry kinds keep their normal format.
 
-The latest `lead_set`, `lead_cleared`, `parked` or `finished` event determines
-the lead. A set or clear records one timeline entry and stores its seat and
+The latest `lead_set`, `lead_cleared`, `parked`, `finished` or `merged` event
+determines the lead. A scheduled deferral is the exception. It parks the
+thread and keeps its lead. A set or clear records one timeline entry and stores its seat and
 previous seat details in `v2_thread_lead_events` by event sequence.
 Repeating the same assignment or clearing an unled thread adds nothing.
-Parking and finishing end the assignment in the state change itself.
-Reopening leaves the thread unled. The next agent takes over from
+Parking, finishing and merging end the assignment in the state change itself.
+Reopening leaves the thread unled. After a scheduled deferral the same lead
+leads again when the thread reopens. The next agent takes over from
 the last one, which is recorded again first. A timeline leaves out that
 first record, so one change shows one line.
 
@@ -1514,13 +1549,13 @@ current assignment. Earlier messages stay with the generation that received them
 A different conversation or an unverified restart requires a fresh
 assignment. A seat can hold one thread even when that assignment no
 longer qualifies. To free it, replace or clear the lead, park the thread or
-finish it.
+finish it. A scheduled deferral does not free the seat.
 
 | Refusal | Meaning |
 | --- | --- |
 | `thread_ledger_unauthorized` | The caller lacks access to this operation or thread. |
-| `thread_transition_invalid` | A lead can be set only on an open thread. |
-| `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired or a prepared transfer target. |
+| `thread_transition_invalid` | A lead can be set only on an open thread or on one parked by a scheduled deferral. |
+| `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired, a prepared transfer target or the seat of another private direct thread. |
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
 | `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
@@ -1547,7 +1582,7 @@ agent-orch thread-ledger thread replace-dismiss <thread-id> --operation-id <oper
 
 Fields you leave out stay as the current agent has them. `--prompt` adds
 guidance for the new agent. From the lead it is marked as the notes of the old
-agent, which give no permissions. A request the operator enters in the app is
+agent, which give no permissions. A prompt that the operator gives is
 not part of the handoff. It is saved once as an ordinary message in the thread
 after the new agent has taken over. The change starts when the lead's current
 turn ends. Clients send `thread.replace.v1` with `thread_id`, `request_id`,
@@ -1558,9 +1593,14 @@ turn ends. Clients send `thread.replace.v1` with `thread_id`, `request_id`,
 with the same ID and fields.
 
 The reply contains `replacement` with its `operation_id`, `state`,
-`started_at`, `elapsed_ms`, `target` and any `error`. To follow the
+`started_at`, `elapsed_ms`, `target` and any `prompt` and `error`. To follow the
 progress, an operator's client reads the same `thread.show` again and the
 desk repeats its command with the same request ID.
+
+`replace-dismiss` hides the notice of a failed replacement. The operator or
+the bound desk gives it the operation ID from the reply to `thread replace`.
+`thread.show` then leaves that `replacement` out. It changes nothing while the
+replacement is in another state.
 
 The new agent first gets a handoff with the goal, the latest status and the
 latest messages. It holds only [what a lead reads](#what-a-lead-reads). Of
@@ -1589,9 +1629,11 @@ Then each goes once to the agent that leads. If that one has crashed they keep
 waiting. The Chat of the old agent takes no input during the change, and
 afterward the conversation continues in the thread.
 
-Only one replacement of a thread runs at a time. Lead changes, parking,
-finishing and merging are refused with `thread_replacement_pending` until it
-ends, also from a review. When both agents are gone it ends by itself as
+Only one replacement of a thread runs at a time. Lead changes, parking and
+merging are refused with `thread_replacement_pending` until it ends, and so
+is a finish from a review. `thread finish` is not refused. It
+[waits](#finish-a-thread) with `wait_code` `thread_replacement_pending`, and
+the service repeats it when the change has ended. When both agents are gone it ends by itself as
 `failed`, and the thread can be finished or given a new agent. The state is
 `recovery` only while an agent may still run that nobody can prove closed. Then
 the desk closes the one that must not lead, sets the lead with `thread lead
@@ -1615,7 +1657,17 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 | `thread_replacement_unverified` | Another run than the new agent tried to confirm. |
 | `thread_replacement_not_ready` | No start with this operation ID is recorded yet. Run `confirm` again. |
 | `thread_replacement_owner_unproven` | The move ended but no living lead can be proven. |
+| `thread_replacement_start_unconfirmed` | The start did not name the new agent in time. The state is `recovery`. |
+| `thread_replacement_close_unconfirmed` | The new agent could not be proven closed in time. The state is `recovery`. |
+| `thread_replacement_move_unconfirmed` | The handoff did not finish. The state is `recovery`. |
+| `thread_replacement_superseded` | Another living lead was set while the change ran. That lead has the thread. |
+| `thread_replacement_failed` | The change ended without a living new lead and no other error was recorded. |
+| `thread_finished` | The thread was finished while the change was still open. |
+| `thread_transition_invalid` | The thread is not open, or it was merged into another thread. |
+| `thread_public_append_request_conflict` | This request ID was already used with other fields. |
 | `thread_revision_conflict` | The thread has no lead, or `expected_lead` no longer leads it. |
+
+When the start of the new agent fails, `error` holds the code of that start.
 
 ### Hand a Home message to its thread's lead
 
