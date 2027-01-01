@@ -576,7 +576,8 @@ RECENT_LIMIT = int(os.environ.get("PENTACLE_RECENT_LIMIT", "500"))
 # This is deliberately not environment-overridable: it is an implementation
 # bound, not an operational knob.
 STREAM_EVENTS_PAGE_MAX = 8
-MOBILE_OLDER_PAGES_PER_MINUTE = 6  # Zero disables the temporary mobile walk limit.
+# For phone builds that do not limit their own reads (history_self_bound_v1). Zero disables the walk limit.
+MOBILE_OLDER_PAGES_PER_MINUTE = 6
 MOBILE_ORIGIN_PAGES_PER_MINUTE = 3  # Within the same total, leaving room for scrolling.
 # Mobile and desktop clients accept websocket messages below 1 MiB. Each
 # resumable frame is assembled to this fixed wire budget; unlike the retired
@@ -1124,6 +1125,8 @@ class Server:
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
         self._client_status_log_v1: set[Any] = set()
+        #: Phones that limit their own reads of older pages.
+        self._client_history_self_bound: set[Any] = set()
         self._client_assistant_owes_v1: set[Any] = set()
         self._client_assistant_input_results_v1: dict[Any, bool] = {}
         #: Per-client last-sent digest, keyed by coalescing key, of the most
@@ -2677,6 +2680,7 @@ class Server:
         self._client_exclude_event_types.pop(websocket, None)
         self._client_events_mode.pop(websocket, None)
         self._mobile_older_pages.pop(websocket, None)
+        self._client_history_self_bound.discard(websocket)
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
@@ -4845,6 +4849,10 @@ class Server:
                 self._client_status_log_v1.add(websocket)
             else:
                 self._client_status_log_v1.discard(websocket)
+            if isinstance(caps, dict) and caps.get("history_self_bound_v1") is True:
+                self._client_history_self_bound.add(websocket)
+            else:
+                self._client_history_self_bound.discard(websocket)
             if isinstance(caps, dict) and caps.get("assistant_owes_v1") is True:
                 self._client_assistant_owes_v1.add(websocket)
             else:
@@ -7277,7 +7285,7 @@ class Server:
         limited = False
         origin = isinstance(request_id, str) and request_id.startswith("assistant-origins-")
         trust = self._connection_trust.get(websocket)
-        if (trust is not None and trust.client_kind == "pentacle-mobile"
+        if (trust is not None and trust.client_kind == "pentacle-mobile" and websocket not in self._client_history_self_bound
                 and before_daemon_seq is not None and effective_limit > 0 and MOBILE_OLDER_PAGES_PER_MINUTE > 0):
             pages = self._mobile_older_pages.setdefault(websocket, {})
             now = _monotonic()

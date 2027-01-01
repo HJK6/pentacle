@@ -27,6 +27,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - In a private thread whose agent is gone, recovering a waiting message no longer starts a new agent. It is refused like any other new start there, and the thread stays readable.
 - If the agent for a new idea starts but your message does not reach it, your assistant can now answer you itself. Before, you got its acknowledgment and then nothing more.
 - When you delete a thread and answer one of its questions while the Delete still waits, the thread is deleted as you asked. Before, your answer stopped the Delete. A new question or message still stops it.
+- On iPhone, a build that limits its own reading of older messages loads them without the service’s limit of six pages a minute. Older builds keep the limit.
 
 ### Setup and work
 

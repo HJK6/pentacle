@@ -164,6 +164,11 @@ ordinary events and cursor ordering are unchanged. This bound covers backfill,
 not live pushes or `inspect_stream` replies, and assumes valid bounded identity
 and request-envelope fields.
 
+A phone connection gets at most six older pages a minute for each chat, three of
+them for thread labels. A page beyond that comes back empty with
+`history_limited: true`. A phone build that limits its own reads sends
+`history_self_bound_v1` in the hello `capabilities` and has no such limit.
+
 Every `request_stream_events.chunk` and `request_stream_events.ok` carries
 `session_generation`: the lifecycle generation its events were read from. It is
 the same value as the session row's `session_generation` for that lifecycle,
