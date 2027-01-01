@@ -1685,7 +1685,7 @@ def test_quiet_chat_stale_waiting_goes_to_the_desk(tmp_path, monkeypatch, case):
 
 
 def test_quiet_handoff_shows_successor_and_requested_return(tmp_path, monkeypatch):
-    from test_thread_replace import ask, journey, native_event, reach, seat, successor, talk
+    from test_thread_replace import ask, deliver, journey, native_event, reach, seat, successor, talk, work
     from test_thread_status import update
 
     async def body(h, client, pane, filing, tid, lead):
@@ -1698,8 +1698,17 @@ def test_quiet_handoff_shows_successor_and_requested_return(tmp_path, monkeypatc
         await reach(h, tid, "confirming")
         fresh = await successor(h, tid)
         await pane.reply()
-        await reach(h, tid, "complete")
-        await update(h, "progress", [dict(kind="progress", result="Walkthrough ready",
+        change = await reach(h, tid, "complete")
+        key = change["prompt_request_id"]
+        await deliver(h)
+        assert (await work(h, tid, fresh, {"request_id": key}))["input"] == "Walk me through the test."
+        saved = await client.rpc("thread_ledger.thread.append.status.v2", thread_id=tid, original_request_id=key,
+                                 request_id="verify")
+        assert (await work(h, tid, fresh, dict(saved, request_id=key), "answer"))["state"] in ("answered", "final")
+        await deliver(h)
+        prompt = dict(subject_kind="operator_message", subject_stream="thread:" + tid, subject_id=key)
+        await update(h, "progress", [dict(kind="mark", source=prompt, classification="query"),
+                                     dict(kind="progress", result="Walkthrough ready",
                                           next="Run the first check", owner="Operator then agent")],
                      caller=seat(h, fresh["stream_id"]))
         await native_event(h, fresh["stream_id"], "Bring the result back here.", "assistant", "fresh")

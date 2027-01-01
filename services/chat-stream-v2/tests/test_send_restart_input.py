@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing
 import signal
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -97,7 +98,9 @@ def _kill_at(tmp_path, cut):
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("cut", ["stop", "kill", "queued", "typing", "same_key", "lookup"])
-def test_restart_allows_retry_only_before_input(tmp_path, cut):
+def test_restart_allows_retry_only_before_input(tmp_path, monkeypatch, cut):
+    # Spawn imports the worker by package name. Both the service and _shared have a tests package.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     if cut == "stop":
         asyncio.run(_hold(tmp_path, cut))
         typed = []

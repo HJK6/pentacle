@@ -176,8 +176,15 @@ def test_sliding_alias_window_is_inclusive_and_does_not_expire_proof(tmp_path, m
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("operator", [True, False])
-def test_only_admission_rows_extend_rotated_window(tmp_path, monkeypatch, operator):
+def test_only_admission_rows_extend_rotated_window(tmp_path, monkeypatch):
+    _rotated_admission(tmp_path, monkeypatch, operator=False)
+
+
+def test_operator_retry_keeps_its_identity_after_the_window(tmp_path, monkeypatch):
+    _rotated_admission(tmp_path, monkeypatch, operator=True)
+
+
+def _rotated_admission(tmp_path, monkeypatch, *, operator):
     """Only callers outside operator chat still have a time limit on replay."""
     import store as store_module
 
