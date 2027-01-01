@@ -45,7 +45,8 @@ def register(subparsers):
     parser.add_argument("--local-admin-token-file", help="private local-admin credential file; pin actions only")
     parser.add_argument("--from", dest="from_stream_id")
     parser.add_argument("--timeout", type=float, default=None,
-                        help="RPC deadline seconds (probe/revalidate-health/upgrade: 210; other actions: 30)")
+                        help="RPC deadline seconds (relogin/repin: 415; pin-set/pin-status with --pin-file: 330; "
+                             "probe/revalidate-health/upgrade: 210; other actions: 30)")
     parser.set_defaults(func=execute)
 
 
