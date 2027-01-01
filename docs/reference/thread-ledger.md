@@ -443,7 +443,10 @@ text is not a record.
 A Chat send without proof counts as an unanswered message of its thread until
 its proof deadline of 30 minutes, also after the lead was replaced or its seat
 closed. It then owes no answer. A finish waits only 30 seconds for such a send.
-After that the thread is finished and the message passes to the desk. If the transcript holds an input with the send's own stamp that
+After that the thread is finished and the message passes to the desk. While
+the desk's own question about an ended discussion is open, its finish is
+refused with `thread_revision_conflict` until the send is proven or the 30
+minutes are over. If the transcript holds an input with the send's own stamp that
 could not be proved, the thread stays open and nothing is filed or linked.
 Proof that arrives later makes the message wait again until a
 final answers it. A finished thread stays finished, also with such a message.

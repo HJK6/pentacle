@@ -83,7 +83,8 @@ A separate Codex Bash hook runs the same `tools/search_root_guard.py` as
 managed Claude accounts. It refuses searches rooted at the filesystem root, home or an extra root, and
 `plutil` extractions that overwrite their input. List extra roots in
 `~/.config/pentacle-stream/search-guard-roots` on that host, one absolute path
-per line. If one line is not an absolute path, the whole file is ignored. The helper supplies the same explanation to both clients. This check
+per line. Empty lines and lines that begin with `#` are skipped. If another line
+is not an absolute path, the whole file is ignored. The helper supplies the same explanation to both clients. This check
 is independent of work status. Ship both helpers with the host release.
 
 ## Controls
