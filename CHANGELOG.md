@@ -20,6 +20,16 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+### Chats and threads
+
+- If a provider refuses an agent’s work in a thread, your assistant is told once, has the work reviewed independently and rules on it. Until it clears the work, the thread gets no other agent, however one is asked for. The refused agent is never resumed. Your assistant is told to ask you only if it upholds the refusal or the same work is refused again, and once more after each further refusal of that work. You can answer on the card or in a message. [How it works](services/chat-stream-v2/README.md#after-a-refusal).
+- Your assistant or an agent’s lead can report a refusal that the service did not notice, with `agent-orch agent-stop report`. Your assistant rules on a refusal with `agent-orch agent-stop rule`. `agent-orch agent-stop lift` now only lifts a stop after a changed model.
+- After the update, an agent that is still stopped for a refusal needs a ruling too, and its thread waits for it. Your assistant is told once more, with the command.
+
+### Design reviews
+
+- Comments on a design review are saved with their place on the screen, and the agent that asked reads them there. Everyone who is signed in can read and write them. They appear in the Web’s and the phone’s own updates.
+
 ## 2027-01-02
 
 ### Chats and threads
@@ -37,10 +47,6 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - On Web, your reading place in a thread stays when its agent changes, also when fewer messages load at first.
 - On Web, the page loads faster after the service restarts: it reads again only the lane on screen. Other lanes are read when you open them.
 - On Web, a thread you opened before shows everything at once: messages, objective, decisions, questions and the message box. Your reading place stays. A thread opened for the first time appears in one step instead of piece by piece.
-
-### Design reviews
-
-- Comments on a design review are saved with their place on the screen, and the agent that asked reads them there. Everyone who is signed in can read and write them. They appear in the Web’s and the phone’s own updates.
 
 ### Setup and work
 
