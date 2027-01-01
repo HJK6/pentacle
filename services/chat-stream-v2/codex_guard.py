@@ -48,7 +48,11 @@ def differs(session: dict[str, Any], model: str | None, effort: str | None) -> b
 
 
 class CodexGuard:
-    def __init__(self, store: Any, sessions: Any, *, local_host: str) -> None:
+    def __init__(self, store: Any, sessions: Any, *, local_host: str, claude: Any = None) -> None:
+        from routing_integrity import RoutingIntegrity
+
+        #: The observer of Claude agents. Each pass lets it read on where a write failed.
+        self.claude = claude or RoutingIntegrity(store, sessions)
         self.store = store
         self.sessions = sessions
         self.local_host = local_host
@@ -434,6 +438,8 @@ class CodexGuard:
             await asyncio.sleep(TICK_S)
 
     async def tick(self) -> None:
+        await self.claude.catch_up()
+
         def tell(conn):
             conn.execute("BEGIN IMMEDIATE")
             with conn:

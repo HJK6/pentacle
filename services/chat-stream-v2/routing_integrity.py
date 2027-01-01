@@ -36,6 +36,14 @@ log = logging.getLogger("chat_streamd_v2.routing_integrity")
 MAX_CLAUDE_TUPLE_CACHE = 1024
 ROUTING_PAGE_LIMIT = 64
 CONSUMER = "routing_integrity"
+#: The Claude runs with stored events after their position. A closed one only for CLOSED_S, or the first pass would read
+#: every run there ever was. idx_session_event_tail_stream_event answers the last part for each.
+BEHIND = """SELECT s.host || ':' || s.session_name FROM sessions s LEFT JOIN v2_hook_positions p ON p.consumer=?
+    AND p.stream_id=s.host || ':' || s.session_name AND p.session_created_at=s.created_at
+    WHERE s.provider='claude' AND (s.status='open' OR s.closed_at>=?) AND EXISTS (SELECT 1 FROM session_event_tail t
+    WHERE t.stream_id=s.host || ':' || s.session_name AND t.session_created_at=s.created_at
+    AND t.event_id>COALESCE(p.position,0))"""
+CLOSED_S = 24 * 3600
 
 
 async def overlay_inventory_episode(store: Any, sid: str, row: dict[str, Any]) -> None:
@@ -438,7 +446,21 @@ class RoutingIntegrity:
             return None
         return await self._drain(stream_id)
 
-    async def _drain(self, stream_id: str) -> dict[str, Any] | None:
+    async def catch_up(self) -> None:
+        """Read on wherever a position is behind: a failed write leaves it there, and no later event has to come."""
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - CLOSED_S))
+        try:
+            behind = await self.store.read_feature(lambda conn: [row[0] for row in conn.execute(BEHIND, (CONSUMER, since))])
+        except Exception:  # noqa: BLE001 - never stops a start, and the next pass repeats it
+            log.exception("routing-integrity positions not read")
+            return
+        for stream_id in behind:
+            try:
+                await self._drain(stream_id, closed=True)
+            except Exception as exc:  # noqa: BLE001 - the next pass repeats it
+                log.warning("routing-integrity reading failed sid=%s: %s", stream_id, exc)
+
+    async def _drain(self, stream_id: str, *, closed: bool = False) -> dict[str, Any] | None:
         """Apply every stored event after the saved position of the current run."""
         host, session_name = stream_id.split(":", 1)
         row = await self.store.fetch_session(host, session_name)
@@ -448,7 +470,8 @@ class RoutingIntegrity:
             # A closed generation is no longer a streamed evidence source. Drop
             # its duplicate-suppression entry so a name reopen cannot inherit it.
             self._claude_tuples.pop(stream_id, None)
-            return None
+            if not closed:
+                return None
         async with self.store.routing_integrity_lifecycle_lock(stream_id):
             return await self._advance_locked(host, session_name, str(row.get("created_at") or ""))
 
@@ -470,8 +493,9 @@ class RoutingIntegrity:
             if row is None or str(row.get("created_at") or "") != generation:
                 return outcome
             last = (saved[2] if saved else {}).get("tuple")
+            closed = row["status"] != "open"  # Only its refusal still counts.
             plan = []
-            for _seq, event in page:
+            for _seq, event in () if closed else page:
                 raw = _claude_raw(event)
                 if raw is None:
                     continue
@@ -500,11 +524,15 @@ class RoutingIntegrity:
                     if advance_hook_position(conn, *key, saved, page[-1][0], {"tuple": last}):
                         results = [op(conn) for op in ops]
                         if refused is not None:
-                            agent_stop.store_stop(
-                                conn, row, agent_stop.REFUSAL, code="refusal", at=agent_stop.stamp(),
-                                native=str(refused.get("source_session_identity") or ""),
-                                model=refused.get("model") or row["effective_model"],
-                                effort=refused.get("effort") or row["effective_effort"])
+                            seen = dict(code="refusal", at=agent_stop.stamp(),
+                                        native=str(refused.get("source_session_identity") or ""),
+                                        model=refused.get("model") or row["effective_model"],
+                                        effort=refused.get("effort") or row["effective_effort"])
+                            if not closed:
+                                agent_stop.store_stop(conn, row, agent_stop.REFUSAL, **seen)
+                            elif not agent_stop.refused_run(conn, seen["native"], stream_id, row["session_generation"],
+                                                           run_started_at=row["created_at"]):
+                                agent_stop.store_closed(conn, row, **seen)
                         return results
                 return None
 
@@ -520,7 +548,7 @@ class RoutingIntegrity:
             if results is None:
                 continue  # The position moved after the snapshot: discard this page and re-read it.
             self._claude_tuples.pop(stream_id, None)
-            if last:
+            if last and not closed:
                 self._claude_tuples[stream_id] = (generation, tuple(last))
             while len(self._claude_tuples) > MAX_CLAUDE_TUPLE_CACHE:
                 self._claude_tuples.pop(next(iter(self._claude_tuples)))

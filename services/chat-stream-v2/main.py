@@ -1297,7 +1297,7 @@ async def run(args: argparse.Namespace) -> int:
         ),
     )
     from codex_guard import CodexGuard
-    codex_guard = store.agents.guard = CodexGuard(store, sessions, local_host=args.local_host)
+    codex_guard = store.agents.guard = CodexGuard(store, sessions, local_host=args.local_host, claude=routing_integrity)
     codex_guard.thread_ledger = server.thread_ledger
     server.handlers.update(codex_guard.wire_handlers())
     server.handlers.update(blobs.wire_handlers())
@@ -1586,6 +1586,8 @@ async def run(args: argparse.Namespace) -> int:
     log.info("startup phase=bindings duration_s=%.6f", time.monotonic() - startup_phase_started)
     # Direct-binding mode: the legacy grant becomes policy-only (audited once).
     await store.lifecycle_authority_activate()
+    # A refusal that is stored without its stop holds its agent and thread before anything takes up work.
+    await routing_integrity.catch_up()
     await server.host_transfer.start()
     if store.schedule_schema_health == "ok":
         window_schedule.mark_store_ready()

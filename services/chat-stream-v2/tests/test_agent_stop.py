@@ -2,9 +2,11 @@
 
 import ast
 import asyncio
+from contextlib import suppress
 import json
 import logging
 from pathlib import Path
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -1175,6 +1177,153 @@ def test_a_changed_model_and_a_refusal_in_one_reading_leave_two_rows(tmp_path) -
     play(tmp_path, scenario)
 
 
+def claude_refusal():
+    [event] = normalize_claude_jsonl_record({
+        "type": "assistant", "uuid": "refused", "sessionId": NATIVE, "timestamp": "2099-01-01T00:00:00Z", "effort": "high",
+        "message": {"id": "m1", "role": "assistant", "model": "claude-opus-5-5", "stop_reason": "refusal", "content": []}},
+        host=HOST, session_name="lead")
+    return event
+
+
+def full(*_, **__):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+async def unread(store, sessions, stream_id):
+    """A refusal is stored, but the write of its stop fails."""
+    await store.append_session_event(stream_id, claude_refusal(), identity="refused", limit=500)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(agent_stop, "_record", full)
+        with pytest.raises(sqlite3.OperationalError):
+            await RoutingIntegrity(store, sessions).observe_claude_event(claude_refusal() | {"stream_id": stream_id})
+    assert store.agents.stop(stream_id) is None
+
+
+def test_a_batch_whose_stop_was_not_written_is_read_on_by_the_pass(tmp_path, monkeypatch) -> None:
+    """The host hears that its batch is stored and never sends it again. A new start is not needed."""
+    import test_event_push as push
+
+    async def scenario(world):
+        sink, *_ = push._sink(world.store, routing_integrity=RoutingIntegrity(world.store, world.sessions))
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_stop, "_record", full)
+            assert (await sink.handle_push(push._push(sink, [claude_refusal()], host=HOST)))["inserted"] == 1
+            await world.guard.tick()  # It fails once more and costs the pass nothing.
+        assert world.stop(LEAD) is None
+        await world.guard.tick()
+        assert world.stop(LEAD)["stop_cause"] == "refusal" and (await world.told())[DESK] == 1
+    play(tmp_path, scenario)
+
+
+def test_one_agent_that_cannot_be_read_never_stops_the_others(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        await world.seat("broken")
+        for stream_id in (f"{HOST}:broken", LEAD):
+            await unread(world.store, world.sessions, stream_id)
+        stored = agent_stop.store_stop
+
+        def half(conn, session, *args, **fields):
+            return full() if session["session_name"] == "broken" else stored(conn, session, *args, **fields)
+        monkeypatch.setattr(agent_stop, "store_stop", half)
+        await world.guard.tick()
+        assert world.stop(LEAD) is not None and world.stop(f"{HOST}:broken") is None
+    play(tmp_path, scenario)
+
+
+def test_the_pass_reads_nothing_when_every_position_is_at_its_end(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        await world.store.append_session_event(LEAD, claude_refusal(), identity="refused", limit=500)
+        reads, drain = [], RoutingIntegrity._drain
+
+        async def counted(self, stream_id, *args, **fields):
+            reads.append(stream_id)
+            return await drain(self, stream_id, *args, **fields)
+        monkeypatch.setattr(RoutingIntegrity, "_drain", counted)
+        for _ in range(3):
+            await world.guard.tick()
+        assert reads == [LEAD]
+        positions = await world.sql("SELECT position,revision FROM v2_hook_positions WHERE consumer='routing_integrity'")
+        await world.store.append_session_event(LEAD, {**claude_refusal(), "kind": "USER", "raw": {}}, identity="next", limit=500)
+        for _ in range(3):
+            await world.guard.tick()
+        assert reads == [LEAD] * 2
+        assert await world.sql("SELECT position,revision FROM v2_hook_positions WHERE consumer='routing_integrity'") != positions
+        assert len(await world.sql("SELECT 1 FROM v2_agent_refusals")) == 1
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("closed_h", [1, 25])
+def test_an_agent_closed_before_its_refusal_was_written_still_holds_its_thread(tmp_path, monkeypatch, closed_h) -> None:
+    async def scenario(world):
+        h = world.h
+        await unread(h.store, h.sessions, SEAT_B)
+        await close(world)
+        await h.store.submit(lambda conn: (conn.execute("UPDATE sessions SET closed_at=? WHERE host || ':' || session_name=?", (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - closed_h * 3600)), SEAT_B)), conn.commit()))
+        for _ in range(2):
+            await world.guard.tick()
+        if closed_h > 24:
+            assert await listed(world) == [] and not await told(world)
+            return await give(world)
+        [item] = await listed(world)
+        assert (item["closed"], item["thread_id"], item["stream_id"]) == (True, h.thread, SEAT_B)
+        assert (await row_of(world, item["incident"]))["generation"] == h.gen[SEAT_B]
+        [line] = await told(world)
+        assert f"A refusal of the closed agent {SEAT_B} was noticed at" in line and "--incident " + item["incident"] in line
+        assert (await refused(h.store.agents.check_resume(h.store, native=NATIVE))).code == NO_RESUME
+        with pytest.raises(VerbError, match=BLOCKED):
+            await give(world)
+        await rule(world, item["incident"])
+        await give(world)
+    judged(tmp_path, monkeypatch, scenario)
+
+
+def test_the_pass_reads_only_the_refusal_of_a_closed_agent(tmp_path) -> None:
+    async def scenario(world):
+        other = claude_refusal()
+        other["raw"] = {**other["raw"], "stop_reason": "end_turn", "model": "claude-haiku-5-5"}
+        assert await world.store.append_session_event(LEAD, {**other, "kind": "ASSIST_TEXT", "text": "Done"}, identity="done", limit=500)
+        await world.store.mark_closed(HOST, "lead", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead")
+        before = await world.store.fetch_session(HOST, "lead")
+        await world.guard.tick()
+        assert await world.store.fetch_session(HOST, "lead") == before
+        assert await world.sql("SELECT 1 FROM v2_routing_integrity") == [] and not await world.told()
+        assert len(await world.sql("SELECT 1 FROM v2_hook_positions WHERE consumer='routing_integrity'")) == 1
+    play(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("rest", ["nothing", "a message", "another block of the refusal"])
+def test_the_first_start_takes_in_a_refusal_of_the_released_version_once(tmp_path, monkeypatch, rest) -> None:
+    """That version stored the stop together with the position and held no thread. Its agent was closed an hour ago."""
+    async def scenario(world):
+        h = world.h
+        await h.store.append_session_event(SEAT_B, claude_refusal(), identity="refused", limit=500)
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_stop, "_record", lambda *_: None)
+            await RoutingIntegrity(h.store, h.sessions).observe_claude_event(claude_refusal() | {"stream_id": SEAT_B})
+        assert h.store.agents.stop(SEAT_B)["stop_cause"] == "refusal"
+        if rest != "nothing":
+            later = claude_refusal() | {"event_id": "rest", "text": "Later"} | ({"kind": "USER", "raw": {}} if rest == "a message" else {})
+            assert await h.store.append_session_event(SEAT_B, later, identity="rest", limit=500)
+        await close(world)
+        before = await told(world)
+
+        def first_start(conn):
+            with conn:
+                conn.execute("DROP TABLE v2_agent_refusals")
+                conn.execute("UPDATE sessions SET closed_at=? WHERE status='closed'", (
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)),))
+                agent_refusals.migrate(conn)
+        await h.store.submit(first_start)
+        for _ in range(2):
+            await world.guard.tick()
+        [row] = await world.read(lambda conn: [dict(row) for row in conn.execute("SELECT * FROM v2_agent_refusals")])
+        assert (row["holds"], row["stream_id"], row["native_session_id"]) == (0, SEAT_B, NATIVE)
+        assert await listed(world) == [] and not [line for line in (await told(world))[len(before):] if "noticed" in line]
+        await give(world)
+    judged(tmp_path, monkeypatch, scenario)
+
+
 OLD = "2020-01-01T00:00:00Z"
 
 
@@ -1186,6 +1335,57 @@ async def old_incident(world, *, clean, at=OLD):
             if clean:
                 conn.execute("UPDATE v2_agent_refusals SET cleared_at='2020-01-02T00:00:00Z', evidence='review-0'")
     await world.h.store.submit(put)
+
+
+@pytest.mark.parametrize("earlier", [None, "recorded", "recorded, no time", "ruled clean"])
+def test_a_refusal_of_a_closed_run_that_an_earlier_version_resumed_is_a_new_one(tmp_path, monkeypatch, earlier) -> None:
+    async def scenario(world):
+        h = world.h
+        if earlier:
+            await old_incident(world, clean=earlier == "ruled clean", at="no time" if "no time" in earlier else OLD)
+        await unread(h.store, h.sessions, SEAT_B)
+        await close(world)
+        for _ in range(2):
+            await world.guard.tick()
+        [held] = await world.read(lambda conn: [dict(row) for row in conn.execute(
+            "SELECT * FROM v2_agent_refusals WHERE holds=1 AND cleared_at IS NULL")])
+        assert (held["generation"], held["thread_id"]) == (h.gen[SEAT_B], h.thread)
+        assert await world.read(lambda conn: thread_leads.blocked(conn, h.thread)) and await flag(world) == held["incident"]
+    judged(tmp_path, monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("part", ["row", "entry", "message"])
+@pytest.mark.parametrize("stream_id", [AGENT, LEAD])
+def test_a_stop_that_was_not_stored_whole_is_stored_at_the_next_reading(tmp_path, monkeypatch, stream_id, part) -> None:
+    """The reading position commits with the stop, its row, its entry and its message, or none of them does."""
+    async def scenario(world):
+        async def read():
+            if stream_id == AGENT:
+                await world.guard.catch_up(AGENT)
+            else:
+                with suppress(sqlite3.OperationalError):
+                    await RoutingIntegrity(world.store, world.sessions).observe_claude_event(claude_refusal())
+
+        async def stored():
+            return [(await world.sql(f"SELECT count(*) FROM {table}"))[0][0] for table in (
+                "v2_routing_integrity", "v2_agent_refusals", "v2_routing_integrity_audit", "v2_outbound_notices")]
+        if stream_id == AGENT:
+            world.write(refusal("cyber_policy"))
+        else:
+            await world.store.append_session_event(LEAD, claude_refusal(), identity="refused", limit=500)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(*{"row": (agent_stop, "_record"), "entry": (agent_stop, "_audit"), "message": (agent_stop, "tell")}[part], full)
+            await read()
+        assert await stored() == [0, 0, 0, 0] and world.stop(stream_id) is None
+        world.guard = CodexGuard(world.store, world.sessions, local_host=HOST)  # Also when the service ended in between.
+        await world.guard.catch_up_all()
+        await world.guard.tick()
+        assert (await stored())[:3] == [1, 1, 1] and (await world.told())[DESK] == 1
+        [row] = await world.sql("SELECT r.incident,r.stream_id,r.generation,r.holds,g.generation FROM v2_agent_refusals r "
+                                "JOIN v2_session_generations g ON g.host || ':' || g.session_name=r.stream_id")
+        assert row == (world.stop(stream_id)["episode_id"], stream_id, row[4], 1, row[4])
+    play(tmp_path, scenario)
 
 
 # -- a refusal belongs to its thread ---------------------------------------
@@ -2394,3 +2594,7 @@ def test_the_service_starts_and_wires_the_guard() -> None:
                  "codex_guard.run_forever()", "codex_guard.wire_handlers()"):
         assert source.count(part) == 1
     assert source.index("store.start") < source.index("await store.lifecycle_authority_activate()")
+    # What was not written before the start is read on once the desk is known, and before anything takes up work.
+    assert (source.index("await store.lifecycle_authority_activate()") < source.index("await routing_integrity.catch_up()")
+            < source.index("await server.host_transfer.start()") < source.index("await lifecycle.start()"))
+    assert "claude=routing_integrity)" in source
