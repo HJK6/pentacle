@@ -1255,9 +1255,7 @@ agent-orch thread-ledger setting get thread.new_idea.planner
 agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable-5-2/high
 ```
 
-Setting up a new assistant saves its provider, model and effort here, unless
-a choice is already saved. This applies when the assistant runs on the
-service’s own computer. An update never changes the choice.
+Assistant setup and updates leave this setting alone.
 
 Without a saved choice the service checks the local machine for an executable
 launcher and an advertised model. The general default shown by the command

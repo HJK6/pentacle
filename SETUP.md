@@ -7,6 +7,8 @@ for host names, terminal transports and microphone settings. The
 explains how the daemon reports usage.
 
 For setup performed by an agent, follow [the agent checklist](AGENT_SETUP.md).
+You can [choose a planner for automatic threads](docs/assistant.md#3-check-automatic-threads)
+separately from your assistant’s model.
 For remote clients, read [network and authentication setup](docs/REMOTE_AUTH.md).
 
 Use `bin/pentacle doctor` for read-only checks. Adding `--live` creates a short provider conversation and closes it. Use [UPGRADE.md](UPGRADE.md) to upgrade

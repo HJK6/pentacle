@@ -72,35 +72,25 @@ def test_cli_write(tmp_path):
     with daemon(tmp_path) as (_, cli):
         def command(action, *values):
             return cli("thread-ledger", "setting", action, KEY, *values, "--json")["value"]
-        for value in DEFAULT, THREE, FOUR:
+        for value in "claude/claude-opus-5-6/high", DEFAULT, "codex/gpt-6.3-astra/high", THREE, FOUR:
             assert command("set", value) == command("get") == value
             assert query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,)) == [{"v": value}]
 
 
-def test_setup_saves_the_model_of_the_assistant_only_without_a_choice(tmp_path, capsys):
-    """The setup command against a real daemon and its operator login."""
-    from test_home_setup import tool
-    setup = tool("bootstrap_assistant")
-    credential = tmp_path / "operator.token"
+def test_older_setup_only_saves_a_local_choice_once(tmp_path):
+    async def body(h):
+        h.ledger.server = SimpleNamespace(local_host="fixture-host")
 
-    def remember(args, model, effort="high"):
-        return setup.remember_model(args, credential, dict(provider="claude", model=model, effort=effort))
-    with daemon(tmp_path) as (state, cli):
-        credential.write_text(state["credential"])
-        credential.chmod(0o600)
-        args = SimpleNamespace(url=f"ws://127.0.0.1:{state['port']}", timeout=90, physical_host="another-host")
-        saved = lambda: [row["v"] for row in query(tmp_path, "SELECT v FROM kv WHERE k=?", (KEY,))]
-        # Threads start on the computer of the service, so an assistant elsewhere does not choose for them.
-        remember(args, "claude-opus-5-6")
-        assert saved() == []
-        args.physical_host = "fixture-host"
-        assert remember(args, "unknown") is None and saved() == []
-        assert "could not be saved" in capsys.readouterr().err
-        assert remember(args, "claude-opus-5-6", "medium") == "claude/claude-opus-5-6/medium"
-        assert saved() == [cli("thread-ledger", "setting", "get", KEY, "--json")["value"]] == ["claude/claude-opus-5-6/medium"]
-        assert remember(args, "claude-sonnet-5-6") == "claude/claude-opus-5-6/medium"
-        assert cli("thread-ledger", "setting", "set", KEY, FOUR, "--json")["value"] == FOUR
-        assert remember(args, "claude-opus-5-6") == FOUR and saved() == [FOUR]
+        async def offer(host, value):
+            args = dict(name=KEY, host=host, value=value, only_if_unset=True)
+            return (await h.ledger.request("setting.set", args, OPERATOR))["value"]
+
+        await offer("another-host", THREE)
+        assert await h.store.get(KEY) is None
+        assert await offer("fixture-host", THREE) == await get(h) == THREE
+        assert await put(h, FOUR) == FOUR
+        assert await offer("fixture-host", THREE) == await get(h) == FOUR
+    run(tmp_path, body)
 
 
 @pytest.fixture

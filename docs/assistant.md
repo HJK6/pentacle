@@ -127,11 +127,9 @@ Enrollment respects saved settings. If it refuses a saved choice,
 review the settings before trying again.
 
 Check the [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner)
-for threads that your assistant or the service opens. Setting up a new
-assistant on the service’s computer also saves its provider, model and effort
-as this choice, without a named account. A choice you’ve already saved stays.
-An upgrade doesn’t change or add one. Neither does
-[changing the assistant’s own model](#change-the-model-later).
+for threads that your assistant or the service opens. Setup leaves this
+setting alone. Upgrades keep saved choices, including the assistant’s model
+if setup saved it in 3.1.0.
 
 **New thread** doesn’t use this choice. On Web, pick the provider and model
 yourself. The phone preselects its own default. You can change it before you
@@ -140,21 +138,30 @@ start the thread.
 Without a saved choice, the general default prefers Claude when both supported
 launchers are available. With handover on, the service prefers the primary
 assistant’s provider for threads it opens from Home. Claude then uses
-`claude-fable-5-2` and Codex uses `gpt-6.3-astra`, both at `high`. If your plan
-doesn’t include that model, these threads may not start until you choose
-another. Check that the provider is signed in.
+`claude-fable-5-2` and Codex uses `gpt-6.3-astra`, both at `high`.
+Check that the provider is signed in.
 
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
 ```
 
-If that choice is unavailable, select a supported provider, model and effort.
-Replace the example below with a combination from your installation.
-Include a fourth field only if you use a named account.
+To change the planner, run the command for your provider.
+It saves your choice for future automatic threads.
+
+**Claude**
 
 ```sh
-agent-orch thread-ledger setting set thread.new_idea.planner codex/gpt-6-luna/low
+agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable-5-2/high
 ```
+
+**Codex**
+
+```sh
+agent-orch thread-ledger setting set thread.new_idea.planner codex/gpt-6.3-astra/high
+```
+
+You can substitute another supported provider, model and effort.
+Include a fourth field only if you use a named account.
 
 ### 4. Verify delivery and try it
 
@@ -394,9 +401,6 @@ The microphone source is available at [mic-server](../mic-server/README.md), but
 
 **Before you try a new idea**, check the
 [model for threads your assistant opens](#3-check-automatic-threads).
-Setup saves this assistant’s model there, unless you had already saved a choice
-or the assistant runs on another computer. If setup says that the model could not be saved, run
-the command it prints in the operator shell.
 
 ## Change the model later
 
@@ -430,8 +434,8 @@ If the assistant is doing something of its own at that moment, for example after
 a timer, the change can cut that off. Don’t close the old agent by hand. Its
 open messages would then show as failed instead of moving.
 
-This doesn’t change the
-[model for threads your assistant opens](#3-check-automatic-threads).
+Changing the assistant’s model doesn’t change your
+[saved planner choice](#3-check-automatic-threads).
 
 ## If the assistant stops answering
 
