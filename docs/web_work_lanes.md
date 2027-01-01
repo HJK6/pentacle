@@ -8,7 +8,7 @@ area of work. Open a goal to see the individual tasks and their owners.
 
 ## Opening a lane
 
-1. Open **Atlas** on Web or the lanes screen on your phone.
+1. Open **Atlas** on Web or on your phone.
 2. Choose a project on the map, then a lane. A lane can also stand on its own.
 3. Open a goal and select a work item. Check the latest result, who acts next
    and what they need. Use **Back** to return to the previous screen.
@@ -162,7 +162,7 @@ that area. The newest changes appear first. Choose a row to open its goal,
 then **Back** to return to the list. A dot marks a new update. Web and phone
 share what you’ve seen.
 
-If the view stops updating, check the connection and choose **Retry** when
+If the view stops updating, check the connection and choose **Try again** on Web or **Retry** on the phone when
 offered. A previous view can stay on screen while a fresh one loads.
 The [lane reference](reference/web_work_lanes.md#screens-and-lane-updates)
 covers grouping, updates and what the client keeps during a refresh.

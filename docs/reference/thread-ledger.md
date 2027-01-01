@@ -49,6 +49,9 @@ agent-orch thread-ledger thread reopen <thread-id>
 agent-orch thread-ledger thread finish <thread-id>
 ```
 
+With automatic handover on, `reopen` also needs `--lead HOST:AGENT`. Without it the
+command is refused with `thread_reopen_lead_required`.
+
 The operator and the currently bound front desk can read and change threads.
 The advisor can read them. A lead can read its own thread. Any seat can tag
 its own direct messages without gaining access to the thread. A thread timeline includes each
@@ -1515,7 +1518,9 @@ agent-orch thread-ledger thread replace-dismiss <thread-id> --operation-id <oper
 
 Fields you leave out stay as the current agent has them. `--prompt` adds
 guidance for the new agent. From the lead it is marked as the notes of the old
-agent, which give no permissions. The change starts when the lead's current
+agent, which give no permissions. A request the operator enters in the app is
+not part of the handoff. It is saved once as an ordinary message in the thread
+after the new agent has taken over. The change starts when the lead's current
 turn ends. Clients send `thread.replace.v1` with `thread_id`, `request_id`,
 `target` and optional `expected_lead` and `prompt`, when a contextual
 `thread.show` with `append_protocol: "composite_v2"` advertises
@@ -2108,12 +2113,12 @@ messages return for the first applicable reason in this order.
 A [marked duty](#hand-a-home-message-to-its-threads-lead) skips the last
 reason, and its mark takes the place of the tag.
 
-1. The thread kind is disabled (`kind_off`).
-2. The publication mode has left `reply` (`mode_off`).
-3. Strict publication is disabled (`strict_off`).
+1. The publication mode has left `reply` (`mode_off`).
+2. Strict publication is disabled (`strict_off`).
+3. The message was handed over with a mark and handover no longer admits it (`route_off`).
 4. The message's thread tag no longer matches (`retagged`).
 5. The thread is parked or finished (`thread_not_open`).
-6. The thread lacks a qualifying lead (`no_lead`).
+6. The thread lacks a qualifying lead (`no_lead`). This does not apply while a new agent is taking over.
 7. The lead has been silent for 300 seconds since **landing** (`lead_silent`).
 
 Acknowledging removes the silence deadline. Changing the lead transfers
@@ -2565,6 +2570,9 @@ hold. A standing ruling alone cannot override the requirement. To record the
 desk's assessment, use the normal placement command with every current
 `--place` and one `--review-json` object. Each object has a nonempty reason.
 Do not combine `--review-json` with `--keep-open`, `--keep-open-until`, or `--clear-keep-open`.
+A review object with a missing field, or one its kind does not allow, is refused with
+`thread_review_invalid` and a sentence that names the problem, for example
+“The defer review is missing due_at.”
 
 | Object | Use |
 | --- | --- |

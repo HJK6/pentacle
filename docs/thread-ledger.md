@@ -23,8 +23,8 @@ The lead answers and posts its progress in the thread. Your assistant adds
 no notes of its own there and doesn’t repeat the progress in the main chat.
 It steps in if the lead stops. Lane updates still appear in the thread.
 
-For a new discussion, check that the [configured planner](assistant.md#3-check-automatic-threads)
-is available.
+A new thread gets its agent from the [planner choice](assistant.md#3-check-automatic-threads).
+This agent, the planner, leads the new thread. Check that its provider is signed in.
 
 1. Ask the assistant, “Open a thread to discuss how to organize my screenshots so I can find the right one later.”
 2. Look for the planner’s reply under your message in the main chat. Open **Threads** and select the new title to see the discussion.
@@ -102,7 +102,8 @@ comments. Pentacle retries a waiting close request when it can.
 - If you asked to keep the thread open or to see the result first, the
   assistant waits. Confirming **Delete** yourself overrides that request.
 - A new message from you in the thread or in its lead agent’s chat cancels
-  a pending close request. So does choosing **Not now** on the close card,
+  a pending close request. So does choosing **Not now** on the card
+  **Close this thread?**,
   writing back on that card or asking to change agents. Ask again when
   you’re ready. Answering a question or commenting on a report alone
   doesn’t cancel the request.

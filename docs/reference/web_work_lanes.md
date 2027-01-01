@@ -214,7 +214,8 @@ UTC to the second, while `state_at` remains the time the lane entered its state.
 The stored show row also includes nullable `parked_at` and `parked_reason`.
 
 `agent-orch work-lane set-state <lane> --expected-version <version> --request-id <key> --to paused --parked --reason "Later season"`
-parks an active, blocked, done or ordinary paused lane. The trimmed reason must
+parks an active, blocked, done or ordinary paused lane. Read the version from
+`agent-orch work-lane show <lane>` (`version=`). The trimmed reason must
 contain 1–160 characters, without control characters. No next action is needed.
 The command retains version, request replay and reopen membership checks. Parking twice refuses as an unchanged state.
 
