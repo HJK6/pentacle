@@ -10,9 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
+import agent_refusals
 import agent_stop
 import codex_guard
 from claude_jsonl_norm import normalize_claude_jsonl_record
+from codex_guard import CodexGuard
 from codex_guard_world import (AGENT, DESK, HOST, LEAD, NATIVE, PEER, Terminal, message, play, refusal, settings, turn)
 from codex_model_reader import RemoteReader, read_transcript
 from comms import Comms
@@ -20,7 +22,10 @@ from outbound_notices import OutboundNoticeQueue
 from routing_integrity import RoutingIntegrity
 from sessions import VerbError
 from spawnctl import SpawnCtl
+from test_assistant_composite_addressing import SEAT_A, SEAT_B
 from test_outbound_notices import _config, _RecordingComms
+from test_thread_record import OPERATOR, opened, rpc
+from test_thread_task import case
 
 SERVICE = Path(agent_stop.__file__).parent
 LUNA = ("gpt-6-luna", "medium")
@@ -305,7 +310,7 @@ def test_older_agents_are_judged_by_their_latest_record_and_named_in_one_list(tm
         await world.guard.tick()
         await world.guard.tick()
         [(body,)] = await world.sql("SELECT body FROM v2_outbound_notices WHERE kind='agent_stop' AND recipient_stream_id=?", DESK)
-        assert "2 agents" in body and "drifted" in body and "refused" in body and "went_on" not in body
+        assert "2 agents are stopped." in body and "drifted" in body and "refused" in body and "went_on" not in body
     play(tmp_path, scenario)
 
 
@@ -1073,6 +1078,62 @@ def test_only_a_record_of_the_assistant_can_be_a_refusal() -> None:
         "message": {"role": "user", "stop_reason": "refusal", "content": [{"type": "text", "text": "A question"}]}},
         host=HOST, session_name="lead")
     assert "stop_reason" not in event["raw"]
+
+
+def test_a_changed_model_and_a_refusal_in_one_reading_leave_two_rows(tmp_path) -> None:
+    async def scenario(world):
+        world.write(turn(*LUNA), refusal("cyber_policy"))
+        await world.guard.catch_up(AGENT)
+        rows = await world.sql("SELECT json_extract(metadata,'$.stop_cause'), created_at FROM v2_routing_integrity_audit ORDER BY 1")
+        assert [row[0] for row in rows] == ["model", "refusal"] and rows[0][1] == rows[1][1]
+        assert world.stop()["stop_cause"] == "refusal"
+    play(tmp_path, scenario)
+
+
+def judged(tmp_path, monkeypatch, scenario):
+    """A thread that SEAT_B leads, its desk SEAT_A and the commands about stops."""
+    async def journey(world):
+        world.guard = CodexGuard(world.h.store, world.h.sessions, local_host=HOST)
+        world.guard.thread_ledger = world.h.ledger
+        await world.h.store.update_session(*SEAT_B.split(":"), provider="claude", claude_session_id=NATIVE)
+        await scenario(world)
+    case(tmp_path, monkeypatch, journey)
+
+
+async def listed(world):
+    return (await world.guard.list_stops({"_auth_context": world.auth(SEAT_A)}))["stops"]
+
+
+async def told(world, stream_id=SEAT_A):
+    return await world.read(lambda conn: [row[0] for row in conn.execute(
+        "SELECT body FROM v2_outbound_notices WHERE kind='agent_stop' AND recipient_stream_id=? ORDER BY rowid", (stream_id,))])
+
+
+async def lead(world):
+    return (await rpc(world.h, "thread.show", OPERATOR, thread_id=world.h.thread))["lead"]
+
+
+def test_the_line_about_old_refusals_waits_for_a_desk(tmp_path, monkeypatch) -> None:
+    async def scenario(world):
+        await world.h.store.submit(lambda conn: (agent_refusals.insert(
+            conn, incident="old-1", stream_id="localhost:old", refused_at="2020-01-01T00:00:00Z", holds=0), conn.commit()))
+        with monkeypatch.context() as patch:
+            patch.setattr(agent_stop, "_recipients", lambda *_: (None, None))
+            await world.guard.tick()
+        assert await told(world) == []
+        await world.guard.tick()
+        assert len(await told(world)) == 1
+    judged(tmp_path, monkeypatch, scenario)
+
+
+async def resumed(world, provider, native=NATIVE):
+    terminal = Terminal(world)
+    error = await refused(SpawnCtl(world.store, world.sessions, tmux=terminal).spawn({
+        "type": "spawn", "schema": "SpawnRequestV2", "spawn_profile": "desktop_manual", "provider": provider,
+        "model": "claude-opus-5-5" if provider == "claude" else "gpt-6.3-astra", "effort": "high", "resume_session_id": native,
+        "request_id": "again", "idempotency_key": "again", "_auth_context": await world.auth(DESK)}, HOST))
+    assert terminal.effects == []
+    return error.code
 
 
 # -- one place for each effect ---------------------------------------------

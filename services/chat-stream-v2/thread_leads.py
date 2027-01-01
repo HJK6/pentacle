@@ -117,6 +117,24 @@ def lead_thread_of(conn, stream_id):
     return found
 
 
+def last_led(conn, stream_id, generation=None):
+    """The thread that this agent, or only this run of it, was given last, also when it leads nothing any more."""
+    row = conn.execute("""SELECT e.thread_id FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
+        WHERE e.operation='lead_set' AND l.lead_stream_id=:stream AND (:run IS NULL OR l.lead_generation=:run)
+        ORDER BY e.sequence DESC LIMIT 1""", dict(stream=stream_id, run=generation)).fetchone()
+    return row and row[0]
+
+
+def taking_over(conn, stream_id, generation=None):
+    """The thread whose change of agent started this one. It reads the thread before it leads it, or never does."""
+    row = conn.execute("""SELECT thread_id FROM v2_thread_replacements WHERE state<>'complete' AND (
+        (successor_stream=:stream AND (:run IS NULL OR successor_generation=:run))
+        OR spawn_key IN (SELECT idempotency_key FROM v2_handoff_successors WHERE host || ':' || session_name=:stream
+                         AND (:run IS NULL OR successor_generation=:run)))
+        ORDER BY rowid DESC LIMIT 1""", dict(stream=stream_id, run=generation)).fetchone()
+    return row and row[0]
+
+
 def _seat_open(seat, generation):
     return (seat is not None and seat["status"] == "open" and seat["closed_at"] is None
             and generation is not None and seat["session_generation"] == generation)

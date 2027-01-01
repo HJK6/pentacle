@@ -350,6 +350,8 @@ class CodexGuard:
             conn.execute("BEGIN IMMEDIATE")
             with conn:
                 now = agent_stop.stamp()
+                agent_stop.remember(conn)
+                agent_stop.tell_recorded(conn)
                 agent_stop.tell_list(conn, now)
                 hosts = {stream_id.partition(":")[0] for stream_id in self._open(conn)} - {self.local_host}
                 told = {row[0].removeprefix(UNWATCHED) for row in conn.execute("SELECT k FROM kv WHERE k GLOB ?", (UNWATCHED + "*",))}

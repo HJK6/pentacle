@@ -7,14 +7,21 @@ holds the same lock until memory knows it. The lock is always the last one taken
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import hashlib
 import json
+import logging
 import time
 from typing import Any
 
+import agent_refusals
+from agent_refusals import MODEL, REFUSAL
+from sessions import VerbError
+
+log = logging.getLogger("chat_streamd_v2.agent_stop")
 STOPPED = "agent_stopped"
-REFUSAL, MODEL = "refusal", "model"
+#: In kv: the last row from before the table of refusals that the desk was told of.
+RECORDED = "agent_stop.recorded"
 #: Answers to a report of an agent. Neither stores anything.
 TRY_AGAIN, NOT_ACCEPTED = "report_try_again", "report_not_accepted"
 #: The reading positions of the model guard in v2_hook_positions.
@@ -24,8 +31,6 @@ STOP_COLUMNS = ("stop_cause", "stop_code", "stop_session", "stopped_at", "lifted
 
 
 def _refuse(code: str, text: str, **extra: Any) -> Exception:
-    from sessions import VerbError
-
     return VerbError(code, text, **extra)
 
 
@@ -34,6 +39,7 @@ def migrate(conn) -> None:
     for column in STOP_COLUMNS:
         if column not in have:
             conn.execute(f"ALTER TABLE v2_routing_integrity ADD COLUMN {column} TEXT")
+    agent_refusals.migrate(conn)
 
 
 class Agents:
@@ -148,14 +154,97 @@ def current(conn, stream_id: str) -> dict[str, Any] | None:
     return None if row is None else dict(row)
 
 
-def _audit(conn, stop: dict[str, Any], event: str, actor: str, reason: str, at: str) -> None:
+def _audit(conn, stop: dict[str, Any], event: str, actor: str, reason: str, at: str, *, once: str = "", **facts: Any) -> bool:
+    """False when this row is there already. `once` names what makes it one row, otherwise its cause and time do."""
     metadata = {key: stop.get(key) for key in ("requested_model", "requested_effort", "effective_model",
                                                "effective_effort", "stop_cause", "stop_code", "stop_session")}
-    digest = hashlib.sha256("\x1f".join((stop["episode_id"], event, at)).encode()).hexdigest()[:24]
-    conn.execute("INSERT OR IGNORE INTO v2_routing_integrity_audit (audit_id,stream_id,episode_id,event_type,actor,"
-                 "reason,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)",
-                 (f"agent-stop-{digest}", stop["stream_id"], stop["episode_id"], event, actor, reason,
-                  json.dumps(metadata, sort_keys=True), at))
+    metadata |= {key: stop[key] for key in ("thread_id", "stop_generation") if key in stop} | facts
+    digest = hashlib.sha256("\x1f".join((stop["episode_id"], event, once or f"{stop['stop_cause']}\x1f{at}")).encode()).hexdigest()[:24]
+    return conn.execute("INSERT OR IGNORE INTO v2_routing_integrity_audit (audit_id,stream_id,episode_id,event_type,actor,"
+                        "reason,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                        (f"agent-stop-{digest}", stop["stream_id"], stop["episode_id"], event, actor, reason,
+                         json.dumps(metadata, sort_keys=True), at)).rowcount == 1
+
+
+# -- refusals and their rulings --------------------------------------------
+
+
+class ThreadNotRead(VerbError, ValueError):
+    """Nobody can say now to which thread a refusal belongs, so it can be any."""
+
+    def __init__(self, stream_id: str) -> None:
+        super().__init__("agent_stop_thread_not_read", f"The thread of the refused agent {stream_id} cannot be read now. Until "
+                         "it can, no thread gets another agent. Nothing was changed. Try again.")
+
+
+def refusals(conn) -> dict[str, dict[str, Any]]:
+    """Every refusal by its incident, the oldest first. It stays after the agent is closed.
+
+    One that an earlier version lifted is left out: that agent was cleared to go on. One in force counts also without a row."""
+    found = {row["incident"]: dict(row) for row in conn.execute("SELECT * FROM v2_agent_refusals WHERE lift IS NULL ORDER BY number")}
+    return found | {stop["episode_id"]: dict.fromkeys(agent_refusals.OPTIONAL) | agent_refusals.of_stop(stop)
+                    for stop in agent_refusals.in_force(conn) if stop["episode_id"] not in found}
+
+
+def _placed(conn, item: dict[str, Any]) -> dict[str, Any]:
+    """With its thread, which is looked up again while it is not known: it was refused before it led, or the look failed."""
+    if item["holds"] and not item["thread_id"]:
+        item["thread_id"] = _thread(conn, item["stream_id"], later=True, run=item["generation"])
+    return item
+
+
+def incidents(conn) -> dict[str, dict[str, Any]]:
+    return {key: _placed(conn, item) for key, item in refusals(conn).items()}
+
+
+def remember(conn) -> None:
+    """In a write: the row of a stop that has none, and the thread of a closed agent once it can be read.
+
+    An open agent can still be given another thread, so its thread is looked up each time."""
+    stops = {stop["episode_id"]: stop for stop in agent_refusals.in_force(conn)}
+    for stop in stops.values():
+        agent_refusals.take(conn, stop)
+    for key, item in refusals(conn).items():
+        if not item["thread_id"] and key not in stops:
+            with suppress(ThreadNotRead):
+                if thread := _placed(conn, item)["thread_id"]:
+                    _set(conn, item, thread_id=thread)
+
+
+def tell_recorded(conn) -> None:
+    """The desk hears once how many refusals of closed agents the table took in from before it."""
+    told = conn.execute("SELECT v FROM kv WHERE k=?", (RECORDED,)).fetchone()
+    count, last = conn.execute("SELECT count(*), max(number) FROM v2_agent_refusals WHERE holds=0 AND lift IS NULL AND number>?",
+                               (int(told[0]) if told else 0,)).fetchone()
+    if count and tell(conn, {"stream_id": "", "episode_id": "", "parent_stream_id": None}, f"{last}\x1f{RECORDED}",
+                      "1 refusal from before this version was recorded. It holds up no thread and needs no ruling." if count == 1
+                      else f"{count} refusals from before this version were recorded. They hold up no thread and need no ruling."):
+        conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (RECORDED, str(last)))
+
+
+def _thread(conn, stream_id: str, *, last: bool = False, later: bool = False, run: str | None = None) -> str | None:
+    """The thread this agent leads, was started to take over, or led last. A stop is never lost because it cannot be read.
+
+    Every incident gets its thread here. `later` looks again when it has none: what cannot be read then is no answer."""
+    try:
+        import thread_leads
+
+        if later:
+            return (thread_leads.last_led(conn, stream_id, run)
+                    or thread_leads.taking_over(conn, stream_id, run))
+        return (thread_leads.lead_thread_of(conn, stream_id) or (thread_leads.last_led(conn, stream_id) if last else None)
+                or thread_leads.taking_over(conn, stream_id))
+    except Exception:  # noqa: BLE001
+        # A service without the thread ledger can still check the native run.
+        if later and conn.execute("SELECT 1 FROM sqlite_master WHERE name='v2_thread_lead_events'").fetchone():
+            raise ThreadNotRead(stream_id)
+        log.exception("thread of a refused agent not read stream=%s", stream_id)
+        return None
+
+
+def _record(conn, stop: dict[str, Any], at: str) -> None:
+    agent_refusals.insert(conn, **agent_refusals.of_stop(stop) | {
+        "refused_at": at, "generation": stop["stop_generation"], "thread_id": stop["thread_id"]})
 
 
 def _recipients(conn, stop: dict[str, Any]) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
@@ -225,7 +314,10 @@ def store_stop(conn, session: dict[str, Any], cause: str, *, code: str | None, n
         conn.execute(f"INSERT INTO v2_routing_integrity ({','.join(values)}) VALUES ({','.join('?' * len(values))})",
                      tuple(values.values()))
     stop = current(conn, stream_id)
-    _audit(conn, stop, "agent_stopped", "daemon:agent_stop", stop["reason"], at)
+    belongs = {"thread_id": _thread(conn, stream_id), "stop_generation": session.get("session_generation")} if cause == REFUSAL else {}
+    _audit(conn, stop | belongs, "agent_stopped", "daemon:agent_stop", stop["reason"], at)
+    if cause == REFUSAL:
+        _record(conn, stop | belongs, at)
     if tell(conn, stop, f"{stop['episode_id']}\x1f{cause}", f"Agent {stream_id} was stopped at {at}. {describe(stop)}",
             desk=not listed):
         conn.execute("UPDATE v2_routing_integrity SET notified_at=? WHERE stream_id=?", (at, stream_id))
