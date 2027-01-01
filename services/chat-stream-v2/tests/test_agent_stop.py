@@ -2012,6 +2012,27 @@ def test_a_private_thread_sends_refused_work_to_nobody_before_the_ruling(tmp_pat
     _run(tmp_path, body, front_desk=True)
 
 
+@pytest.mark.retired_evolution_path
+def test_a_further_private_message_starts_no_agent_before_the_ruling(tmp_path, monkeypatch) -> None:
+    async def body(h):
+        _, filing = await private.prepare(h)
+        private.install_fake_launcher(h, monkeypatch, starts := [])
+        private.install_transcript(h, monkeypatch)
+        guard, desk = CodexGuard(h.store, h.sessions, local_host=HOST), {"_auth_context": replacing.seat(h, SEAT_A)}
+        first = await private.direct(h, "start", private.start_args())
+        await private.native_event(h, first["lead"]["stream_id"], "An answer", "assistant", "final")
+        await filing.tick()
+        incident = (await guard.report_stop({"stream_id": first["lead"]["stream_id"], "reason": "Seen in its chat", **desk}))["incident"]
+        await close_lead(h, first["lead"])
+        message = {"thread_id": first["thread_id"], "request_id": "next", "input": "Go on", "expected_lead": first["lead"]}
+        with pytest.raises(VerbError, match=BLOCKED):
+            await private.direct(h, "send", message)
+        assert len(h.tmux.inputs) == len(starts) == 1
+        await guard.rule_stop({"incident": incident, "result": "clean", "evidence": "review-1", **desk})
+        assert (await private.direct(h, "send", message))["lead"] != first["lead"] and len(starts) == 2
+    _run(tmp_path, body, front_desk=True)
+
+
 # -- the flagged agent is never resumed ------------------------------------
 
 async def shut(world, name):
