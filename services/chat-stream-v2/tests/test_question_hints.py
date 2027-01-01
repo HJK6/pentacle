@@ -235,3 +235,28 @@ def test_an_agent_is_no_person(tmp_path, kind):
                 await p.server.work_lanes.emit_if_changed()
                 check("agent", "push", (await pushed(socket))[-1], OPEN)
     run(body)
+
+
+@pytest.mark.parametrize("order", [("Ana", "Ben"), ("Ben", "Ana")])
+def test_a_private_question_is_sent_to_its_person_alone(tmp_path, order):
+    """Both have the same kind of connection, and either may have been first."""
+    async def body(env):
+        async with service(env, tmp_path, [("q-ana", "private", "private"), ("q-all", "mixed", "open")]) as p:
+            asked = {key: await p.notify._db.call("get_agent_question", key) for key in ("q-ana", "q-all")}
+            sent = {key: await p.notify._serialize(await p.notify._db.call("get_notification", question["notification_id"]))
+                    for key, question in asked.items()}
+            # This service has no ledger to name her chat's person.
+            assert sent["q-ana"]["_thread_direct_audience"] is None and "_thread_direct_audience" not in sent["q-all"]
+            sent["q-ana"]["_thread_direct_audience"] = (await p.notify._hint_readers([asked["q-ana"]]))["q-ana"]
+            async with reading(p, order[0]) as first, reading(p, order[1]) as second, reading(p, "agent") as agent:
+                for record in sent.values():
+                    await p.server.broadcast({"type": "notification", "notification": record})
+                got = {}
+                for name, (socket, _) in zip((*order, "agent"), (first, second, agent)):
+                    await pushed(socket)
+                    text = [f if isinstance(f, str) else json.dumps(f) for f in socket.received]
+                    got[name] = {key for key in sent for frame in text if '"notification"' in frame and f'"{key}"' in frame
+                                 and json.loads(frame).get("type") == "notification"}
+                    assert not [f for f in text if "_thread_direct_audience" in f]
+                assert got == {"Ana": {"q-ana", "q-all"}, "Ben": {"q-all"}, "agent": {"q-all"}}
+    run(body)

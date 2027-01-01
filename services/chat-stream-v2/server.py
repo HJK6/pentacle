@@ -2561,8 +2561,10 @@ class Server:
                 websocket in self._client_status_log_v1,
                 bool(self._client_assistant_input_results_v1.get(websocket, False)),
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
-                # A private chat's question marks an item for its own person only.
-                frame_type == "work_lanes.inventory" and reader_view(frame, self._lane_reader(websocket)),
+                # A private chat's question, and its mark on an item, is for its own person only.
+                reader_view(frame, self._lane_reader(websocket)) if frame_type == "work_lanes.inventory"
+                else frame_type == "notification" and "_thread_direct_audience" in (frame.get("notification") or {})
+                and self._lane_reader(websocket),
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():
@@ -4427,9 +4429,7 @@ class Server:
             if ("_thread_direct_audience" in notification
                     or is_direct_stream((notification.get("question") or {}).get("producer_stream_id"))):
                 owner = notification.get("_thread_direct_audience")
-                trust = self._connection_trust.get(websocket)
-                if (not owner or not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
-                        or trust is None or owner != f"operator:{trust.credential_id}"):
+                if not owner or owner != self._lane_reader(websocket):
                     return None
                 payload = {**payload, "notification": {k: v for k, v in notification.items()
                                                             if k != "_thread_direct_audience"}}
