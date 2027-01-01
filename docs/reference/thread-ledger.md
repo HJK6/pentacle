@@ -1252,7 +1252,8 @@ late turn changes nothing in the chat, but that planner works on unseen. Close i
 once you have answered.
 
 If the planner was stopped or closed before its Chat was registered, no repeat can
-register it, even when it got its first turn. After a refusal the item shows
+register it, even when it got its first turn, unless you lift a stop
+after a changed model first. After a refusal the item shows
 `blocked: "planner_refused"`, otherwise `blocked: "planner_unavailable"`. Answer the
 message yourself. After a refusal, give it to no other agent before
 [the ruling](../../services/chat-stream-v2/README.md#after-a-refusal).
