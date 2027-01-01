@@ -512,9 +512,10 @@ def switched_off(conn, stream):
 
 def _staged(conn, row):
     seat = _seat_conn(conn, row["target"])
+    desks = (row["desk"], (_desk(conn) or {}).get("stream_id"))  # The children of a desk move with it.
     if (not seat or seat["session_generation"] != row["target_generation"]
             or seat["created_at"] != row["birth"] or seat["visibility"] != "hidden"
-            or seat["role"] != "planner" or seat["parent_stream_id"] != row["desk"]
+            or seat["role"] != "planner" or seat["parent_stream_id"] not in desks
             or not thread_leads.seat_active(conn, row["target"], row["target_generation"])):
         raise ValueError("home_discussion_planner_unavailable")
 
@@ -592,8 +593,8 @@ def _planner_out(conn, row):
     stop = agent_stop.current(conn, row["target"])
     if stop and stop["stop_cause"] == agent_stop.REFUSAL:
         return "planner_refused"
-    open_seat = thread_leads._seat_open(_seat_conn(conn, row["target"]), row["target_generation"])
-    return "planner_unavailable" if stop or not open_seat else None
+    active = thread_leads.seat_active(conn, row["target"], row["target_generation"])
+    return "planner_unavailable" if stop or not active else None
 
 
 def _launch_ended(row):

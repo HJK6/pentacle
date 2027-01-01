@@ -1763,6 +1763,7 @@ discussions in `candidates`. Titles and goals are data.
   is needed. A delivery attempt alone never earns a sent label.
   A planner that is stopped or closed before its thread exists gives the
   message back to you with the reason `planner_refused` or `planner_unavailable`.
+  After a refusal, a second thread that has not got the message yet does not get it either.
 - Each lead answers normally in their Chat. Only a final proven to answer that
   single delivered input also appears in Home. Both answers to a two-thread
   message point to the same parent. The first is a partial answer. Joint

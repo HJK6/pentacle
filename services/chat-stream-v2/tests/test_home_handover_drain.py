@@ -131,6 +131,70 @@ def test_a_planner_that_ended_before_its_thread_gives_the_message_back(tmp_path,
     journey_of(tmp_path, monkeypatch, body)
 
 
+def test_a_message_that_was_refused_goes_to_no_second_destination(tmp_path, monkeypatch):
+    from test_home_idea_chat import CODEX, planner, planner_ends
+
+    async def body(h, client):
+        await destinations(h, monkeypatch)
+        h.planner_provider = "codex"
+        await rpc(h, "setting.set", name=handover.tags.PLANNER, value=CODEX)
+        planner(h, tmp_path, monkeypatch)
+        row, own = await say(h, client, "opening")
+        await classify(h, row, own, {"places": [{"new": "Travel"}, h.thread]})
+        send, sent_to = h.server.comms.send, []
+
+        async def then_ends(msg):
+            sent, target = await send(msg), msg["to_stream_id"]
+            sent_to.append(target)
+            await h.store.agents.change(target, h.store.submit(lambda conn: planner_ends(conn, target, "refused")))
+            return sent
+
+        monkeypatch.setattr(h.server.comms, "send", then_ends)
+        await pump(h)
+        route, parts = await mark(h, "opening")
+        assert route["state"] == "returned" and [part["reason"] for part in parts] == ["planner_refused"] * 2
+        assert len(sent_to) == 1 and sent_to[0] != SEAT_B
+        told, = await notices(h)
+        assert told["body"].count("no other agent") == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("change", ["desk_moved", "retired"])
+def test_a_desk_change_before_registration_leaves_no_message_waiting(tmp_path, monkeypatch, change):
+    from test_home_idea_chat import CODEX, planner
+
+    async def body(h, client):
+        h.planner_provider = "codex"
+        await rpc(h, "setting.set", name=handover.tags.PLANNER, value=CODEX)
+        pane = planner(h, tmp_path, monkeypatch)
+        row, own = await say(h, client, "opening")
+        await classify(h, row, own, {"places": [{"new": "Travel"}]})
+
+        def interrupt(*args):
+            raise RuntimeError("registration unavailable")
+
+        with monkeypatch.context() as scope:
+            scope.setattr(handover.discussion, "_expose", interrupt)
+            await pump(h)
+        item, = await query(h, "SELECT target,target_generation FROM v2_home_discussions WHERE input_id='opening'")
+
+        def changed(conn):
+            with conn:
+                if change == "retired":
+                    conn.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,'x','now')",
+                                 (item["target"], item["target_generation"]))
+                else:
+                    conn.execute("UPDATE sessions SET parent_stream_id=? WHERE host||':'||session_name=?", (SEAT_B, item["target"]))
+        await h.store.submit(changed)
+        if change == "desk_moved":
+            await h.move_to_b()
+        await pump(h)
+        _, (part,) = await mark(h, "opening")
+        assert (part["state"], part["reason"]) == (("landed", None) if change == "desk_moved" else ("returned", "planner_unavailable"))
+        assert pane.created == h.inputs_at(item["target"]) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_transient_proof_outage_after_paste_does_not_return_or_resend(tmp_path, monkeypatch):
     async def body(h, client):
         row = await pair(h, client, monkeypatch)
