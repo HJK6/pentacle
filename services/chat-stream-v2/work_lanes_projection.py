@@ -29,7 +29,7 @@ from _shared.lane_hues import resolve_hue
 from _shared.notifications_store import NotificationStoreNotStarted
 from _shared.summary_prose import field_line
 from work_lane_worked import WorkedCache
-from _shared.work_goals import project_goals
+from _shared.work_goals import goal_id, project_goals, wire_title
 import work_expected_waits as expected_waits
 from _shared.checkpoint_policy import detail_field_keys, policy_revision
 
@@ -437,7 +437,6 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                                                 if (m.get("expected_wait") or {}).get("state") == "waiting"})
         selected = next(goal for goal in projected["goals"] if goal["goal_id"] == goal_filter).copy()
         parked_at = selected.pop("parked_at", None)
-        from _shared.work_goals import goal_id
         record = next((r for identity, r in (shown.get("_projection_row", {}).get("_goals") or {}).items()
                        if goal_id(identity) == goal_filter), {})
         facts = record.get("facts", {})
@@ -530,10 +529,44 @@ def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[s
                             truncated=len(lanes) > cap, generated_at=now_iso or _iso_now(),
                             work_index=work_index or {"available": False, "root_configured": False,
                                 "snapshot_at": None, "last_sweep_at": None, "error": "work_index_unavailable"})
+    frame["question_places"] = None  # Not known yet: a page keeps what it was told last.
+    if questions_by_spec is not None:
+        frame["question_places"], frame["_operator_places"] = _question_places(frame_lanes, rows, questions_by_spec)
     from work_activity import paused_candidates
     frame.waking = _waking_lanes(lanes)
     frame.paused = paused_candidates(rows)
     return frame
+
+
+def _question_places(lanes, rows, questions):
+    """Where each item with an open question is, Later included: the first of the shown lanes that names it.
+
+    An item only thread questions ask about goes to operators alone. One only private chats ask about is not named."""
+    rows = {row["lane_id"]: row for row in rows}
+    shared, operator = {}, {}
+    for lane in lanes:
+        row = rows[lane["lane_id"]]
+        goals = {goal_id(identity): wire_title(record["facts"]["title"])
+                 for identity, record in (row.get("_goals") or {}).items()}
+        for member in row.get("_members") or []:
+            spec = member["spec_id"]
+            question = questions.get(spec)
+            if question is None or not question.get("operator") or spec in shared or spec in operator:
+                continue
+            goal = member.get("goal_id") if member.get("goal_id") in goals else None
+            (shared if question.get("shared") else operator)[spec] = {
+                "lane_id": lane["lane_id"], "goal_id": goal, "goal_title": goals.get(goal), "title": member.get("title")}
+    return shared, operator
+
+
+def frame_for_reader(frame, *, operator):
+    """Settle the places for one reader. Every sender of a frame goes through here."""
+    if "_operator_places" not in frame:
+        return dict(frame)
+    shown = {key: value for key, value in frame.items() if key != "_operator_places"}
+    if operator:
+        shown["question_places"] = {**frame["question_places"], **frame["_operator_places"]}
+    return shown
 
 
 def _waking_lanes(lanes):

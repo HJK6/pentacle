@@ -385,7 +385,9 @@ def test_parked_frame_list_and_show_share_projection():
 def test_parked_shared_fixture_and_order():
     fixture = json.loads(FIXTURE.read_text())["parked_v1"]
     parked = fixture["row"]
-    assert build_frame([parked], {}, now_iso=fixture["inventory_frame"]["generated_at"]) == fixture["inventory_frame"]
+    frame = build_frame([parked], {}, now_iso=fixture["inventory_frame"]["generated_at"])
+    assert frame.pop("question_places") is None  # Added later than this shared cell.
+    assert frame == fixture["inventory_frame"]
     rows = [{**parked, "lane_id": state, "work_state": state, "_qualifies": True,
              "updated_at": "2026-01-01T00:00:00Z", "parked_at": None} for state in ["paused", "active", "blocked"]]
     rows.append({**parked, "updated_at": "2026-01-02T00:00:00Z"})

@@ -333,7 +333,9 @@ See [network access](REMOTE_AUTH.md) for trust boundaries.
 
    The `work_lanes.inventory` frame includes `projects` for projects with
    lanes in that frame, listing only in-frame lane ids in stored order. Member
-   lanes carry `project_id`; ungrouped lanes omit it.
+   lanes carry `project_id`; ungrouped lanes omit it. `question_places` gives
+   the lane and goal of each item with an open question, so a client need not
+   read lanes to find it; `null` means not known yet.
    Read-only RPC example: send
    `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
    read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the

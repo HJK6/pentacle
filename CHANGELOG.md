@@ -28,6 +28,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - If the agent for a new idea starts but your message does not reach it, your assistant can now answer you itself. Before, you got its acknowledgment and then nothing more.
 - When you delete a thread and answer one of its questions while the Delete still waits, the thread is deleted as you asked. Before, your answer stopped the Delete. A new question or message still stops it.
 - On iPhone, a build that limits its own reading of older messages loads them without the service’s limit of six pages a minute. Older builds keep the limit.
+- Each open question’s lane and goal come with the lane list, so clients place a question without reading every lane.
 
 ### Setup and work
 

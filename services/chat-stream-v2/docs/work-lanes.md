@@ -13,6 +13,7 @@ Clients send `capabilities.work_lanes_v1: true` in `hello`. Only such non-scoped
 
 - Push frame `{"type":"work_lanes.inventory","lanes":[…],"counts":{"open","active","paused","blocked"},"truncated":bool,"generated_at"}`. It is signature-deduped and re-sent on any lane write and on every session-inventory recompute.
 - The `hello` and `list_sessions` replies carry the same frame object as `work_lanes`.
+- `question_places` says where each item with an open question is, Later included: `{spec_id: {lane_id, goal_id, goal_title, title}}`, from the full membership, not only the previewed members. An item in several lanes has the first one in frame order. An item in no open lane, or only in lanes beyond the 64, has no entry. `null` means that the question store is not open yet; keep the last places until the next frame. A question that opens, closes, or goes to Later or back sends a new frame, at most one every two seconds. Questions of private direct chats are never named. Questions of threads are named only to signed-in operators.
 - `lanes[]` is in server order: `blocked`, then `active`, then `paused`; within a group by `updated_at` desc, then `lane_id`. Clients must not reorder it.
 - `lanes[]` never contains `done` lanes. It holds at most 64 lanes and sets `truncated:true` when more exist.
 - The header count is `counts.open` (active + paused + blocked). Never derive it from sessions.

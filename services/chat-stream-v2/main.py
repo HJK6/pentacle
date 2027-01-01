@@ -1221,6 +1221,7 @@ async def run(args: argparse.Namespace) -> int:
     notify.thread_ledger = server.thread_ledger
     work_lanes.open_questions = notify.open_questions_by_spec
     work_lanes.open_goal_questions = notify.open_goal_questions
+    notify.on_questions_changed(work_lanes.request_emit)
 
     @asynccontextmanager
     async def _goal_tracking_input():

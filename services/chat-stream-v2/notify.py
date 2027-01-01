@@ -55,6 +55,7 @@ if str(SERVICES_ROOT) not in sys.path:
 from _shared.report_review import ReviewError
 from _shared import secret_view as sv
 from secret_view_ask import SecretViewNotify
+from session_names import is_direct_stream
 from _shared.question_card import (
     CardFormatError, DESIGN_ID, QUESTION_SKIP_TEXT, SECRET_DECLINE_VALUE, check_report_at_ask, collect_blobs,
     option_extras, validate_question_card,
@@ -428,10 +429,14 @@ class _StoreThread:
         self._path = path
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notif-store")
         self._store: NotificationStore | None = None
+        #: Called on the loop once the store is open and after every committed change of a question.
+        self.questions_changed: Callable[[], None] | None = None
 
     async def start(self) -> None:
         # open() runs PRAGMA integrity_check + WAL — off the loop.
         self._store = await self._run(NotificationStore, self._path)
+        if self.questions_changed is not None:
+            self.questions_changed()
 
     async def stop(self) -> None:
         if self._store is not None:
@@ -445,7 +450,16 @@ class _StoreThread:
         store = self._store
         if store is None:
             raise NotificationStoreNotStarted("notification store not started")
-        return await self._run(functools.partial(getattr(store, method), *args, **kwargs))
+        loop = asyncio.get_running_loop()
+
+        def run() -> Any:
+            # On the worker, so that a caller cancelled meanwhile does not lose the change.
+            try:
+                return getattr(store, method)(*args, **kwargs)
+            finally:
+                if store.take_questions_changed() and self.questions_changed is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(self.questions_changed)
+        return await self._run(run)
 
     async def _run(self, fn: Callable[..., Any], *args: Any) -> Any:
         loop = asyncio.get_running_loop()
@@ -2684,6 +2698,9 @@ class Notify(SecretViewNotify):
                 "question_changed", "the question was answered, cleared or snoozed again; nothing to tell")
         return None
 
+    def on_questions_changed(self, callback: Callable[[], None]) -> None:
+        self._db.questions_changed = callback
+
     async def open_goal_questions(self) -> frozenset[str]:
         """Read all pending disposition keys, including snoozed questions."""
         from work_goal_tracking import QUESTION_BINDING, QUESTION_KEY
@@ -2707,13 +2724,19 @@ class Notify(SecretViewNotify):
             yield await self._db.call("wait_question_history", spec_id)
 
     async def open_questions_by_spec(self) -> dict[str, dict[str, Any]]:
-        """Keep every open item's key and count only questions that need an answer now."""
+        """Keep every open item's key and count only questions that need an answer now.
+
+        `operator` and `shared` say who may learn that the item is asked about: a private chat's question
+        belongs to its one reader, a thread's to operators, any other to every lane reader."""
         now = datetime.now(timezone.utc)
         out: dict[str, dict[str, Any]] = {}
         for question in await self._db.call("list_agent_questions", open_only=True):
             spec_id = question.get("spec_id")
             if spec_id:
-                entry = out.setdefault(spec_id, {"count": 0, "first_question_id": None})
+                entry = out.setdefault(spec_id, {"count": 0, "first_question_id": None, "operator": False, "shared": False})
+                if not is_direct_stream(question.get("producer_stream_id")):
+                    entry["operator"] = True
+                    entry["shared"] = entry["shared"] or not question.get("origin_thread_id")
                 until = question.get("snoozed_until")
                 if until is not None and datetime.fromisoformat(until) > now:
                     continue

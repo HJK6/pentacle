@@ -45,7 +45,7 @@ def test_no_open_members_estimate_complete_but_no_numeric_estimate():
 def test_v2_golden_cells_and_deferred_keys():
     import json
     from pathlib import Path
-    from work_lanes_projection import build_frame
+    from work_lanes_projection import build_frame, frame_for_reader
     fixture = json.loads((Path(__file__).resolve().parents[3] / "pentacle-chat-core/tests/fixtures/work-lanes-inventory.json").read_text())
     assert fixture["capability"] == "work_lanes_v1" and fixture["fixture_version"] == 4
     assert {cell["name"] for cell in fixture["progress_v2"]} == {
@@ -64,6 +64,9 @@ def test_v2_golden_cells_and_deferred_keys():
                 row["state_reason"] = None if reason in {"lead_lost", "lead_lost_unreconciled"} else reason
         actual = build_frame(cell["rows"], sessions, now_iso=cell["frame"]["generated_at"],
                              work_index=cell["work_index"], questions_by_spec=cell.get("questions_by_spec"))
+        actual = frame_for_reader(actual, operator=True)
+        # Added later than these shared cells. Their questions do not say who may know of them, so none is placed.
+        assert actual.pop("question_places") == (None if cell.get("questions_by_spec") is None else {})
         assert actual == cell["frame"]
         for lane in actual["lanes"]:
             assert {"completion_pending", "lead_reported_done", "stale"} <= lane.keys()

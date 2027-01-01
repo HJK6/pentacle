@@ -24,6 +24,7 @@ OTHER = "fixture:v2-other"
 RELAY = "fixture:v2-relay"
 OPERATOR = {"operator_authenticated": True}
 FUTURE = "2040-01-01T00:00:00Z"
+SEEN = {"operator": True, "shared": True}  # Who may learn that the item is asked about.
 SPEC = "spec_demo__span"
 
 
@@ -261,23 +262,23 @@ async def test_wire_lists_replay_and_needs_you_counts(tmp_path, monkeypatch):
         assert broadcast.await_args.args[0]["notification"]["question"]["snoozed_until"] is None
         clock[0] += timedelta(seconds=1)
         await ask(notify, "q-second")
-        assert await notify.open_questions_by_spec() == {SPEC: {"count": 2, "first_question_id": "q-one"}}
+        assert await notify.open_questions_by_spec() == {SPEC: {**SEEN, "count": 2, "first_question_id": "q-one"}}
         assert (await snooze(notify))["type"] == "prompt.snooze.ok"
         assert (await ask(notify))["question"]["snoozed_until"] == FUTURE
         duplicate = ask_request("q-duplicate")
         duplicate["envelope"]["dedup_key"] = original["question"]["dedup_key"]
         assert (await notify.prompt(duplicate))["error_code"] == "prompt_invalid"
-        assert await notify.open_questions_by_spec() == {SPEC: {"count": 1, "first_question_id": "q-second"}}
+        assert await notify.open_questions_by_spec() == {SPEC: {**SEEN, "count": 1, "first_question_id": "q-second"}}
         assert (await snooze(notify, "q-second"))["type"] == "prompt.snooze.ok"
         grouped = await notify.open_questions_by_spec()
-        assert grouped == {SPEC: {"count": 0, "first_question_id": None}}
+        assert grouped == {SPEC: {**SEEN, "count": 0, "first_question_id": None}}
         lane = {"lane_id": "wl-1", "work_state": "paused", "version": 1, "_work_index_available": True,
                 "_members": [{"spec_id": SPEC, "status": "blocked", "observation": {"quality": "fresh"}}]}
         projected = project_lane(lane, None, clock[0].isoformat(), all_members=True,
                                  sessions_by_stream={}, questions_by_spec=grouped)
         assert projected["activity"] == "blocked"
         assert projected["visibility_counts"]["needs_answer"] == 0
-        assert projected["members"][0]["open_questions"] == grouped[SPEC]
+        assert projected["members"][0]["open_questions"] == {"count": 0, "first_question_id": None}
 
         listed = await notify.prompt({"type": "prompt.list", "open": True})
         assert {q["question_id"]: q["snoozed_until"] for q in listed["questions"]} == {
