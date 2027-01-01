@@ -58,9 +58,7 @@ from _shared import report_review as review
 from _shared.notifications_store import NotificationResolutionInProgress
 import report_producer
 import thread_assets
-import thread_direct
 from attachment_locks import settle_future
-from session_names import is_direct_stream
 
 log = logging.getLogger("chat_streamd_v2.assets")
 
@@ -444,8 +442,6 @@ class Assets:
             prior = await self._call("submit_replay", msg=dict(msg, stream_id=target["stream_id"],
                                                                asset_id=_asset_id(msg)))
             if prior:
-                if await self._private_refused({"stream_id": target["stream_id"]}, msg["_auth_context"]):
-                    raise AssetNotFound(_asset_id(msg))
                 if prior.get("origin_thread_id"):
                     record = await self._require_record(msg, replay=True)
                     if not self.same_publication(record, prior):
@@ -633,7 +629,6 @@ class Assets:
             fields.update(origin_thread_id=origin, author_generation=generation)
         elif fields["content_type"] == "report":
             await thread_assets.require_legacy_writer(getattr(self.notify, "thread_ledger", None))
-        await self._keep_private_rows_apart(fields, auth)
         # Check and write in ONE call on the store's single worker thread, so no
         # other publish can interleave between the ownership check and the write.
         record, unchanged = await self._run(self._publish_checked, producer, principal, fields, msg, home_report)
@@ -784,8 +779,6 @@ class Assets:
         auth = msg.get("_auth_context") or {}
         visible = []
         for record in records:
-            if await self._private_refused(record, auth):
-                continue
             if origin := record.get("origin_thread_id"):
                 if not self._operator(msg) and (auth.get("token_verified") is not True
                         or not await self.report_may_read(auth.get("stream_id") or "", record)):
@@ -968,55 +961,12 @@ class Assets:
         if key is None:
             return False
         return (self._record_in_session(record, key)
-                or _nullable_text(record.get("spec_id")) in set(self._session_spec_ids(key))
-                and not await self._private_refused(record, {"token_verified": True, "stream_id": asker}))
+                or _nullable_text(record.get("spec_id")) in set(self._session_spec_ids(key)))
 
     # -- helpers -----------------------------------------------------------
 
-    async def _private_refused(self, record: dict, auth: dict) -> bool:
-        """A private chat's report is for the person who has that chat and for the chat's own seats."""
-        owner, caller = record["stream_id"], auth.get("stream_id")
-        if not is_direct_stream(owner):
-            return False
-        store = getattr(self._sessions, "store", None)
-        if auth.get("token_verified") is True and caller == owner:
-            return False
-        if store is None:
-            return True
-
-        def allowed(conn):
-            if auth.get("token_verified") is True and caller:
-                return thread_direct.membership(conn, caller) == thread_direct.membership(conn, owner) is not None
-            return thread_direct.native_access(conn, owner, auth, allow_lead=False)
-        return not await store.read_feature(allowed)
-
-    async def _keep_private_rows_apart(self, fields: dict, auth: dict) -> None:
-        """The store writes a same item and asset ID into the row that is there. A private chat shares none with others."""
-        if not fields["asset_id"] or not fields["spec_id"]:
-            return
-        for row in await self._call("find_assets_by_id", asset_id=fields["asset_id"]):
-            if row.get("spec_id") == fields["spec_id"] and row["stream_id"] != fields["stream_id"] and (
-                    await self._private_refused(row, auth) if is_direct_stream(row["stream_id"])
-                    else is_direct_stream(fields["stream_id"])):
-                raise InvalidAsset("this asset_id is already used on the item, choose another one")
-
-    async def _for_reader(self, record: dict, frame: dict) -> dict:
-        """The notice of a private chat's report names its person. `Server.broadcast` sends it to nobody else."""
-        owner = record["stream_id"]
-        if not is_direct_stream(owner):
-            return frame
-        person = None
-        try:
-            person = await self._sessions.store.read_feature(
-                lambda conn: thread_direct.audience(conn, thread_direct.membership(conn, owner)))
-        except Exception as exc:  # noqa: BLE001 - the change is stored; without its person the notice goes to nobody
-            log.warning("private report notice held back error=%s", type(exc).__name__)
-        return {**frame, "_reader": person or ""}
-
     async def _require_record(self, msg: dict, *, allow_front_desk_catalog: bool = False, replay=False) -> dict:
         record = await self._authorized_record(msg, allow_front_desk_catalog=allow_front_desk_catalog)
-        if await self._private_refused(record, msg.get("_auth_context") or {}):
-            raise AssetNotFound(record["asset_id"])
         if record.get("origin_thread_id"):
             try:
                 binding = await thread_assets.authorized_handler(
@@ -1072,7 +1022,6 @@ class Assets:
             target = None  # The CLI names the caller's seat when no target is requested.
         reports = [record for record in await self._call("find_assets_by_id", asset_id=_asset_id(msg))
                    if record.get("content_type") == "report" and not record.get("origin_thread_id")
-                   and not is_direct_stream(record["stream_id"])
                    and (target is None or self._record_in_session(record, target))]
         if not reports:
             raise ValueError("asset_unauthorized")
@@ -1244,14 +1193,13 @@ class Assets:
 
     async def _broadcast_update(self, record: dict) -> None:
         if self._broadcast is not None:
-            await self._broadcast(await self._for_reader(record, {
-                "type": "asset.update", "session_key": self._record_key(record), **asset_metadata(record)}))
+            await self._broadcast({"type": "asset.update",
+                                   "session_key": self._record_key(record), **asset_metadata(record)})
 
     async def _broadcast_removed(self, record: dict) -> None:
         if self._broadcast is not None:
-            await self._broadcast(await self._for_reader(record, {
-                "type": "asset.removed", "session_key": self._record_key(record),
-                "asset_id": record["asset_id"], "spec_id": record.get("spec_id")}))
+            await self._broadcast({"type": "asset.removed", "session_key": self._record_key(record),
+                                   "asset_id": record["asset_id"], "spec_id": record.get("spec_id")})
 
     async def _deliver_review_tell(self, record: dict, *, approved: bool, unresolved: int = 0) -> dict | None:
         """v1 sent the producer a peer tell on approve / changes-requested. v2

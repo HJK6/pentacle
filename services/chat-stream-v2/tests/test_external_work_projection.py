@@ -41,7 +41,7 @@ def test_working_union_distinct_full_census_and_selected_goal():
                                 sessions_by_stream=seats, questions_by_spec=questions)['projection']['selected_goal']
     assert selected['visibility_counts']['working'] == 1
     assert selected['working'] is True
-    inventory = build_frame([lane], seats, now_iso=NOW, asked={})['lanes'][0]
+    inventory = build_frame([lane], seats, now_iso=NOW, questions_by_spec=questions)['lanes'][0]
     assert inventory['external'] == detail['external']
     assert all('external' not in m for m in inventory['members'])
     # External activity is presentation, not authorization or a lane-state write.

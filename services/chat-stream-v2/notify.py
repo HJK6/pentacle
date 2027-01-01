@@ -56,7 +56,6 @@ from _shared.report_review import ReviewError
 from _shared import secret_view as sv
 from secret_view_ask import SecretViewNotify
 from session_names import is_direct_stream
-from work_lanes_projection import OPERATORS
 from _shared.question_card import (
     CardFormatError, DESIGN_ID, QUESTION_SKIP_TEXT, SECRET_DECLINE_VALUE, check_report_at_ask, collect_blobs,
     option_extras, validate_question_card,
@@ -914,11 +913,6 @@ class Notify(SecretViewNotify):
             client_record.pop("question", None)
             return client_record
         question = await self._agent_question_for_notification(record)
-        from thread_direct import audience, membership, reserved_name
-        if question is not None and reserved_name(producer := _nullable_text(question.get("producer_stream_id"))):
-            # Also for a card that is withheld below: its title and words stay in the record.
-            client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
-                lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
         if question is not None and _unservable_secret(question):
             # A stored secret card that no longer passes the checker is not served at all: without its
             # card a client would draw a plain question, with a text box, voice and Later.
@@ -929,6 +923,10 @@ class Notify(SecretViewNotify):
             client_record["question"] = self._question_client_payload(question)
             # The bound assistant is hidden; its cards belong to the composite chat.
             producer = _nullable_text(question.get("producer_stream_id"))
+            from thread_direct import audience, membership, reserved_name
+            if reserved_name(producer):
+                client_record["_thread_direct_audience"] = (await self.thread_ledger.write(
+                    lambda conn: audience(conn, membership(conn, producer))) if self.thread_ledger else None)
             origin = question.get("origin_thread_id")
             home = False
             if origin and self.thread_ledger and self.thread_ledger.protected_home:
@@ -2725,41 +2723,26 @@ class Notify(SecretViewNotify):
         async with self._wait_question_input:
             yield await self._db.call("wait_question_history", spec_id)
 
-    async def open_questions_by_spec(self) -> dict[str, list[dict[str, Any]]]:
-        """Every open question of each item, newest first. `now` is false while it waits for Later.
+    async def open_questions_by_spec(self) -> dict[str, dict[str, Any]]:
+        """Keep every open item's key and count only questions that need an answer now.
 
-        `reader` says who may learn of it, as `_private_question_allowed` does for the question itself: None is
-        every lane reader, OPERATORS anyone signed in, a principal that person alone, "" nobody."""
+        `operator` and `shared` say who may learn that the item is asked about: a private chat's question
+        belongs to its one reader, a thread's to operators, any other to every lane reader."""
         now = datetime.now(timezone.utc)
-        asked = [q for q in await self._db.call("list_agent_questions", open_only=True) if q.get("spec_id")]
-        readers = await self._hint_readers([q for q in asked if q.get("origin_thread_id") or is_direct_stream(q.get("producer_stream_id"))])
-        out: dict[str, list[dict[str, Any]]] = {}
-        for question in asked:
-            until = question.get("snoozed_until")
-            out.setdefault(question["spec_id"], []).append({
-                "question_id": question["question_id"], "now": until is None or datetime.fromisoformat(until) <= now,
-                "reader": readers.get(question["question_id"])})
+        out: dict[str, dict[str, Any]] = {}
+        for question in await self._db.call("list_agent_questions", open_only=True):
+            spec_id = question.get("spec_id")
+            if spec_id:
+                entry = out.setdefault(spec_id, {"count": 0, "first_question_id": None, "operator": False, "shared": False})
+                if not is_direct_stream(question.get("producer_stream_id")):
+                    entry["operator"] = True
+                    entry["shared"] = entry["shared"] or not question.get("origin_thread_id")
+                until = question.get("snoozed_until")
+                if until is not None and datetime.fromisoformat(until) > now:
+                    continue
+                entry["count"] += 1
+                entry["first_question_id"] = question.get("question_id")  # newest first: ends on the oldest
         return out
-
-    async def _hint_readers(self, questions):
-        from thread_direct import audience, membership
-        store = getattr(self._comms, "store", None)
-        if not questions or store is None:
-            return {q["question_id"]: "" if is_direct_stream(q["producer_stream_id"]) else OPERATORS for q in questions}
-
-        def read(conn):
-            out = {}
-            for question in questions:
-                producer, origin = question["producer_stream_id"], question.get("origin_thread_id")
-                if origin and audience(conn, origin) is not None:
-                    out[question["question_id"]] = ""
-                elif is_direct_stream(producer):
-                    thread = membership(conn, producer)
-                    out[question["question_id"]] = (thread and audience(conn, thread)) or ""
-                else:
-                    out[question["question_id"]] = OPERATORS
-            return out
-        return await store.read_feature(read)
 
     async def _prompt_list(self, msg: dict, request_id: str) -> dict:
         raw_open = msg.get("open")
