@@ -3,33 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextvars import Context, ContextVar
+from contextvars import Context
 from copy import deepcopy
-from functools import wraps
 import hashlib
 import json
 import time
 
+from commit_wake import pending_replies
 from sessions import VerbError
-
-
-# A detached spawn may return admission before it finishes, or finish before
-# its caller has built the reply. Neither side should wait on an observation.
-_replies = ContextVar("routing_replies", default=())
-
-
-def before_comparisons(method):
-    @wraps(method)
-    async def answer(*args, **kwargs):
-        done = asyncio.get_running_loop().create_future()
-        parents = tuple(reply for reply in _replies.get() if not reply.done())
-        token = _replies.set((*parents, done))
-        try:
-            return await method(*args, **kwargs)
-        finally:
-            _replies.reset(token)
-            done.set_result(None)
-    return answer
 
 
 class Comparisons:
@@ -47,7 +28,7 @@ class Comparisons:
         if len(self.queue) >= self.limit:
             self.dropped += 1
             return
-        self.queue.append((time.monotonic() + self.lifetime, _replies.get(), deepcopy(receipt)))
+        self.queue.append((time.monotonic() + self.lifetime, pending_replies.get(), deepcopy(receipt)))
         if self.worker is None or self.worker.done():
             # Do not retain the request's authority or cancellation context.
             self.worker = asyncio.create_task(self._drain(), context=Context())
@@ -76,7 +57,7 @@ class Comparisons:
                 return True
 
             try:
-                if time.monotonic() < deadline and await self.store.submit(write):
+                if time.monotonic() < deadline and await self.store._submit_spec_commit(write):
                     continue
             except Exception:
                 pass

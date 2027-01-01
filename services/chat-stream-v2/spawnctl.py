@@ -81,7 +81,7 @@ from boot_ready import (
 )
 from prockill import ProcessTableUnavailable, canonical_start, process_records, process_tree
 from session_names import is_ephemeral_probe_session
-from model_routing_store import before_comparisons
+from commit_wake import reply_scope
 from sessions import VerbError
 from seat_token_telemetry import SeatTokenTelemetry
 from submission_events import (
@@ -2305,7 +2305,7 @@ class SpawnCtl:
         except SpawnProfileError as exc:
             raise VerbError(exc.code, str(exc)) from exc
 
-    @before_comparisons
+    @reply_scope
     async def spawn(self, msg: dict[str, Any], local_host: str, *, continuation: tuple[str, str, str] | None = None) -> dict[str, Any]:
         """Keep the durable spawn obligation running after request cancellation."""
         from provider_accounts import AccountError, reject_overrides
@@ -2451,7 +2451,7 @@ class SpawnCtl:
         finally:
             actor_context.reset(reset)
 
-    @before_comparisons
+    @reply_scope
     async def _spawn_guarded(
         self,
         msg: dict[str, Any],
