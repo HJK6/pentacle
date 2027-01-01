@@ -246,25 +246,7 @@ def bootstrap(args):
         # The service gives a hanging start up after three minutes at the latest and lets go of the agent then.
         end_try(lambda: connection(args, credential), paths[4])
         raise
-    receipt = publish(args, plan, credential, instructions, paths, *started)
-    # Comes last, so a try that fails or is corrected never chooses a model for new threads.
-    return {**receipt, 'new_threads': remember_model(args, credential, receipt['effective_tuple'])}
-
-
-def remember_model(args, credential, effective):
-    """New threads use the model of the new assistant, unless a choice is already saved. Returns the saved choice."""
-    choice = '/'.join(effective[key] for key in ('provider', 'model', 'effort'))
-    try:
-        with connection(args, credential) as operator:
-            reply = operator.rpc({'type': 'thread_ledger.setting.set', 'name': 'thread.new_idea.planner',
-                                  'value': choice, 'only_if_unset': True, 'host': args.physical_host})
-        if reply.get('type') == 'thread_ledger.setting.set.ok':
-            return reply.get('value')
-    except Exception:  # The assistant is ready either way.
-        pass
-    print('The assistant is ready, but its model could not be saved for new threads. To save it, run: '
-          f'agent-orch thread-ledger setting set thread.new_idea.planner {shlex.quote(choice)}', file=sys.stderr)
-    return None
+    return publish(args, plan, credential, instructions, paths, *started)
 
 
 def connection(args, credential):

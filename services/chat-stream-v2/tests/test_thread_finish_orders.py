@@ -337,15 +337,21 @@ class World:
         assert swaps._move(self.conn, row, state, successor_stream=new, successor_generation=generation)
         return row, new, generation
 
-    def land(self):
+    async def land(self, *, operator):
         """The end of a swap that went well, after the new agent has confirmed."""
         with self.conn.point("land"):
             row, new, generation = self.move("moving")
             leads.follow_seat(self.conn, row["source_stream"], row["source_generation"], new, generation)
             self.alive(new)
             self.alive(row["source_stream"], False)
-            assert swaps._settle(self.conn, swaps.pending(self.conn, self.t))
-        return new
+            current = swaps.pending(self.conn, self.t)
+            key = "switch-" + row["operation_id"] if operator else None
+            assert current["prompt_request_id"] == key
+            assert await swaps._resolve(self.l, current) is True
+            assert not swaps.pending(self.conn, self.t)
+            if key:
+                assert record.lookup(self.conn, key)["body"] == row["prompt"]
+        return new, key
 
     def fail(self):
         with self.conn.point("fail"):
@@ -763,7 +769,11 @@ async def step(w, m, e, key):
             m.said += ([r for r in m.log if r.kind == "S"][-1].frame[1]["prompt"],)
         m.swap, m.unheard = "", False
     elif e == "l":
-        m.assign(w.land(), swap=True)
+        lead, prompt = await w.land(operator=m.swap == "S")
+        m.assign(lead, swap=True)
+        if m.swap == "S":
+            m.inputs += (prompt,)
+            m.hear(message=True)
         m.swap, m.unheard = "", False
     elif e == "J":
         w.change("lead.set", key)

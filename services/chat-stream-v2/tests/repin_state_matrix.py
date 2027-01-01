@@ -136,11 +136,14 @@ async def stage(j,case,current,tip,tmp_path):
     elif case.target in {"version","native","resources"}:
         binary=tmp_path/"current-native";binary.write_bytes(Path(cell["executable"]).read_bytes()+(b"different" if case.target=="native" else b""))
         resource=binary
-        if case.target=="resources":resource=tmp_path/"current-resource";resource.write_bytes(b"different package resources")
+        if case.target=="resources":
+            resource=tmp_path/"current-resource";resource.write_bytes(b"different package resources")
+            resource.chmod(0o755)
         native_hash=hashlib.sha256(binary.read_bytes()).hexdigest();resource_hash=hashlib.sha256(resource.read_bytes()).hexdigest()
         if case.target=="version":
             entry["version"]="9.9.8";binary.write_bytes(("fixture native version "+entry["version"]).encode())
             native_hash=hashlib.sha256(binary.read_bytes()).hexdigest();resource_hash=native_hash
+        binary.chmod(0o755)
         for artifact in entry["artifacts"].values():artifact.update(native_sha256=native_hash,resource_sha256=resource_hash)
         cell.update(executable=str(binary),executable_sha256=native_hash,version=entry["version"],resource_root=str(resource))
         roots[str(binary)]=str(resource)
@@ -160,6 +163,7 @@ async def target_version(j,current,target_version,tmp_path,label):
     store,runtime,host,old,request,calls,native,logins,cell,pin=j
     changed=copy.deepcopy(current);changed["revision"]+=1;changed["providers"][old.provider]["version"]=target_version
     binary=tmp_path/(label+"-native");binary.write_bytes(("fixture native version "+target_version).encode())
+    binary.chmod(0o755)
     sha=hashlib.sha256(binary.read_bytes()).hexdigest()
     for artifact in changed["providers"][old.provider]["artifacts"].values():artifact.update(native_sha256=sha,resource_sha256=sha)
     cell.update(executable=str(binary),executable_sha256=sha,version=target_version,resource_root=str(binary))

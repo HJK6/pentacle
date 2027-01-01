@@ -234,6 +234,10 @@ def completion(conn, ledger, identity, actor, source):
     row = job(conn, identity)
     subject = list(status._source_identity(source))
     if subject[0] != "publication" and subject != key[:3]:
+        # A merged thread's answer can count here without being usable for a new fact.
+        current = tuple(key[:3])
+        if status.resolve_source(conn, ledger, identity, actor, current, own=True):
+            raise status.StaleCompletion(current)
         raise ValueError("thread_revision_conflict")
     if judged(row, key):
         decision = json.loads(row["judgment"] or "{}")

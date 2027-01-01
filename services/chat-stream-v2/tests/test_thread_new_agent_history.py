@@ -355,3 +355,25 @@ def test_a_page_that_begins_with_the_last_line_is_told_what_the_whole_chat_hides
             assert not [row for row in rows[:-1] if "private_last_line" in row["raw"]]
 
     journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("marker,text", [
+    ("thread_status_reminder:123", "Nothing new."),
+    ("plus-lane-one", "Next update in 10 minutes."),
+    ("plus-title-one", "That was the complete result."),
+    ("home-question:one", "Nothing new."),
+])
+def test_user_pastes_notice(tmp_path, monkeypatch, marker, text):
+    async def body(h, client, pane, tid, lead):
+        question = f"[pentacle-notice:{marker}]\nIs there any news on this?"
+        await talk(h, client, h.filing, lead, question, text, "pasted")
+        rows = (await client.rpc("request_stream_events", stream_id=lead["stream_id"], limit=1))["events"]
+        assert rows[-1]["text"] == text and "private_last_line" not in rows[-1]["raw"]
+        assert "error_code" not in await ask(client, tid, lead, target=another())
+        await reach(h, tid, "confirming")
+        await pane.reply()
+        await reach(h, tid, "complete")
+        await h.filing.tick()
+        assert (True, text) in spoken(await client.rpc("thread_ledger.timeline", thread=tid, full=True))
+
+    journey(tmp_path, monkeypatch, body)

@@ -37,8 +37,15 @@ def instructions():
 
 @pytest.mark.parametrize("filename", BASELINE_FILES)
 def test_role_baseline_delegates_to_shared_instructions(instructions, filename):
-    roles, _, _ = instructions
-    assert "(../AGENTS.md)" in roles[filename], f"{filename} lacks shared startup/communications link"
+    roles, _, orchestration = instructions
+    if filename == "qa_baseline.md":
+        # QA delegates dispatch and reporting directly to the orchestration rules.
+        for anchor, heading in (("stage-authority-planner-driver-and-qa", "### Stage authority: planner, driver and QA"),
+                                ("completion-reports", "## Completion Reports")):
+            assert f"(../{ORCHESTRATION_PATH}#{anchor})" in roles[filename]
+            assert heading in orchestration
+    else:
+        assert "(../AGENTS.md)" in roles[filename], f"{filename} lacks shared startup/communications link"
     if filename == "doc_qa_baseline.md":
         assert "(documentation_baseline.md)" in roles[filename]
 

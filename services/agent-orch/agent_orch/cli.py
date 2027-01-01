@@ -2235,6 +2235,8 @@ def thread_ledger(args):
             return 2
     if args.ledger_action == "thread.replace.v1":
         payload["target"] = {name: getattr(args, name) for name in REPLACEMENT if getattr(args, name)}
+    if args.ledger_action == "thread.open" and payload.get("home_lane") == "null":
+        payload["home_lane"] = None
     if args.ledger_action == "thread.file":
         payload["home_lane"] = args.home_lane  # Explicit null distinguishes a clear from omission.
     if args.ledger_action == "thread.update":

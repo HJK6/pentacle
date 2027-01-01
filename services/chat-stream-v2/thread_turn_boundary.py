@@ -242,15 +242,15 @@ def _control_turn(row, state):
     return None
 
 
-def input_window(conn, stream, birth, *, final=None, same_transcript=False):
+def input_window(conn, stream, birth, *, final=None, same_transcript=False, native_receipts=False):
     """All mainline inputs since the preceding final, or no proof for an incomplete interval."""
     frontier = final["event_id"] - 1 if final else 2**63 - 1
     # The store keeps an error until its next call. An open read would keep its lock and snapshot as long.
     with closing(events(conn, stream, birth, f"{INPUT} OR {FINAL} OR {CONTROL}", 105, through=frontier)) as rows:
-        return _input_window(rows, final, same_transcript)
+        return _input_window(rows, final, same_transcript, native_receipts)
 
 
-def _input_window(rows, final, same_transcript):
+def _input_window(rows, final, same_transcript, native_receipts):
     newest = next(rows, None)
     if newest is None:
         return None
@@ -280,7 +280,17 @@ def _input_window(rows, final, same_transcript):
             or previous is None and seen == 105):
         return None
     ordered = [r for r in (previous, *reversed(inputs), final) if r is not None]
-    if any(not r["event_ts"] for r in ordered) or any(
-            tags.instant(a["event_ts"]) > tags.instant(b["event_ts"]) for a, b in zip(ordered, ordered[1:])):
+    if any(not r["event_ts"] for r in ordered):
         return None
+    for a, b in zip(ordered, ordered[1:]):
+        if tags.instant(a["event_ts"]) <= tags.instant(b["event_ts"]):
+            continue
+        # Only native filing verifies every request against its exact event ID.
+        # A clock step between those inputs cannot change their transcript order.
+        if not native_receipts or a is previous or b is final:
+            return None
+        for row in (a, b):
+            event = json.loads(row["event_json"])
+            if event["kind"] != "USER" or not event.get("request_id"):
+                return None
     return list(reversed(inputs)), previous

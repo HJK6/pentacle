@@ -134,7 +134,7 @@ def _activity(row: dict[str, Any]) -> str:
     """An observation of the seat, never progress, intent or a pause."""
     if not seat_live(row):
         return "offline"
-    if seat_working(row):
+    if seat_working(row, descendants=False):
         return "working"
     return "idle" if row.get("online") else "unknown"
 
@@ -182,6 +182,8 @@ def attribute_members(members: list[dict[str, Any]], sessions_by_stream: dict[st
                 step = step[:119] + "…"
             lead_seat = {key: seat[key] for key in ("stream_id", "host", "activity")}
             lead_seat.update(provider=row.get("provider"), eta_at=card["eta_at"], active_step=step)
+        # Keep lead selection independent of activity, then preserve role and stream within each group.
+        seats.sort(key=lambda seat: seat["activity"] != "working")
         out.append({**member, "seats": seats[:SEAT_CAP], "seats_total": len(seats),
                     "lead_seat": lead_seat,
                     "open_questions": {"count": int(question.get("count") or 0),

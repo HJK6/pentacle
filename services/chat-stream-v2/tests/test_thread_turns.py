@@ -421,6 +421,18 @@ def test_a_reopened_thread_gives_its_lead_the_chat(tmp_path, monkeypatch, known)
             # The live Chat shows its own transcript. The thread adds no second copy.
             assert not any(r.get("full_text") for r in entries if r["subject_id"] and r.get("opening_words") == "White")
             source = dict(subject_kind="direct_message", subject_stream=lead["stream_id"], subject_id="after")
+            if known:
+                # The previous question still supports the objective, but cannot finish the newer exchange.
+                old_source = dict(source, subject_id="before")
+                writer = seat(h, lead["stream_id"])
+                initial = await rpc(h, "thread.update", writer, thread_id=tid, key="goal", changes=[
+                    dict(kind="objective", text="Choose the colours", source=old_source)])
+                assert initial["changed"] == 1
+                with pytest.raises(VerbError) as stale:
+                    await rpc(h, "thread.update", writer, thread_id=tid, key="saved", changes=[
+                        dict(kind="progress", outcome="Suggested sage", done=True, source=old_source)])
+                assert stale.value.code == "thread_revision_conflict"
+                assert stale.value.extra == {"latest_source": source}
             saved = await rpc(h, "thread.update", seat(h, lead["stream_id"]), thread_id=tid, key="saved", changes=[
                 dict(kind="objective", text="Choose the colours", source=source),
                 dict(kind="progress", outcome="White door", done=True, source=source)])

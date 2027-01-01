@@ -27,6 +27,8 @@ Afterwards the owner can choose any of the following.
 - Keep **Zephyr** as the name of the built-in assistant or choose another name?
 - Which **model** should the assistant run, if not the default? The default is
   Opus 5.6 at high effort for Claude and GPT-6.3 Astra at medium effort for Codex.
+  The [planner for automatic threads](docs/assistant.md#3-check-automatic-threads)
+  defaults to Fable with Claude or Astra with Codex, both at high effort.
 - Do you want to connect a **ChatGPT "Dot"** agent for large assignments?
 - Do you want to change the app **icons or colours** from the shipped defaults?
 - What do you want to **call your machines** (display names)?

@@ -954,7 +954,9 @@ class ThreadLedger:
         identity, filed = opened["thread_id"], organization.filing(conn, opened["thread_id"])
         # A thread that comes back stays in its lane unless the desk names another one.
         lane = filed["home_lane"] if again and args.get("home_lane") is None else None
-        lane = lane or organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
+        declined = not again and "home_lane" in args and args["home_lane"] is None
+        if not lane and not declined:
+            lane = organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
                                         actor, generation, front_desk=front_desk_spec(self.composite))
         thread_chat.register_lead(conn, dict(bound, stream_id=self.composite_stream), reopened=again)
@@ -1446,6 +1448,8 @@ class ThreadLedger:
         action = msg["type"].removeprefix("thread_ledger.")
         try:
             result = await self.request(action, msg, msg.get("_auth_context") or {})
+        except thread_status.StaleCompletion as exc:
+            raise VerbError(str(exc), latest_source=exc.latest_source) from exc
         except ValueError as exc:
             code = str(exc).split(":", 1)[0]
             if action == thread_rolling.ANSWER:
@@ -1969,9 +1973,7 @@ class ThreadLedger:
                 target = tags.parse_tag(args.get("tag"), kinds)
                 if target[0] == "thread":
                     thread_home.require_ordinary(conn, target[1])
-                    # Only a lead's own post can be filed elsewhere. A former desk and a lane update speak for the desk too.
-                    if role == "desk" and action == "tag.add" and entry.subject[0] == "publication" and (
-                            entry.author == actor or not thread_leads.has_led(conn, entry.author)):
+                    if role == "desk" and action == "tag.add" and entry.subject[0] == "publication":
                         thread_home_route.leave_to_lead(conn, target[1])
                 if action == "tag.add" and target == tags.GENERAL_QUESTION and any(
                         not tags.is_exclusive(live) for live in tags.live_tags(conn, entry.subject)):

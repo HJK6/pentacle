@@ -487,21 +487,27 @@ class AccountRuntime:
             binding=await self.run(lambda a:resume_binding(a,message["_account_resume_binding"]))
             if binding.host!=host or binding.provider!=provider or message.get("account",binding.alias)!=binding.alias:
                 raise AccountError("account_resume_cross_home_forbidden")
-            from provider_cli_pin import check
-            await self.run(lambda a:check(a,binding))
-            await self._pool_launch(binding,message)
+            await self._check_launch_account(binding, message)
             return binding
         if message.get("resume_session_id"):
             raise AccountError("account_resume_cross_home_forbidden")
         # A refusal keeps its private snapshot; only the spawn route publishes.
         binding=await self.run(lambda accounts:accounts.select(
             host=host,provider=provider,alias=message.get("account",routed_alias)))
-        from provider_cli_pin import check
-        await self.run(lambda a:check(a,binding))
-        await self._pool_launch(binding,message)
+        await self._check_launch_account(binding, message)
         log.info("subsystem=provider_accounts bug_ref=explicit_account_selection action=selected host=%s provider=%s account=%s generation=%s selection=%s",
                  host,provider,binding.alias,binding.generation,"explicit" if "account" in message else "default")
         return binding
+
+    async def _check_launch_account(self, binding, message):
+        from provider_cli_pin import check
+        try:
+            await self.run(lambda a: check(a, binding))
+            await self._pool_launch(binding, message)
+        except AccountError as exc:
+            # Retain only public identifiers for comparison, outside the wire error.
+            exc.attempted_account = dict(account=binding.alias, pool_id=binding.pool_id)
+            raise
 
     async def _control_actor(self,auth):
         from account_pool_control import operator
@@ -627,8 +633,6 @@ class AccountRuntime:
             "account_pool_meter_unavailable": "The account has no usable usage reading.",
         }
         error.detail = f"{cause[result['code']]} Use an allowed account."
-        # Retain only public identifiers for comparison, outside the wire error.
-        error.attempted_account = dict(account=binding.alias, pool_id=binding.pool_id)
         raise error
 
     async def bind_launch(self,row):

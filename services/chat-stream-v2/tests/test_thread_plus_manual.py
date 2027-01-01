@@ -913,3 +913,35 @@ def test_plus_desk_credential_is_not_an_operator(tmp_path, monkeypatch, case):
             await ledger.write(check)
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("step_ms", [10, 50])
+def test_two_question_clock_step(tmp_path, monkeypatch, step_ms):
+    """The clock goes back between sends. The final follows the second in this same transcript."""
+    from datetime import timedelta
+    from test_shared_answering import plus_chat
+
+    async def journey(h):
+        async with plus_chat(h, tmp_path, monkeypatch) as chat:
+            timestamp = tags.timestamp
+            start = tags.instant(timestamp()) + timedelta(milliseconds=100)
+            with monkeypatch.context() as clock:
+                now = start
+                clock.setattr(tags, "timestamp", lambda value=None: timestamp(value or now))
+                assert (await chat.send("first"))["submission_confirmed"]
+                now -= timedelta(milliseconds=step_ms)
+                assert (await chat.send("second"))["submission_confirmed"]
+                now += timedelta(milliseconds=1)
+                answer = await chat.final()
+            await chat.filing.tick()
+            await h.store.mark_closed(*chat.sid.split(":"), closed_at=timestamp(start + timedelta(seconds=1)),
+                                      pane_status="pane_dead", expected_generation=chat.chat["generation"],
+                                      close_kind="session_close", death_evidence="terminated")
+            await h.sessions.refresh()
+            page = await chat.client.rpc("thread_ledger.timeline", thread=chat.tid, full=True)
+            row, = [entry for entry in page["entries"] if entry["subject_kind"] == "direct_reply"
+                    and entry["subject_id"] == str(answer)]
+            assert row["reply_to_message_ids"] == ["first", "second"]
+            assert await chat.links() == {"first": answer, "second": answer}
+
+    _run(tmp_path, journey, front_desk=True)

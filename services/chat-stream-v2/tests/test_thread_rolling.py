@@ -529,6 +529,48 @@ async def test_missing_card_is_a_private_obligation_until_actual_ask(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fields,reason", [
+    ({"review": CLOSE, "keep_open": True},
+     "A review cannot be sent together with a change to the hold. Send them one after the other."),
+    ({"review": CLOSE, "keep_open_until": "2099-01-01T00:00:00Z"},
+     "A review cannot be sent together with a change to the hold. Send them one after the other."),
+    ({"review": CLOSE, "keep_open": False},
+     "A review cannot be sent together with a change to the hold. Send them one after the other."),
+    ({"review": "private text"}, "Supply one review object with kind and reason."),
+    ({"review": {"reason": "private text"}}, "The review is missing kind."),
+    ({"review": {"kind": "private text", "reason": "private reason"}},
+     "Choose a review kind from close, defer, finish, merge, open, question."),
+    ({"review": {"kind": "merge", "private key": "private text"}},
+     "The merge review is missing expected_survivor_revision, reason, survivor_id. "
+     "The review has fields that are not allowed."),
+    ({"review": {"kind": "defer", "reason": "private reason"}}, "The defer review is missing due_at."),
+    ({"review": dict(CLOSE, due_at="private date", return_event="private text")},
+     "The close review does not allow due_at, return_event."),
+    ({"review": {**CLOSE, 1: "private text", "due_at": "private date"}},
+     "The close review does not allow due_at. The review has fields that are not allowed."),
+    ({"show_first_message_id": "private ID", "private key": "private text"},
+     "The review has fields that are not allowed."),
+    ({"show_first_message_id": "private ID", 1: "private text", "keep_open": False},
+     "Do not combine show_first_message_id with keep_open. The review has fields that are not allowed."),
+    ({"show_first_message_id": None}, "Supply a message ID for show_first_message_id."),
+    ({"show_first_message_id": "private ID", "review": CLOSE, "places": [{"id": "private place"}]},
+     "Do not combine show_first_message_id with places, review."),
+])
+async def test_wire_explains_invalid_desk_placement(tmp_path, fields, reason):
+    from sessions import VerbError
+    async with live(tmp_path) as h:
+        seen = await command(h, "status", h.thread, caller=h.desk)
+        action = "thread_ledger.thread.place"
+        handler = h.ledger.wire_handlers()[action]
+        message = dict(type=action, thread_id=h.thread, _auth_context=h.desk, places=[],
+                       expected_revision=seen["revision"], filing_position=seen["filing_position"])
+        with pytest.raises(VerbError) as error:
+            await handler(message | fields)
+        assert error.value.code == "thread_review_invalid"
+        assert str(error.value) == "thread_review_invalid: " + reason
+
+
+@pytest.mark.asyncio
 async def test_wire_rejects_ambiguous_choices_and_preserves_authorized_reads(tmp_path):
     from sessions import VerbError
     async with live(tmp_path) as h:

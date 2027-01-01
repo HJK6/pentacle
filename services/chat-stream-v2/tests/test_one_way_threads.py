@@ -9,7 +9,7 @@ from sessions import VerbError
 from test_home_handover import pump
 from test_home_idea_chat import planner
 from test_home_result import deliver, first, linked
-from test_thread_home_route import (COMPOSITE_CHAT, SEAT_A, SEAT_B, classify, journey_of, lead_post, opened, pending, query,
+from test_thread_home_route import (ALIAS, COMPOSITE_CHAT, SEAT_A, SEAT_B, classify, journey_of, lead_post, opened, pending, query,
                                     replace_desk, rpc, say, seat, switch)
 from test_thread_direct import native_event
 from test_thread_leads import seat as open_seat
@@ -38,7 +38,7 @@ def report(conn, key, source):
 
 
 async def note(h, thread, ref, kind="relay", request=None, **fields):
-    async with seat(h, SEAT_A) as desk:
+    async with seat(h, h.desk["stream_id"]) as desk:
         return await desk("assistant.publish", request_id=request or f"note-{kind}-{ref}-{thread}",
                           composite_stream_id=COMPOSITE_CHAT, publish_kind="prose", message=f"{kind} {ref} {thread}",
                           note_type=kind, ref=ref, tags=["thread:" + thread], **fields)
@@ -254,7 +254,7 @@ def test_no_progress_relay_about_a_led_thread_in_the_main_chat(tmp_path, monkeyp
         assert (await note(h, bare, "message:build", "problem", request="bare")).get("event_id")
         with pytest.raises(VerbError, match="thread_lead_speaks"):
             await rpc(h, "tag.add", h.desk, tag="thread:" + h.thread, subject="publication:bare")
-        # Nor does a corrected link. A lead's own post can still be filed elsewhere, and a link can go.
+        # Nor does a corrected link. A link can still be removed.
         async def correct(subject, *ids, key):
             async with seat(h, SEAT_A) as desk:
                 return await desk("assistant.classify", correct_about=True, composite_stream_id=COMPOSITE_CHAT, request_id=key,
@@ -331,15 +331,72 @@ def test_no_later_tag_brings_the_desks_words_into_a_led_thread(tmp_path, monkeyp
     journey_of(tmp_path, monkeypatch, body)
 
 
-def test_a_leads_own_post_can_be_filed_into_another_led_thread(tmp_path, monkeypatch):
+@pytest.mark.parametrize("order", ["never_led", "leads_later", "led_before"])
+def test_a_former_desks_note_cannot_enter_a_led_thread(tmp_path, monkeypatch, order):
+    async def body(h, client):
+        bare, paper = await opened(h, "Bare"), await opened(h, "Paper")
+        await deliver(h, client, monkeypatch)
+        if order == "led_before":
+            former = await open_seat(h, "fixture:former")
+            await rpc(h, "thread.lead.set", h.desk, thread_id=paper, stream="fixture:former")
+            await rpc(h, "thread.lead.clear", h.desk, thread_id=paper)
+            generation = former["session_generation"]
+            await h.store.recover_assistant_binding(name=ALIAS, target_stream_id="fixture:former",
+                                                    target_generation=generation)
+            await h.composite.load_binding()
+            h.desk = h.peer(stream_id="fixture:former", session_generation=generation)
+        assert (await note(h, bare, "message:build", "problem", request="n")).get("event_id")
+        await replace_desk(h, close=False)
+        if order == "leads_later":
+            await rpc(h, "thread.lead.set", h.desk, thread_id=paper, stream=SEAT_A)
+        with pytest.raises(VerbError, match="thread_lead_speaks"):
+            await rpc(h, "tag.add", h.desk, tag="thread:" + h.thread, subject="publication:n")
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_a_digest_respects_every_leads_voice(tmp_path, monkeypatch):
+    async def body(h, client):
+        import time
+        from outbound_notices import OutboundNoticeQueue
+        row, _ = await deliver(h, client, monkeypatch)
+        own = json.loads(row["route_json"])["home_thread_id"]
+        digest = h.composite.front_desk_digest
+        digest.mode = "on"
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.front_desk_digest = digest
+
+        async def collect(*senders):
+            for sender in senders:
+                await digest.ingress(target_stream_id=SEAT_A, body="Routine context from " + sender, verb="tell",
+                                     msg={"tell_id": f"{len(senders)}-{sender}", "from_stream_id": sender})
+            await digest.tick(now=time.time() + 7200)
+            key, = await h.store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+            assert await queue.deliver_now(key)
+            return "tell:" + key
+
+        await open_seat(h, "fixture:worker")
+        ordinary = await collect("fixture:worker")
+        assert (await note(h, own, ordinary)).get("event_id")
+        mixed = await collect("fixture:worker", SEAT_B)
+        for kind in ("relay", "started", "change", "result"):
+            assert (await note(h, own, mixed, kind)).get("error_code") == "thread_lead_speaks", kind
+        await rpc(h, "thread.take-back", h.desk, message_id="build", reason="lead_unreachable")
+        await pump(h)
+        assert (await note(h, own, mixed, "result", request="after")).get("event_id")
+        assert (await note(h, own, mixed, "relay", request="still")).get("error_code") == "thread_lead_speaks"
+    journey_of(tmp_path, monkeypatch, body)
+
+
+def test_no_publication_can_be_tagged_into_another_led_thread(tmp_path, monkeypatch):
     async def body(h, client):
         await deliver(h, client, monkeypatch)
         other = await opened(h, "Paper")
         await open_seat(h, "fixture:other")
         await rpc(h, "thread.lead.set", h.desk, thread_id=other, stream="fixture:other")
         post = await lead_post(h)
-        await rpc(h, "tag.add", h.desk, tag="thread:" + other, subject=post)
-        assert any("Navy is ready." in json.dumps(e) for e in (await rpc(h, "timeline", thread=other, full=True))["entries"])
+        with pytest.raises(VerbError, match="thread_lead_speaks"):
+            await rpc(h, "tag.add", h.desk, tag="thread:" + other, subject=post)
+        assert not any("Navy is ready." in json.dumps(e) for e in (await rpc(h, "timeline", thread=other, full=True))["entries"])
     journey_of(tmp_path, monkeypatch, body)
 
 
@@ -386,6 +443,44 @@ async def opened_now(h):
     return (await query(h, "SELECT count(*) AS n FROM v2_threads"))[0]["n"]
 
 
+@pytest.mark.parametrize("known", [(LANE,), (LANE, OTHER)])
+def test_the_desk_can_explicitly_decline_the_lanes(tmp_path, monkeypatch, known):
+    async def body(h, client):
+        from message_envelopes import match_message_envelope
+
+        await h.store.submit(lanes(*known))
+        await open_seat(h, "fixture:named")
+        for _ in range(2):
+            made = await rpc(h, "thread.open", h.desk, title="Unrelated", request_id="once",
+                             lead="fixture:named", home_lane=None)
+        identity = made["thread_id"]
+        assert (await filed(h, identity))[1] is None
+        label = f"Unrelated ({identity}): no lane"
+        assert label in (await rpc(h, "thread.due", h.desk))["text"]
+        digest = h.composite.front_desk_digest
+        digest.thread_ledger, digest.mode = h.ledger, "on"
+        await digest.ingress(target_stream_id=SEAT_A, body="Routine context", msg={"tell_id": "due"}, verb="tell")
+        await digest.tick()
+        offer, = digest.offers.values()
+        assert label in match_message_envelope(offer["body"])["due_threads"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("known", [(LANE,), (LANE, OTHER)])
+def test_a_new_discussion_fits_none_of_the_lanes(tmp_path, monkeypatch, known):
+    async def body(h, client):
+        row, own = await opening(h, tmp_path, monkeypatch, client, *known)
+        view = await pending(h, row)
+        await classify(h, row, own, {"places": [{"new": "Panels", "lane": None}]})
+        await pump(h)
+        await pump(h)
+        item, = await query(h, "SELECT * FROM v2_home_discussions")
+        assert (await filed(h, item["thread_id"]))[1] is None
+        assert item["receipt_id"] and h.inputs_at(item["target"]) == 1
+        assert '"lane":null' in view["classification_instructions"]
+    journey_of(tmp_path, monkeypatch, body)
+
+
 def test_a_new_discussion_opens_in_its_lane_or_stays_with_the_desk(tmp_path, monkeypatch):
     async def body(h, client):
         row, own = await opening(h, tmp_path, monkeypatch, client, LANE, OTHER)
@@ -394,7 +489,7 @@ def test_a_new_discussion_opens_in_its_lane_or_stays_with_the_desk(tmp_path, mon
         assert '"lane":"ID"' in view["classification_instructions"]
         for wrong in ({}, {"lane": "wl-unknown"}):
             refused = await classify(h, row, own, {"places": [{"new": "Panels", **wrong}]}, error="thread_open_lane_required")
-            assert "Nothing was opened or delivered" in refused["error"], refused
+            assert "Nothing was opened or delivered" in refused["error"] and '"lane":null' in refused["error"], refused
             assert refused["lanes"] == view["lanes"] and refused["classification_template"] == {"new": {"places": None}}
         await classify(h, row, own, {"places": [{"new": "Panels", "lane": 5}]}, error="home_places_invalid")
         # Another message's mistake keeps this valid decision.
@@ -541,7 +636,59 @@ def test_a_failed_opening_leaves_no_thread_and_delivers_once(tmp_path, monkeypat
         if step == "launch":
             # Nothing reached an agent, so the request is back with the desk.
             assert part["state"] == "returned" and await opened_now(h) == count
+            assert part["reason"] == item["failure"] == "launch: spawn_frozen"
         else:
             assert part["state"] == "landed" and (await filed(h, item["thread_id"]))[1] == LANE
             assert await opened_now(h) == count + 1 and h.inputs_at(item["target"]) == 1
+    journey_of(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("changed", ["none", "wording", "default"])
+def test_private_wording_can_change_before_registration(tmp_path, monkeypatch, changed):
+    import comms
+    import home_handover
+    import test_send_semantics
+    import test_thread_direct
+    from store import Store
+    from test_thread_overlap import restart
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "opening.db")))
+
+    async def body(h, client):
+        row, own = await opening(h, tmp_path, monkeypatch, client, LANE)
+        await classify(h, row, own, {"places": [{"new": "Panels", "lane": LANE}]})
+
+        async def delayed(*unused):
+            pass
+
+        with monkeypatch.context() as scope:
+            scope.setattr(test_thread_direct, "native_event", delayed)
+            scope.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", .05)
+            await pump(h)
+        item, = await query(h, "SELECT * FROM v2_home_discussions")
+        target = item["target"]
+        assert target and not item["receipt_id"] and h.inputs_at(target) == 1
+        _, wire = h.tmux.inputs[-1]
+
+        h.composite.thread_ledger, _ = await restart(h, h.ledger)
+        previous = home_handover.context
+        if changed == "default":
+            setting = thread_tags.setting
+
+            def new_default(conn, name, **options):
+                return "claude/claude-opus-5-6/high" if name == thread_tags.PLANNER else setting(conn, name, **options)
+
+            monkeypatch.setattr(thread_tags, "setting", new_default)
+        if changed == "wording":
+            monkeypatch.setattr(home_handover, "context", lambda *args: previous(*args) + " revised")
+        await native_event(h, target, wire, "user", "late-echo")
+        for _ in range(3):
+            await pump(h)
+        part, = (await pending(h, row))["home_parts"]
+        assert part["state"] == "landed", part
+        assert (await h.store.fetch_session(*target.split(":")))["visibility"] == "default"
+        assert h.inputs_at(target) == 1
+        events = await h.store.fetch_session_event_tail(target, limit=10)
+        assert [e["text"] for e in events if e["kind"] == "USER"] == ["Look at the panels"]
+
     journey_of(tmp_path, monkeypatch, body)

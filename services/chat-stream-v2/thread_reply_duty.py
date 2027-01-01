@@ -235,6 +235,10 @@ def _reason(conn, store, route, thread, acknowledged, now):
     if thread["state"] != "open":
         return "thread_not_open"
     if not thread_leads.qualifies(conn, thread["thread_id"]):
+        import thread_replace
+        lead = thread_leads.current_lead(conn, thread["thread_id"])
+        if lead and thread_replace.awaiting_takeover(conn, thread["thread_id"], lead["stream_id"], lead["generation"]):
+            return None
         return "no_lead"
     start = landed_at(json.loads(route["route_json"]))
     if not marked and not acknowledged and start is not None and now - start >= UNANSWERED_AFTER_SECONDS:

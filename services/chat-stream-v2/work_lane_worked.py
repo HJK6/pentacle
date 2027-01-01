@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Callable
-
-from _shared.usage_time import iso
 
 log = logging.getLogger(__name__)
 
@@ -26,17 +27,38 @@ def worked_from_time(metrics: dict | None, as_of: str) -> dict | None:
 def read_worked(spec_ids: set[str], data_dir: Path, work_root: Path, now: float) -> dict:
     # Lazy import stays in the worker, including the CLI rollup's module setup.
     from tools.usage_rollup import batched_time_metrics
+    from _shared.usage_time import iso
     return {spec: worked_from_time(metrics, iso(now)) for spec, metrics in
             batched_time_metrics(spec_ids, data_dir=data_dir, work_root=work_root, now=now).items()}
 
 
+async def _read_in_process(spec_ids, data_dir, work_root, now):
+    # Building and releasing the ledger can hold the interpreter for seconds.
+    # Only the requested ids and the final display values cross the pipes.
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", str(Path(__file__).resolve()), str(data_dir), str(work_root), str(now),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        output, _ = await child.communicate(json.dumps(list(spec_ids)).encode())
+    finally:
+        if child.returncode is None:
+            with suppress(ProcessLookupError):
+                child.kill()
+            await child.communicate()
+    if child.returncode:
+        raise RuntimeError(f"worked-time worker exited with {child.returncode}")
+    return json.loads(output)
+
+
 class WorkedCache:
     def __init__(self, data_dir: Path | None, work_root: Path | None, *,
-                 changed: Callable[[], None], reader=read_worked, clock=time.monotonic,
-                 wall_clock=time.time, ttl_s=1800.0, timeout_s=60.0, initial_delay_s=120.0):
+                 changed: Callable[[], None], reader=None, clock=time.monotonic,
+                 wall_clock=time.time, ttl_s=1800.0, timeout_s=None, initial_delay_s=120.0):
         self.data_dir, self.work_root = data_dir, work_root
         self.changed, self.reader, self.clock, self.wall_clock = changed, reader, clock, wall_clock
-        self.ttl_s, self.timeout_s = ttl_s, timeout_s
+        self.ttl_s = ttl_s
+        # A large ledger can take more than a minute. Bound it by the next pass.
+        self.timeout_s = ttl_s if timeout_s is None else timeout_s
         self.values: dict[str, dict | None] = {}
         self._due = self.clock() + initial_delay_s
         self._task: asyncio.Task | None = None
@@ -59,16 +81,19 @@ class WorkedCache:
         self._task = asyncio.create_task(self._refresh(spec_ids))
 
     async def _refresh(self, spec_ids: set[str]) -> None:
-        self._worker = asyncio.create_task(asyncio.to_thread(
-            self.reader, spec_ids, self.data_dir, self.work_root, self.wall_clock()))
-        self._worker.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        args = spec_ids, self.data_dir, self.work_root, self.wall_clock()
         try:
-            values = await asyncio.wait_for(asyncio.shield(self._worker), self.timeout_s)
+            if self.reader is None:
+                work = _read_in_process(*args)
+            else:
+                # Injected synchronous readers cannot be cancelled. Prevent overlap.
+                self._worker = asyncio.create_task(asyncio.to_thread(self.reader, *args))
+                self._worker.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+                work = asyncio.shield(self._worker)
+            values = await asyncio.wait_for(work, self.timeout_s)
         except Exception:
-            # A timed-out thread cannot be killed. Keep its handle so it never
-            # overlaps a later pass and never publishes a late result.
             log.warning("work lane worked-time pass unavailable", exc_info=True)
-            values = {spec: None for spec in spec_ids}
+            values = {spec: self.values.get(spec) for spec in spec_ids}
         self.values = values
         self.changed()
 
@@ -76,3 +101,9 @@ class WorkedCache:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    data, root, now = sys.argv[1:]
+    json.dump(read_worked(set(json.load(sys.stdin)), Path(data), Path(root), float(now)), sys.stdout)

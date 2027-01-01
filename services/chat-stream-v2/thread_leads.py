@@ -108,10 +108,6 @@ def terms(conn, thread_ids):
         dict(ids=json.dumps(thread_ids)))]
 
 
-def has_led(conn, stream_id):
-    return conn.execute("SELECT 1 FROM v2_thread_lead_events WHERE lead_stream_id=? LIMIT 1", (stream_id,)).fetchone() is not None
-
-
 def lead_thread_of(conn, stream_id):
     # A seat is reserved across generation changes until its lead ends.
     found = None

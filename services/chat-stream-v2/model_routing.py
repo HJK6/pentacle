@@ -202,6 +202,8 @@ def ordered_account(conn, profile, host, provider, *, now, requested=None, meter
             if result["code"] != "account_pool_cap_reached" or alias == order[-1] or requested == alias:
                 raise VerbError(result["code"], "Account is ineligible for this start")
     except AccountError as exc:
+        if attempt is not None and (refused := getattr(exc, "attempted_account", None)):
+            attempt.update(alias=refused["account"], pool_id=refused["pool_id"])
         raise VerbError(str(exc), "Refresh the active account binding and CLI pin") from None
 
 

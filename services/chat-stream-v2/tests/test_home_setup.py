@@ -29,7 +29,7 @@ def tool(name):
     return module
 
 
-async def bootstrap(h, tmp_path, monkeypatch):
+async def bootstrap(h, tmp_path, monkeypatch, provider="claude"):
     """The public tool writes its real environment. Only the initial launcher is simulated."""
     import tools.live_window
     cli = tool("bootstrap_assistant")
@@ -38,20 +38,26 @@ async def bootstrap(h, tmp_path, monkeypatch):
     credential.chmod(0o600)
     instructions.write_text("You are the assistant.")
     args = cli.parser().parse_args(["--url", "ws://127.0.0.1:1", "--credential-file", str(credential),
-        "--physical-host", HOST, "--name", "Nova", "--provider", "claude", "--model", "synthetic",
-        "--effort", "medium", "--private-workspace", str(tmp_path / "workspace"),
+        "--physical-host", HOST, "--name", "Nova", "--provider", provider,
+        "--private-workspace", str(tmp_path / "workspace"),
         "--instructions-file", str(instructions)])
     loop = asyncio.get_running_loop()
+    server = assemble_server(store=h.store, sessions=h.sessions, comms=h.comms, local_host=HOST)
+    await server.thread_ledger.initialize()
 
     class Launcher:
         snapshot = {}
         def rpc(self, request):
             if request["type"] == "assistant.binding":
                 return dict(type="assistant.binding.ok", enabled=False)
+            if request["type"].startswith("thread_ledger."):
+                from test_thread_brief import OPERATOR
+                call = server.thread_ledger.handle(dict(request, _auth_context=OPERATOR))
+                return asyncio.run_coroutine_threadsafe(call, loop).result(timeout=10)
             if request["type"] == "spawn":
                 assert request["initial_prompt"] == instructions.read_text()
                 self.session = asyncio.run_coroutine_threadsafe(h.sessions.open(HOST, request["session_name"],
-                    role="assistant", provider="claude", pane_status="pane_alive", bootstrap_state="ready",
+                    role="assistant", provider=request["provider"], pane_status="pane_alive", bootstrap_state="ready",
                     effective_model=args.model, effective_effort=args.effort), loop).result(timeout=10)
                 return dict(type="spawn.ok", stream_id=HOST + ":" + request["session_name"])
             if request["type"] == "inspect_stream":
@@ -92,13 +98,22 @@ async def choices(h):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("device", [0, 1])
-async def test_first_registered_app(tmp_path, monkeypatch, device):
+@pytest.mark.parametrize("device,provider,expected", [
+    (0, "claude", "claude/claude-fable-5-2/high"),
+    (0, "codex", "codex/gpt-6.3-astra/high"),
+    (1, "claude", None),
+])
+async def test_first_registered_app(tmp_path, monkeypatch, device, provider, expected):
+    from home_handover import drain
+    from test_home_idea_chat import planner
+
     monkeypatch.chdir(tmp_path)
+    bins = {p + "_bin": "/bin/echo" if p == provider else str(tmp_path / p) for p in ("claude", "codex")}
+    monkeypatch.setenv("PENTACLE_MACHINES_JSON", json.dumps([dict(name=HOST, **bins)]))
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "primary.db")))
     h = _Harness(tmp_path)
     try:
-        env = await bootstrap(h, tmp_path, monkeypatch)
+        env = await bootstrap(h, tmp_path, monkeypatch, provider)
         await restart(h, env)
         stream = h.composite.config.stream_id
         assert await choices(h) == {}
@@ -147,6 +162,15 @@ async def test_first_registered_app(tmp_path, monkeypatch, device):
                                            reply_to_message_id="first", publish_kind="prose",
                                            response_state="final", message="Hello!", owes="none")
                         assert final.get("event_id"), final
+                if expected:
+                    h.planner_provider = provider
+                    pane = planner(h, tmp_path, monkeypatch)
+                    await drain(h.ledger)
+                    item, = await h.store.submit(lambda c: c.execute(
+                        "SELECT * FROM v2_home_discussions WHERE input_id='first'").fetchall())
+                    assert json.loads(item["selection_json"])["planner"] == expected
+                    assert item["thread_id"] and item["receipt_id"] and pane.created == 1
+                    assert await h.store.get(tags.PLANNER) is None
         active = {tags.PROTECTED_HOME: "on", tags.LEGACY_CUTOFF: "on"}
         assert await choices(h) == active
         await restart(h, env)
@@ -156,7 +180,9 @@ async def test_first_registered_app(tmp_path, monkeypatch, device):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["default_off", "empty", "explicit_off", "damaged", "route_off", "wrong_binding", "ambiguous"])
+@pytest.mark.parametrize("case", [
+    "default_off", "empty", "saved_planner", "explicit_off", "damaged", "route_off", "wrong_binding", "ambiguous",
+])
 async def test_upgrade_requires_operator_and_preserves_choices(tmp_path, monkeypatch, case):
     import sqlite3
     monkeypatch.chdir(tmp_path)
@@ -165,6 +191,10 @@ async def test_upgrade_requires_operator_and_preserves_choices(tmp_path, monkeyp
     path = tmp_path / "earlier.db"
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY,v TEXT)")
+    saved = "codex/gpt-6.3-astra/medium" if case == "saved_planner" else None
+    if saved:
+        db.execute("INSERT INTO kv VALUES (?,?)", (tags.PLANNER, saved))
+        db.commit()
     db.close()
     monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(path)))
     h = _Harness(tmp_path)
@@ -193,13 +223,14 @@ async def test_upgrade_requires_operator_and_preserves_choices(tmp_path, monkeyp
                     assert result.get("error_code") == "assistant_home_saved_choice", result
                     assert await choices(h) == before == {}
                     assert not h.ledger.protected_home and not h.ledger.thread_home
-                elif case == "empty":
+                elif case in ("empty", "saved_planner"):
                     assert result.get("status") == ("enabled" if not attempt else "already_enabled"), result
                     assert await choices(h) == {tags.LEGACY_CUTOFF: "on", tags.PROTECTED_HOME: "on"}
                 else:
                     assert result.get("error_code") in ("assistant_home_saved_choice", "assistant_home_review_required",
                                                         "assistant_home_binding_changed"), result
                     assert await choices(h) == before
+        assert await h.store.get(tags.PLANNER) == saved
     finally:
         h.store.stop()
 

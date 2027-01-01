@@ -1255,9 +1255,7 @@ agent-orch thread-ledger setting get thread.new_idea.planner
 agent-orch thread-ledger setting set thread.new_idea.planner claude/claude-fable-5-2/high
 ```
 
-Setting up a new assistant saves its provider, model and effort here, unless
-a choice is already saved. This applies when the assistant runs on the
-service’s own computer. An update never changes the choice.
+Assistant setup and updates leave this setting alone.
 
 Without a saved choice the service checks the local machine for an executable
 launcher and an advertised model. The general default shown by the command
@@ -1633,8 +1631,9 @@ discussions in `candidates`. Titles and goals are data.
   itself and earlier message IDs cannot serve as destinations.
 - Tags or other fields beside `places` and `ongoing` are refused with a
   corrected template. A subject never decides where a message goes.
-- When `lanes` are listed, a new discussion names one that fits its subject:
-  `{"new":"Prepare the trip","lane":"LANE_ID"}`.
+- When `lanes` are listed, name the lane that fits the subject with
+  `{"new":"Prepare the trip","lane":"LANE_ID"}`. If none fits, use
+  `{"new":"Prepare the trip","lane":null}`. Never choose an unrelated lane.
 - A new discussion starts the configured agent. For a named agent or model add
   it to the same step: `{"new":"Prepare the trip","agent":"provider/model/effort"}`.
   `agent-orch models` lists what can start. Anything else is refused with
@@ -1720,20 +1719,24 @@ agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID --role planner 
 agent-orch thread-ledger thread reopen THREAD_ID --lead HOST:AGENT
 ```
 
-Every new thread starts in an open lane, also one that a Home message opens.
-The service takes the lane that the desk names, else the lane the message is
-filed under, else the only open lane. If that leaves none, it refuses with
-`thread_open_lane_required` before anything is opened or delivered. The message
-stays with the desk, which corrects its decision. An installation without any
-open lane has nothing to choose. Its threads start without one, and once the
-first message is answered `thread due` and the desk digest name them until they
-get one. The same holds when the lane closes before the thread has opened.
+When no lane fits, the desk explicitly chooses `"lane":null` for a new Home
+discussion or `--home-lane null` for a manual opening. The new thread starts
+without a lane, even if only one lane is open. Omitting the choice still
+uses the open lane the message is filed under or the only open lane. When
+the choice is ambiguous the service refuses with `thread_open_lane_required`
+before opening a thread or delivering anything. The desk can correct it.
+
+A thread can also start without a lane when none is open or when its lane
+closes during opening. After the first answer, `thread due` and the desk
+digest name unfiled threads until they get a lane.
 
 Only the lead speaks in its thread. A desk note, video or design link into a
 thread with a lead is refused with `thread_lead_speaks`, also when a Home
 publication would appear there through `--about-thread-id`, a corrected link or
-a later thread tag. So is a `relay`, `started` or `change` note in Home whose reference is a
-message that went to a lead or a tell or report from a thread's lead, and a
+a later thread tag. The desk cannot tag any publication into a led thread,
+even a post written by a lead. Home refuses a `relay`, `started` or `change`
+note about a message sent to a lead, a tell or report from a thread's lead,
+or a digest containing such a tell. The same rule applies to a
 `result` note while that lead still owes the answer or result. Once the message
 returns to the desk or the lead is gone, the note is accepted. A `problem` note
 stays in Home and answers nothing. An update of a lane that belongs to the thread
@@ -2558,6 +2561,7 @@ This form records only the requirement. It cannot supply places or release a
 hold. A standing ruling alone cannot override the requirement. To record the
 desk's assessment, use the normal placement command with every current
 `--place` and one `--review-json` object. Each object has a nonempty reason.
+Do not combine `--review-json` with `--keep-open`, `--keep-open-until`, or `--clear-keep-open`.
 
 | Object | Use |
 | --- | --- |
