@@ -37,7 +37,8 @@ stays authoritative; see [releasing](docs/releasing.md)):
 ### Setup and work
 
 - On a new installation, threads your assistant opens start on Fable with Claude or Astra with Codex. Setup no longer copies your assistant’s model for them. An installation set up with 3.1.0 keeps its saved model until you [choose another](docs/assistant.md#3-check-automatic-threads).
-- If you change your assistant’s model while the service is starting or stopping, the change is refused and you’re asked to try again later. Choosing the model it already has is confirmed only once an earlier change has finished.
+- If the service refuses a model change for your assistant during startup or shutdown, the command asks you to try again later. A request that reaches the service after startup runs normally. The command checks for an unfinished change before confirming that your assistant already uses the model you chose.
+- Model comparisons now show how many samples were dropped since startup and make clear that they track model choices, not delivery. A client can recognize its own thread agent change after a lost reply by reading `replacement.request_id` with the same operator login.
 - An item in Atlas lists the agents working right now first.
 - If a thread review is missing a field or includes one that isn’t allowed, the error explains the problem. The command help now says to submit the review and change the hold in separate steps. If an agent fails to start for a new automatic thread, your assistant gets the reason when the service has one.
 - The JSON output of assistant setup no longer contains `new_threads`.
