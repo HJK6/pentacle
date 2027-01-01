@@ -355,10 +355,15 @@ def tmux_blocking_wrapper(root: Path, socket: str, real_tmux: str, control: Path
     `control/hold_has_session` names a seat."""
     wrapper = root / "tmux-wrapper"
     hold = shlex.quote(str(control / "hold_has_session"))
+    adoption = shlex.quote(str(control / "block_adoption"))
+    starts = shlex.quote(str(control / "pane_starts"))
     wrapper.write_text(
         "#!/bin/sh\n"
         "case \" $* \" in\n"
-        f"  *\" has-session \"*) if [ -e {hold} ]; then\n"
+        f"  *\" has-session \"*) if [ -f {adoption} ] && [ \"$3\" = \"=$(cat {adoption}):\" ]; then\n"
+        f"      while [ -f {adoption} ]; do sleep 0.05; done\n"
+        "    fi\n"
+        f"    if [ -e {hold} ]; then\n"
         f"      exec {shlex.quote(sys.executable)} {shlex.quote(str(HOLD_HAS_SESSION))} "
         f"{shlex.quote(str(root / 'sessions.db'))} {shlex.quote(str(control))} "
         f"{shlex.quote(real_tmux)} {shlex.quote(socket)} \"$@\"\n"
@@ -366,7 +371,8 @@ def tmux_blocking_wrapper(root: Path, socket: str, real_tmux: str, control: Path
         f"  *\" new-session \"*) if [ -e {shlex.quote(str(control / 'block_new_session'))} ]; then\n"
         f"      echo $$ > {shlex.quote(str(control / 'new_session_blocked'))}\n"
         f"      while [ -e {shlex.quote(str(control / 'block_new_session'))} ]; do sleep 0.05; done\n"
-        "    fi ;;\n"
+        "    fi\n"
+        f"    if [ -f {starts} ]; then echo $$ >> {starts}; fi ;;\n"
         "esac\n"
         f"exec {shlex.quote(real_tmux)} -S {shlex.quote(socket)} \"$@\"\n"
     )

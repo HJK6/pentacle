@@ -497,3 +497,250 @@ def test_missing_fallback_does_not_inherit_the_primary_pool():
         ordered_account(accounts.conn, policy, "host-a", "codex", now=NOW, attempt=attempt)
     assert err.value.code == "account_unconfigured"
     assert attempt == dict(alias="absent", pool_id=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,write_error", [("off", False), ("compare", False), ("compare", True)])
+@pytest.mark.parametrize("point,code", [
+    ("claim", "stream_id_unavailable"),
+    ("admit", "account_pool_cap_reached"),
+    ("default", "account_default_stale"),
+])
+async def test_refusal_after_selection_keeps_the_original_binding(journey, monkeypatch, mode, write_error, point, code):
+    from test_account_schedule_journey import SPEC, cap_fixture_pool
+
+    store, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="spare"))
+    data = await synthetic_policy(ctl, mode)
+    choose = runtime.choose_launch
+
+    async def change_before_admission(**kwargs):
+        selected = await choose(**kwargs)
+        assert selected.alias == "spare"
+        if point == "default":
+            await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="primary"))
+        elif point == "claim":
+            assert await store.reserve_stream_id(HOST, "later", ttl_s=60, request_id="another", nonce="other")
+        else:
+            await cap_fixture_pool(runtime, pct=50, revision=1)
+        return selected
+
+    monkeypatch.setattr(runtime, "choose_launch", change_before_admission)
+    writes = []
+    if write_error:
+        def fail(conn, receipt):
+            writes.append(receipt["actual"]["error_code"])
+            raise RuntimeError("unavailable comparison store")
+        monkeypatch.setattr(db, "record", fail)
+    choice = data["roles"]["worker"]["choices"]["codex"]
+    msg = message("spawn", session_name="later", spec_id=SPEC, provider="codex", **choice,
+                  initial_prompt="native user prompt", objective="Compare the final admission", idempotency_key="late-limit")
+    with pytest.raises(VerbError) as err:
+        await ctl._spawn_guarded(msg, HOST)
+    assert err.value.code == code and pane.launches == 0
+    assert "model_routing" not in err.value.extra
+    rows = (await call(ctl, "differences"))["differences"]
+    assert writes == ([code] if write_error else [])
+    if mode == "off" or write_error:
+        assert not rows
+        return
+    [entry] = rows
+    assert entry["stream_id"] == f"{HOST}:later"
+    assert entry["actual"] == dict(**choice, provider="codex", account="spare",
+                                   pool_id="pool-spare", error_code=err.value.code)
+    decision = (await call(ctl, "decision", decision_id=entry["decision_id"]))["decision"]
+    assert "native user prompt" not in str(decision)
+    assert not {"home", "observer", "token_hash", "jsonl_path"} & decision.keys()
+    assert entry["proposed"]["account"] == "primary"
+    assert entry["differences"] == ["refusal", "account"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["claim", "success", "review"])
+async def test_answer_precedes_a_slow_comparison(journey, monkeypatch, kind):
+    import threading
+    from test_account_schedule_journey import SPEC
+
+    store, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="spare"))
+    policy = await synthetic_policy(ctl, "compare")
+    entered, release = threading.Event(), threading.Event()
+    if kind == "claim":
+        assert await store.reserve_stream_id(HOST, "first", ttl_s=60, request_id="other", nonce="taken")
+
+    def slow(conn, receipt, *args, **kwargs):
+        entered.set()
+        release.wait(8)
+        raise RuntimeError("slow observation failure")
+
+    monkeypatch.setattr(db, "record", slow)
+    msg = message("spawn", session_name="first", spec_id=SPEC, idempotency_key="first", provider="codex",
+                  initial_prompt="native user prompt", objective="Check admission",
+                  **policy["roles"]["worker"]["choices"]["codex"])
+    if kind == "review":
+        from test_qa_dispatch_counter import send_msg
+        first = asyncio.create_task(runtime.comms.send(send_msg("qa2", 9)))
+    else:
+        first = asyncio.create_task(ctl.spawn(msg, HOST))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        assert first.done()
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+    if kind == "claim":
+        assert isinstance(first.exception(), VerbError) and first.exception().code == "stream_id_unavailable"
+    elif kind == "review":
+        assert first.result()["delivery"] == "landed"
+    else:
+        assert first.result()["stream_id"] == f"{HOST}:first"
+    assert pane.launches == int(kind == "success")
+    assert not (await call(ctl, "differences"))["differences"]
+    assert store.model_routing.comparisons.dropped == 1
+
+
+@pytest.mark.asyncio
+async def test_comparison_queue_counts_overflow_and_expired_writes(instance, monkeypatch):
+    from types import SimpleNamespace
+
+    ctl, _ = instance
+    hooks = ctl.store.model_routing
+    samples = hooks.comparisons
+    monkeypatch.setattr(samples, "limit", 2)
+    monkeypatch.setattr(samples, "lifetime", 0)
+    for _ in range(3):
+        samples.offer({})
+    assert len(samples.queue) == 2 and samples.dropped == 1
+    await samples.worker
+    assert not samples.queue and samples.dropped == 3
+    registry = SimpleNamespace(load=lambda: SimpleNamespace(credentials={OP["credential_id"]: {"active": True}}))
+    result = await hooks.settings(dict(action="differences", _auth_context=OP), registry)
+    assert result["dropped"] == 3 and result["differences"] == []
+
+    # A slow insert that passes its deadline before commit rolls back.
+    await publish(ctl, draft("high"), mode="compare")
+    clock = SimpleNamespace(monotonic=lambda: 1, time=lambda: 100)
+    monkeypatch.setattr(db, "time", clock)
+    monkeypatch.setattr(samples, "lifetime", 1)
+    record = db.record
+
+    def slow(conn, row):
+        record(conn, row)
+        clock.monotonic = lambda: 3
+
+    monkeypatch.setattr(db, "record", slow)
+    samples.offer(dict(decision_id="late", revision=1, differences=["account"]))
+    await samples.worker
+    assert clock.monotonic() == 3
+    assert samples.dropped == 4
+    assert not await ctl.store.submit(lambda c: c.execute(
+        "SELECT 1 FROM routing_decisions WHERE decision_id='late'").fetchone())
+
+
+def hold_comparison(store, monkeypatch):
+    samples = store.model_routing.comparisons
+    waiting, release = asyncio.Event(), asyncio.Event()
+    submit = store.submit
+
+    async def delayed(fn, **kwargs):
+        if asyncio.current_task() is samples.worker:
+            waiting.set()
+            await release.wait()
+        return await submit(fn, **kwargs)
+
+    monkeypatch.setattr(store, "submit", delayed)
+    return waiting, release
+
+
+@pytest.mark.asyncio
+async def test_second_launch_passes_a_waiting_comparison(journey, monkeypatch):
+    from types import SimpleNamespace
+    from test_account_schedule_journey import SPEC
+
+    store, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="spare"))
+    policy = await synthetic_policy(ctl, "compare")
+    assert await store.reserve_stream_id(HOST, "taken", ttl_s=60, request_id="other", nonce="taken")
+    samples = store.model_routing.comparisons
+    clock = SimpleNamespace(monotonic=lambda: 1, time=db.time.time)
+    monkeypatch.setattr(db, "time", clock)
+    waiting, release = hold_comparison(store, monkeypatch)
+
+    def launch(name):
+        return ctl.spawn(message("spawn", session_name=name, spec_id=SPEC, idempotency_key=name,
+                                 provider="codex", initial_prompt="native user prompt", objective="Check admission",
+                                 **policy["roles"]["worker"]["choices"]["codex"]), HOST)
+
+    try:
+        with pytest.raises(VerbError) as err:
+            await launch("taken")
+        assert err.value.code == "stream_id_unavailable"
+        await asyncio.wait_for(waiting.wait(), 3)
+        assert (await asyncio.wait_for(launch("next"), 3))["stream_id"] == f"{HOST}:next"
+        assert pane.launches == 1 and len(samples.queue) == 1
+    finally:
+        clock.monotonic = lambda: 3
+        release.set()
+    await samples.worker
+    assert samples.dropped == 2
+    assert not await store.submit(lambda c: c.execute("SELECT 1 FROM routing_decisions").fetchone())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "compare"])
+async def test_comparison_drops_a_replaced_revision(instance, monkeypatch, mode):
+    ctl, pane = instance
+    await publish(ctl, draft("high"), mode="compare")
+    samples = ctl.store.model_routing.comparisons
+    waiting, release = hold_comparison(ctl.store, monkeypatch)
+    msg = {k: v for k, v in WIRE.items() if k not in ("routing", "role")}
+    try:
+        await ctl.spawn(dict(msg, provider="claude", **draft()["roles"]["worker"]["choices"]["claude"]), HOST)
+        await asyncio.wait_for(waiting.wait(), 3)
+        await publish(ctl, draft(), rev=1, mode=mode)
+    finally:
+        release.set()
+    await samples.worker
+    assert pane.created == 1
+    assert not await ctl.store.submit(lambda c: c.execute("SELECT 1 FROM routing_decisions").fetchone())
+    assert samples.dropped == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [True, False])
+async def test_comparison_never_claims_final_delivery(journey, abort):
+    import sqlite3
+    from test_account_schedule_journey import SPEC
+
+    store, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="spare"))
+    policy = await synthetic_policy(ctl, "compare")
+    msg = message("spawn", session_name="target", spec_id=SPEC, idempotency_key="proof", provider="codex",
+                  initial_prompt="native user prompt", objective="Final outcome",
+                  **policy["roles"]["worker"]["choices"]["codex"])
+    if abort:
+        def fail_delivery(conn):
+            conn.execute("""CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON v2_spawn_outcomes
+                WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT, 'synthetic delivery failure'); END""")
+            conn.commit()
+        await store.submit(fail_delivery)
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic delivery failure"):
+            await ctl.spawn(msg, HOST)
+    else:
+        reply = await ctl.spawn(msg, HOST)
+    outcome = await store.get_spawn_outcome(HOST, "target")
+    assert outcome["state"] == ("failed" if abort else "delivered")
+    assert pane.launches == 1 and pane.alive == (not abort)
+    [entry] = (await call(ctl, "differences"))["differences"]
+    saved = (await call(ctl, "decision", decision_id=entry["decision_id"]))["decision"]
+    raw = await store.submit(lambda c: c.execute(
+        "SELECT json_extract(receipt, '$.delivery_outcome') FROM routing_decisions").fetchone()[0])
+    assert raw == "outcome not recorded" and saved["outcome"] == "comparison"
+    assert entry["actual"]["account"] == "spare" and entry["proposed"]["account"] == "primary"
+    assert entry["delivery_outcome"] == saved["delivery_outcome"] == "outcome not recorded"
+    if not abort:
+        assert reply["model_routing"]["delivery_outcome"] == "outcome not recorded"

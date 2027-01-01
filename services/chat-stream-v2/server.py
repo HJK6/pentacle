@@ -20,6 +20,7 @@ from `serve_forever()` so the ordering is enforceable, not aspirational.
 from __future__ import annotations
 
 from session_names import is_direct_stream
+from work_lanes_projection import frame_for_reader, questions_for, reader_view
 import store_host_transfer as host_transfer
 import qa_dispatch
 import desk_stamp
@@ -517,6 +518,12 @@ async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
     return None
 
 
+def _lane_read_by(msg: dict[str, Any]) -> str | None:
+    """`Server._lane_reader` for a read, which may not carry its connection."""
+    auth = msg.get("_auth_context") or {}
+    return auth.get("operator_principal") if auth.get("operator_authenticated") is True and not auth.get("token_verified") else None
+
+
 @dataclass
 class ServerHooks:
     """Facts the server just recorded; `main.assemble_server` attaches the
@@ -576,7 +583,8 @@ RECENT_LIMIT = int(os.environ.get("PENTACLE_RECENT_LIMIT", "500"))
 # This is deliberately not environment-overridable: it is an implementation
 # bound, not an operational knob.
 STREAM_EVENTS_PAGE_MAX = 8
-MOBILE_OLDER_PAGES_PER_MINUTE = 6  # Zero disables the temporary mobile walk limit.
+# For phone builds that do not limit their own reads (history_self_bound_v1). Zero disables the walk limit.
+MOBILE_OLDER_PAGES_PER_MINUTE = 6
 MOBILE_ORIGIN_PAGES_PER_MINUTE = 3  # Within the same total, leaving room for scrolling.
 # Mobile and desktop clients accept websocket messages below 1 MiB. Each
 # resumable frame is assembled to this fixed wire budget; unlike the retired
@@ -1124,6 +1132,8 @@ class Server:
         self._client_assistant_composite_v1: dict[Any, bool] = {}
         self._client_work_lanes_v1: dict[Any, bool] = {}
         self._client_status_log_v1: set[Any] = set()
+        #: Phones that limit their own reads of older pages.
+        self._client_history_self_bound: set[Any] = set()
         self._client_assistant_owes_v1: set[Any] = set()
         self._client_assistant_input_results_v1: dict[Any, bool] = {}
         #: Per-client last-sent digest, keyed by coalescing key, of the most
@@ -2515,7 +2525,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool, bool, str | bool | None, Any], list[Any],
         ] = {}
         origin_credentials = None
         if frame_type in ORIGIN_FRAMES or _thread_summary(frame_type, frame):
@@ -2551,6 +2561,14 @@ class Server:
                 websocket in self._client_status_log_v1,
                 bool(self._client_assistant_input_results_v1.get(websocket, False)),
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
+                # A private chat's question, its mark on an item, its report and its schedule are for its own person only.
+                reader_view(frame, self._lane_reader(websocket)) if frame_type == "work_lanes.inventory"
+                else ("_reader" in frame or frame_type == "notification"
+                      and "_thread_direct_audience" in (frame.get("notification") or {}))
+                and self._lane_reader(websocket),
+                # A restricted connection never shares a copy. `_frame_for_client` decides for it alone.
+                websocket if websocket in self._client_dot_connections or websocket in self._client_scoped_connections
+                or websocket in self._contact_proof_clients else None,
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():
@@ -2677,6 +2695,7 @@ class Server:
         self._client_exclude_event_types.pop(websocket, None)
         self._client_events_mode.pop(websocket, None)
         self._mobile_older_pages.pop(websocket, None)
+        self._client_history_self_bound.discard(websocket)
         self._client_snapshot_requested.pop(websocket, None)
         self._client_assistant_composite_v1.pop(websocket, None)
         self._client_work_lanes_v1.pop(websocket, None)
@@ -3139,6 +3158,11 @@ class Server:
             return [{"type": f"{verb}.error", "request_id": request_id, "error_code": "gate_arguments_invalid"}]
         if verb in self._file_services and len(dispatch_msg) != len(msg):
             return [self._auth_error_frame(verb, request_id, "system_producer_payload_invalid")]
+        # Authentication can outlast adoption. Refuse a choice that arrived during startup
+        # after authenticating it, before it can queue behind the recovering seat's actor lock.
+        model_refusal = None
+        if verb == "assistant.model" and msg.get("choice") is not None and self.assistant_model is not None:
+            model_refusal = self.assistant_model.startup_refusal()
         if websocket is not None:
             dispatch_msg["_auth_context"] = await self._auth_context(websocket, msg)
             if (verb in {"send", "thread_ledger.thread.append.v2"} and msg.get("attachments")
@@ -3361,6 +3385,8 @@ class Server:
                                 retryable=True, action_committed=False, submission_confirmed=False,
                                 phase="not_started")
             auth = dispatch_msg.get('_auth_context') or {}
+            if model_refusal and (auth.get("operator_authenticated") or auth.get("token_verified")):
+                raise model_refusal
             if (account_runtime is not None and verb in {"tell", "send", "spawn"} and websocket is not None
                     and self._recovery_ingress(auth, dispatch_msg)):
                 ingress_reset = account_runtime.mint_ingress(verb)
@@ -4292,6 +4318,16 @@ class Server:
     def _lane_updates_enabled(self, msg):
         return self.work_lanes is not None and msg.get("_client_websocket") in self.work_lanes.update_clients
 
+    async def _lanes_for_message(self, msg: dict[str, Any]) -> dict[str, Any]:
+        frame = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
+        return frame_for_reader(frame, self._lane_reader(msg.get("_client_websocket")))
+
+    def _lane_reader(self, websocket):
+        """The person whose own questions a lane may show on this connection, None for an agent or anyone not signed in."""
+        if not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams:
+            return None
+        return f"operator:{self._connection_trust[websocket].credential_id}"
+
     def _work_lanes_capable_for_message(self, msg: dict[str, Any]) -> bool:
         """Lane data only for non-scoped, non-Dot clients that negotiated work_lanes_v1."""
         if self.work_lanes is None:
@@ -4392,14 +4428,16 @@ class Server:
     ) -> dict[str, Any] | None:
         if websocket in self._operator_rejected or websocket in self._contact_proof_clients:
             return None
+        if "_reader" in payload:
+            if not payload["_reader"] or payload["_reader"] != self._lane_reader(websocket):
+                return None
+            payload = {key: value for key, value in payload.items() if key != "_reader"}
         if frame_type == "notification":
             notification = payload.get("notification") or {}
             if ("_thread_direct_audience" in notification
                     or is_direct_stream((notification.get("question") or {}).get("producer_stream_id"))):
                 owner = notification.get("_thread_direct_audience")
-                trust = self._connection_trust.get(websocket)
-                if (not owner or not self._operator_authenticated(websocket) or websocket in self._client_authenticated_streams
-                        or trust is None or owner != f"operator:{trust.credential_id}"):
+                if not owner or owner != self._lane_reader(websocket):
                     return None
                 payload = {**payload, "notification": {k: v for k, v in notification.items()
                                                             if k != "_thread_direct_audience"}}
@@ -4513,8 +4551,10 @@ class Server:
                 project_visibility=True,
             ):
                 return None
-        if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
-            return None
+        if frame_type == "work_lanes.inventory":
+            if not self._client_work_lanes_v1.get(websocket, False):
+                return None
+            return frame_for_reader(payload, self._lane_reader(websocket))
         if frame_type == "working.state" and self._uses_mobile_summary(websocket):
             return self._mobile_working_state(websocket, payload)
         return dict(payload)
@@ -4838,6 +4878,10 @@ class Server:
                 self._client_status_log_v1.add(websocket)
             else:
                 self._client_status_log_v1.discard(websocket)
+            if isinstance(caps, dict) and caps.get("history_self_bound_v1") is True:
+                self._client_history_self_bound.add(websocket)
+            else:
+                self._client_history_self_bound.discard(websocket)
             if isinstance(caps, dict) and caps.get("assistant_owes_v1") is True:
                 self._client_assistant_owes_v1.add(websocket)
             else:
@@ -5023,10 +5067,11 @@ class Server:
             and self._operator_authenticated(websocket)
             and self.window_schedule is not None
         ):
-            snapshot["schedules"] = await self.window_schedule.schedule_inventory()
+            reader = self._lane_reader(websocket)
+            snapshot["schedules"] = await self.window_schedule.schedule_inventory(reader)
             recurring_inventory = getattr(self.window_schedule, "recurring_inventory", None)
             if recurring_inventory is not None:
-                snapshot["recurring"] = await recurring_inventory()
+                snapshot["recurring"] = await recurring_inventory(reader)
         if "limits.update" not in exclude_event_types:
             snapshot["limits"] = self.limits.snapshot() if self.limits else [
                 {"id": "claude", "label": "Claude", "pct": None, "resets_at_iso": None, "resets_text": None, "upstream_reported_at": None, "probed_at": None},
@@ -5046,7 +5091,7 @@ class Server:
         if self._work_lanes_capable_for_message(msg):
             # The hello bootstrap carries the same projection as the push frame;
             # on a busy advisory reader the next frame is sent even if unchanged.
-            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
+            try: snapshot["work_lanes"] = await self._lanes_for_message(msg)
             except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_frame_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
@@ -5116,7 +5161,7 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            try: reply["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
+            try: reply["work_lanes"] = await self._lanes_for_message(msg)
             except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
@@ -6792,7 +6837,8 @@ class Server:
             raise VerbError("work_lanes_list_invalid", "before_lane_id must be a string")
         try: return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
                                                before_updated_at=before, before_lane_id=before_lane_id,
-                                               with_updates=self._lane_updates_enabled(msg))
+                                               with_updates=self._lane_updates_enabled(msg),
+                                               reader=_lane_read_by(msg))
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lanes are busy; retry", retryable=True, action_committed=False) from None
 
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -6806,10 +6852,12 @@ class Server:
         # The cursor can become known during the read, so the event is read without checking it here.
         after, event_after = msg.get("changed_after"), msg.get("events_after")
         delta = isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
-        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if delta else None,
+        try:
+            shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if delta else None,
                                                    events_tail=True,
                                                    with_updates=self._lane_updates_enabled(msg),
                                                    with_slices=slices) if lane_id else None
+            asked = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
         if shown is None or shown["_projection_row"] is None:
             self._lane_detail_history.pop(lane_id, None)
@@ -6817,7 +6865,7 @@ class Server:
         from work_lanes_projection import project_lane, session_presence, _iso_now, page_lane_detail
         row = shown["_projection_row"]
         open_sessions = session_presence(self.sessions)
-        questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
+        questions = questions_for(asked, _lane_read_by(msg))
         projected = project_lane(row, (open_sessions or {}).get(str(row.get("bound_stream_id") or "")), _iso_now(),
                                  all_members=True, sessions_by_stream=open_sessions,
                                  worked_by_spec=self.work_lanes.worked.values if self.work_lanes is not None else None,
@@ -7270,7 +7318,7 @@ class Server:
         limited = False
         origin = isinstance(request_id, str) and request_id.startswith("assistant-origins-")
         trust = self._connection_trust.get(websocket)
-        if (trust is not None and trust.client_kind == "pentacle-mobile"
+        if (trust is not None and trust.client_kind == "pentacle-mobile" and websocket not in self._client_history_self_bound
                 and before_daemon_seq is not None and effective_limit > 0 and MOBILE_OLDER_PAGES_PER_MINUTE > 0):
             pages = self._mobile_older_pages.setdefault(websocket, {})
             now = _monotonic()

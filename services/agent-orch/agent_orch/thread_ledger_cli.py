@@ -134,7 +134,7 @@ def register(subparsers, handler):
     opening = verb(threads, "open", "Open a new thread", "thread.open")
     opening.add_argument("--title", required=True, help="One plain line")
     opening.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread")
-    opening.add_argument("--home-lane", help="Existing lane ID")
+    opening.add_argument("--home-lane", help="Existing lane ID, or null for no lane")
     opening.add_argument("--request-id", help="Reuse this ID to retry an open without duplicating the thread")
     for action in ("rename", "park", "reopen", "finish", "show"):
         command = verb(threads, action, f"{action.capitalize()} a thread", "thread." + action)
@@ -150,7 +150,8 @@ def register(subparsers, handler):
             command.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread from now on. Start it first with "
                                       "agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID, the message "
                                       "that asks for the thread")
-            command.add_argument("--home-lane", help="Another lane for the thread. Without it the thread stays in its lane")
+            command.add_argument("--home-lane", help="Another lane for the thread, or null for no lane. "
+                                                             "Without it the thread stays in its lane")
         if action == "finish":
             command.add_argument("--operator-source", metavar="ID",
                                  help="As its lead: the operator's message telling you to close this thread and yourself")
@@ -333,7 +334,9 @@ def register(subparsers, handler):
         scope.add_argument("--lane", help="Select an exact work lane")
         scope.add_argument("--all-led-lanes", action="store_true", default=None,
                            help="Select every lane with a bound lead")
-        command.add_argument("--kind", choices=("spec_completion", "lane_update", "tell", "failure", "notice"))
+        kinds = ("spec_completion", "lane_update", "tell", "notice")
+        # A failure row from before can still be listed and removed.
+        command.add_argument("--kind", choices=kinds if name == "set" else (*kinds, "failure"))
         command.add_argument("--detail", help="Select an exact entry detail")
         command.add_argument("--timing", required=name == "set", choices=("immediate", "next_wake", "record_only", "dropped"))
 

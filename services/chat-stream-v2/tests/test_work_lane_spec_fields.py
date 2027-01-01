@@ -120,7 +120,8 @@ def test_structured_wire_fixture_matches_both_surfaces():
                         worked_by_spec=fixture["worked_by_spec"])
     shown = project_lane(fixture["lane"], None, fixture["now_iso"], all_members=True,
                          sessions_by_stream=sessions, worked_by_spec=fixture["worked_by_spec"])
-    # Preserve the frozen older cell while checking the one additive empty-road key.
+    # Preserve the frozen older cell while checking the additive keys.
+    assert frame.pop("question_places") is None
     assert frame["lanes"][0].pop("goal_road") == ""
     assert shown.pop("goal_road") == ""
     assert frame == fixture["inventory_frame"]

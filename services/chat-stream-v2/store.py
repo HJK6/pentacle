@@ -1694,7 +1694,7 @@ def _read_send_receipt(conn, target, request, *, recover=None, **options):
 
 
 def _restore_message_summary_conn(
-    conn: sqlite3.Connection, session: dict[str, Any], *, deliveries=None,
+    conn: sqlite3.Connection, session: dict[str, Any], *, deliveries=None, mark=None,
 ) -> None:
     """Rebuild one preview from a bounded, lifecycle-matched projected tail."""
     tail = conn.execute(
@@ -1714,7 +1714,8 @@ def _restore_message_summary_conn(
         if event.get("kind") == "TOOL_USE":
             apply_tool_summary(session, event)
         else:
-            apply_message_summary(session, event)
+            # Only a private start changes the preview. The other marks would cost a read for every short answer.
+            apply_message_summary(session, mark(conn, event) if mark and event.get("kind") == "USER" else event)
 
 
 # Presentation has its own evidence lookup. It must never decide proof or
@@ -11289,7 +11290,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             deliveries = self._history_deliveries(conn, shared)
             try:
                 for session in result:
-                    _restore_message_summary_conn(conn, session, deliveries=deliveries)
+                    _restore_message_summary_conn(conn, session, deliveries=deliveries, mark=self.mark_last_line)
                 return result
             finally:
                 deliveries.reuse = None

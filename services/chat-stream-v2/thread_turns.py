@@ -3,6 +3,7 @@
 Filing decides eligibility while the evidence exists. A read only takes stored rows and can still withhold them."""
 from contextlib import closing
 from datetime import timedelta
+import hashlib
 from itertools import islice
 import json
 import re
@@ -165,20 +166,23 @@ def _fixed(text):
 
 
 def _thread_start(conn, row, event):
-    """Only the first input of this run can be the staged pointer the desk actually delivered."""
+    """Only the first input of this run can be the start, and only with the very text that the desk's receipt says was delivered."""
     from store import _nonempty_client_binding
     from tell_proof import delivery_wire
-    key = (event.get("raw") or {}).get("tell_id")
-    if not isinstance(key, str) or not key.startswith("spawn-") or _nonempty_client_binding(event):
+    wire = delivery_wire(event)
+    if not isinstance(wire, str) or _nonempty_client_binding(event):
         return False
-    host, _, name = row["stream_id"].partition(":")
-    if not conn.execute("""SELECT 1 FROM v2_spawn_outcomes o JOIN v2_start_threads USING(host,session_name,request_id)
+    started = conn.execute("""SELECT json_extract(o.delivery_receipt,'$.transport') AS transport,
+              json_extract(o.delivery_receipt,'$.pointer') AS pointer,
+              json_extract(o.delivery_receipt,'$.prompt_sha256') AS digest
+            FROM v2_spawn_outcomes o JOIN v2_start_threads USING(host,session_name,request_id)
             JOIN sessions s USING(host,session_name)
-            WHERE o.host=? AND o.session_name=? AND o.request_id=? AND s.created_at=?
-              AND front_desk=1 AND thread_id IS NOT NULL AND o.state='delivered'
-              AND json_extract(o.delivery_receipt,'$.transport')='staged'
-              AND json_extract(o.delivery_receipt,'$.pointer')=?""",
-            (host, name, key, row["session_created_at"], delivery_wire(event))).fetchone():
+            WHERE o.host=? AND o.session_name=? AND s.created_at=? AND o.state='delivered'
+              AND front_desk=1 AND thread_id IS NOT NULL""",
+            (*row["stream_id"].split(":", 1), row["session_created_at"])).fetchone()
+    if not started or not (wire == started["pointer"] if started["transport"] == "staged" else
+                           started["transport"] in ("direct", "native_argv")
+                           and hashlib.sha256(wire.encode()).hexdigest() == started["digest"]):
         return False
     with closing(boundary.events(conn, row["stream_id"], row["session_created_at"], boundary.INPUT, 1,
                                  through=row["event_id"] - 1)) as previous:
@@ -211,13 +215,16 @@ def _private_last_line(conn, row):
 
 def mark_private_line(conn, event):
     """Mark the start and final line independently so a page may begin inside the turn."""
+    from store import _nonempty_client_binding
     text = event.get("text")
-    start = event.get("kind") in ("USER", "TELL") and str((event.get("raw") or {}).get("tell_id", "")).startswith("spawn-")
+    # What an app sent is a person's own.
+    start = event.get("kind") in ("USER", "TELL") and not _nonempty_client_binding(event)
     if not start and (event.get("kind") != "ASSIST_TEXT" or not isinstance(text, str) or len(text) > 80 or not _fixed(text)):
         return event
     try:
         row = tags.bound_event(conn, event.get("daemon_seq"))
-        if not row or not (_thread_start(conn, row, event) if start else _private_last_line(conn, row)):
+        # A long text may be shortened on its way out. The saved one is compared.
+        if not row or not (_thread_start(conn, row, json.loads(row["event_json"])) if start else _private_last_line(conn, row)):
             return event
     except (RetentionError, sqlite3.Error, ValueError):
         return event  # The mark is only a hint. A lost archive must not stop the message.

@@ -112,8 +112,8 @@ def test_question_defaults_to_asker_assignment_and_groups_by_spec(tmp_path):
             retry["envelope"]["spec_id"] = "spec_demo__other"  # a different explicit spec still conflicts
             assert (await notify.prompt(retry))["type"] == "prompt.error"
             grouped = await notify.open_questions_by_spec()
-            assert grouped == {"spec_demo__span": {"count": 1, "first_question_id": "q-1"},
-                               "spec_demo__other": {"count": 1, "first_question_id": "q-2"}}
+            assert grouped == {"spec_demo__span": [{"question_id": "q-1", "now": True, "reader": None}],
+                               "spec_demo__other": [{"question_id": "q-2", "now": True, "reader": None}]}
         finally:
             await notify.stop()
     asyncio.run(go())

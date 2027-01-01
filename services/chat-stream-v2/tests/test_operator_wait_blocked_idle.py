@@ -215,7 +215,7 @@ async def test_open_question_holds_only_its_item_and_last_terminal_releases(
 
         # A held key remains a hold even when there is no question needing an answer now.
         async def snoozed_group():
-            return {FIRST: {"count": 0, "first_question_id": None}}
+            return {FIRST: [{"question_id": "q-held", "now": False, "reader": None}]}
         s.inventory.open_questions = snoozed_group
         await drain(s)
         assert await causes(s) == {}
@@ -361,7 +361,8 @@ async def test_snoozed_question_holds_blocked_item_until_returned_question_is_an
         })
         assert result["type"] == "prompt.snooze.ok", result
         assert await activity() == "blocked"
-        assert await s.notify.open_questions_by_spec() == {FIRST: {"count": 0, "first_question_id": None}}
+        assert await s.notify.open_questions_by_spec() == {
+            FIRST: [{"question_id": "q-later", "now": False, "reader": None}]}
         assert await notices(s) == []
 
         notification_clock[0] = returned_at + 1

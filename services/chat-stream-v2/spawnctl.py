@@ -81,6 +81,7 @@ from boot_ready import (
 )
 from prockill import ProcessTableUnavailable, canonical_start, process_records, process_tree
 from session_names import is_ephemeral_probe_session
+from commit_wake import reply_scope
 from sessions import VerbError
 from seat_token_telemetry import SeatTokenTelemetry
 from submission_events import (
@@ -2304,6 +2305,7 @@ class SpawnCtl:
         except SpawnProfileError as exc:
             raise VerbError(exc.code, str(exc)) from exc
 
+    @reply_scope
     async def spawn(self, msg: dict[str, Any], local_host: str, *, continuation: tuple[str, str, str] | None = None) -> dict[str, Any]:
         """Keep the durable spawn obligation running after request cancellation."""
         from provider_accounts import AccountError, reject_overrides
@@ -2371,6 +2373,9 @@ class SpawnCtl:
         if auth.get('token_verified'):
             context = actor_context.set((auth.get('stream_id'), auth.get('session_generation')))
         try:
+            # Shutdown may have drained all starts while we checked the assistant's authority.
+            if msg.get("_assistant_model") and (refusal := self.assistant_model.startup_refusal()):
+                raise refusal
             task = asyncio.create_task(self._spawn_effect_guarded(msg, local_host, admission=admission))
             # Only this external request's own effect task may spend its decision.
             from account_runtime import transfer_ingress
@@ -2446,6 +2451,7 @@ class SpawnCtl:
         finally:
             actor_context.reset(reset)
 
+    @reply_scope
     async def _spawn_guarded(
         self,
         msg: dict[str, Any],
@@ -3065,7 +3071,7 @@ class SpawnCtl:
                     (resolution.get("actual_launch_tuple") or {}).get(k) != selected[k] for k in model_routing.PAIR):
                 raise VerbError("routing_identity_mismatch", "Launch command differs from the selected tuple")
         except VerbError as exc:
-            await model_routing.refused(self, msg, exc)
+            await model_routing.refused(self, msg, exc, name=name)
             raise
         finally:
             tmux_transport._ACTIVE_LAUNCH_TMUX.reset(launch_context)
@@ -3219,10 +3225,15 @@ class SpawnCtl:
                 raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
         except BaseException as exc:
             await self._settle_unresolved_spawn(host, name, request_id, nonce)
+            refusal = exc
             if self.commissioner_refusal is not None and await self.commissioner_refusal(
                 exc, tmux=tmux, host=host, name=name, request_id=request_id,
             ):
-                raise self._untracked_pane_error(host, name) from None
+                refusal = self._untracked_pane_error(host, name)
+            if isinstance(refusal, VerbError) and msg.get("_routing_comparison"):
+                await model_routing.refused(self, msg, refusal, selected=open_overrides, name=name)
+            if refusal is not exc:
+                raise refusal from None
             raise
 
         # A reservation does not prove tmux ownership; never kill an ambiguous pane.
@@ -3532,7 +3543,7 @@ class SpawnCtl:
                 reason = getattr(exc, "code", None) or "spawn_failed"
                 if isinstance(exc, VerbError) and (msg.get("_model_routing") or msg.get("_routing_comparison")):
                     try:
-                        if refused := await model_routing.refused(self, msg, exc):
+                        if refused := await model_routing.refused(self, msg, exc, selected=open_overrides, name=name):
                             delivery_receipt["model_routing"] = refused
                     except Exception:
                         log.exception("Cannot record routing refusal on %s:%s", host, name)
@@ -4535,6 +4546,8 @@ class SpawnCtl:
             request_payload_hash=(self._spawn_payload_hash(msg) if _idem_key else None),
             start_thread=msg.get("_start_thread"),
         )
+        if self.start_threads is not None:
+            await self.start_threads.settled(host, name, msg.get("_start_thread"))
         # `resolution` carries the byte-parity launch-tuple fields (v1
         # daemon_worker_boot: spawn_profile / catalog_version / resolution_source
         # / requested_/resolved_/actual_launch_tuple). Empty for the explicit-
@@ -5780,6 +5793,8 @@ class SpawnCtl:
             **({"delivery_receipt": receipt} if isinstance(receipt, dict) else {}),
             start_thread=intent.get("start_thread"),
         )
+        if state == "delivered" and self.start_threads is not None:
+            await self.start_threads.settled(host, name, intent.get("start_thread"))
         return "adopted"
 
     def _adoption_receipt_watermark(

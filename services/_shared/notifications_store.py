@@ -1116,7 +1116,23 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                 "ON agent_questions(dedup_key) "
                 "WHERE state='open' AND dedup_key IS NOT NULL"
             )
+            # This connection's own triggers see every write to a question, whichever method makes it.
+            self._questions_changed = False
+            self._conn.create_function("note_question_change", 0, self._note_question_change)
+            for event in ("INSERT", "DELETE", "UPDATE OF state,snoozed_until,spec_id,producer_stream_id"):
+                self._conn.execute(
+                    f"CREATE TEMP TRIGGER note_question_{event.split()[0].lower()} AFTER {event} "
+                    "ON main.agent_questions BEGIN SELECT note_question_change(); END"
+                )
             self._conn.commit()
+
+    def _note_question_change(self) -> None:
+        self._questions_changed = True
+
+    def take_questions_changed(self) -> bool:
+        """Whether a question changed since the last call. A write that was rolled back may count too."""
+        changed, self._questions_changed = self._questions_changed, False
+        return changed
 
     # ------------------------------------------------------------------
     # Create

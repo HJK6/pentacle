@@ -106,6 +106,22 @@ def planner(h, tmp_path, monkeypatch):
     return pane
 
 
+def planner_ends(conn, target, end):
+    """Its provider refuses the turn, or its seat closes. Returns what `Agents.change` takes over."""
+    import agent_stop
+
+    with conn:
+        if end == "closed":
+            conn.execute("UPDATE sessions SET status='closed', closed_at=? WHERE host||':'||session_name=?",
+                         (agent_stop.stamp(), target))
+            return None, None
+        seat = dict(conn.execute("SELECT s.*, g.generation AS session_generation FROM sessions s "
+                                 "JOIN v2_session_generations g USING (host, session_name) "
+                                 "WHERE s.host||':'||s.session_name=?", (target,)).fetchone())
+        return None, agent_stop.store_stop(conn, seat, agent_stop.REFUSAL, code="policy", native="", model=None,
+                                           effort=None, at=agent_stop.stamp())
+
+
 def _open_starts(conn):
     return conn.execute("""SELECT * FROM v2_home_discussions WHERE stream_id=?
         AND stopped IS NULL AND completed_at IS NULL""", (COMPOSITE_CHAT,)).fetchall()
@@ -782,7 +798,7 @@ def test_a_repeat_needs_a_pending_start_without_a_planner(tmp_path, monkeypatch,
         else:
             # The planner exists, so its first words may already be on their way.
             item, = (await _pending(h, dispatch))["home_handoffs"]
-            assert item["failure"] == "opening: spawn_frozen" and "command" not in item
+            assert (item["failure"], item["blocked"]) == ("opening: spawn_frozen", "opening_lost") and "command" not in item
             with pytest.raises(ValueError, match="delivery_unconfirmed"):
                 await open_one("repeat")
         assert pane.created == int(change == "opening") and not h.tmux.inputs
@@ -860,8 +876,109 @@ def test_withheld_opening_proof_never_repeats_the_paste(tmp_path, monkeypatch, p
                 await open_one("readback")
             item, = (await h.store.read_history(lambda c: discussion.lookup(
                 c, COMPOSITE_CHAT, SEAT_A, h.gen[SEAT_A], dispatch)))["home_handoffs"]
-            assert item["missing"] == "opening" and "command" not in item
+            assert (item["missing"], item["blocked"]) == ("opening", "opening_lost") and "command" not in item
         assert pane.created == 1 and h.inputs_at(target) == 1
+
+    home(tmp_path, monkeypatch, journey)
+
+
+@pytest.mark.parametrize("late", ["before the desk answers", "after the desk answered"])
+def test_the_desk_answers_when_the_first_turn_did_not_arrive(tmp_path, monkeypatch, late):
+    import comms
+    import test_thread_direct
+    from sessions import VerbError
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        echo = test_thread_direct.native_event
+
+        async def withheld(*unused):
+            pass
+
+        with monkeypatch.context() as scope:
+            scope.setattr(test_thread_direct, "native_event", withheld)
+            scope.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", .05)
+            with pytest.raises((ValueError, VerbError)):
+                await open_one("first")
+        target = await h.store.read_feature(lambda c: c.execute(
+            "SELECT target FROM v2_home_discussions WHERE dispatch_id=?", (dispatch,)).fetchone()[0])
+
+        async def arrives():
+            name, text = h.tmux.inputs[-1]
+            await echo(h, target, text, "user", "late-opening-echo")
+            await echo(h, target, "Late answer", "assistant", "late-answer")
+            await h.filing.tick()
+
+        if late == "before the desk answers":
+            # The planner has the message after all. It owns the answer again.
+            await arrives()
+            assert "home_discussion_open_required" in str(await publish(message="By hand"))
+            item, = (await _pending(h, dispatch))["home_handoffs"]
+            assert item["command"] and "blocked" not in item
+            result = await open_one("readback")
+            assert result["chat"]["stream_id"] == target
+        else:
+            final = await publish(message="By hand")
+            assert final["event_id"] and await _pending(h, dispatch) == {}
+            await arrives()
+            # The message has its answer. The late planner is not shown, adds no final and brings no other one.
+            assert await _pending(h, dispatch) == {}
+            with pytest.raises(ValueError, match="home_discussion_not_pending"):
+                await open_one("again")
+            second = await desk("assistant.publish", request_id="second", composite_stream_id=COMPOSITE_CHAT,
+                                dispatch_id=dispatch, reply_to_message_id="m0", response_state="final",
+                                publish_kind="prose", message="Late answer", owes="none")
+            assert second["error_code"] == "assistant_direct_publication_identity_invalid"
+            finals = await h.store.read_feature(lambda c: [row[0] for row in c.execute(
+                "SELECT event_json FROM session_event_tail WHERE stream_id=?", (COMPOSITE_CHAT,))])
+            assert sum("By hand" in row for row in finals) == 1 and not any("Late answer" in row for row in finals)
+            assert h.sessions.get(target)["visibility"] == "hidden"
+        assert pane.created == 1 and h.inputs_at(target) == 1
+
+    home(tmp_path, monkeypatch, journey)
+
+
+@pytest.mark.parametrize("end", ["refused", "closed"])
+@pytest.mark.parametrize("proof", ["proven", "missing"])
+def test_the_desk_answers_when_the_planner_ended_before_its_thread(tmp_path, monkeypatch, end, proof):
+    import comms
+    import test_thread_direct
+
+    async def journey(h, desk, dispatch, classify, publish):
+        pane = planner(h, tmp_path, monkeypatch)
+        open_one = await seeded_start(h, dispatch, classify, publish)
+        send = h.comms.send
+
+        async def then_ends(msg):
+            sent = await send(msg)
+            target = msg["to_stream_id"]
+            await h.store.agents.change(target, h.store.submit(lambda conn: planner_ends(conn, target, end)))
+            return sent
+
+        async def withheld(*unused):
+            pass
+
+        with monkeypatch.context() as scope:
+            scope.setattr(h.comms, "send", then_ends)
+            if proof == "missing":
+                scope.setattr(test_thread_direct, "native_event", withheld)
+                scope.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", .05)
+            with pytest.raises(Exception):
+                await open_one("first")
+        # No repeat can register this planner, and none brings another one.
+        with pytest.raises(Exception):
+            await open_one("again")
+        item, = (await _pending(h, dispatch))["home_handoffs"]
+        assert item["blocked"] == ("planner_refused" if end == "refused" else "planner_unavailable")
+        assert "command" not in item and item["thread_id"] is None
+        assert ("no other agent" in item.get("instruction", "")) == (end == "refused")
+        final = await publish(message="By hand")
+        assert final.get("event_id"), final
+        assert await _pending(h, dispatch) == {}
+        with pytest.raises(ValueError, match="home_discussion_(not_pending|delivery_unconfirmed)"):
+            await open_one("after the answer")
+        assert pane.created == 1
 
     home(tmp_path, monkeypatch, journey)
 

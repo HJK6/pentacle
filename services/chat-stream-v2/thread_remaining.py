@@ -57,6 +57,7 @@ def _scan(conn, ledger, identity, actor, history, *, strict=False):
     import thread_discussion
     match_source = strict or bool(progress and progress["source"])
     groups = thread_discussion.ordered(conn, ledger, identity, actor, check_filing=strict) if match_source else {}
+    inputs = {tuple(key[:3]) for group in groups.values() for _, key in group}
     handoff = thread_discussion.covered(history, groups)
     if strict and any(not verified(item) for item in active):
         raise ValueError(coverage.UNAVAILABLE)
@@ -72,7 +73,9 @@ def _scan(conn, ledger, identity, actor, history, *, strict=False):
             if (handoff and handoff[2]["sequence"] >= item["sequence"]
                     and thread_discussion.through(handoff, item["source"], groups)):
                 continue
-        if (match_source or not progress or item["saved_at"] > progress["saved_at"]) and verified(item):
+        # Only the operator's inputs have a place in that order. Any other source goes by the time it was saved.
+        placed = match_source and item["source"] and thread_discussion.subject_of(item["source"]) in inputs
+        if (placed or not progress or item["saved_at"] > progress["saved_at"]) and verified(item):
             missing["decision:" + str(item["sequence"])] = item["source"]
     rows = status._rows(conn, identity, actor, kinds=("answer",), own=True)
     if rows:
@@ -198,7 +201,11 @@ def settled(conn, ledger, identity, actor, now, row):
             return None, again
         early = row and row["early_input"] and json.loads(row["early_input"]) == key
         if not early and thread_discussion.judged(row, key):
-            expires = tags.instant(json.loads(row["judgment"])["at"]) + timedelta(hours=6)
+            judgment = json.loads(row["judgment"])
+            expires = tags.instant(judgment["at"]) + timedelta(hours=6)
+            # The desk has named the day with its judgment or after it. An older day only stays as a reminder.
+            if held and held["next_check"] and (judgment.get("dated") or held["saved_at"] > judgment["at"]):
+                expires = max(expires, tags.instant(held["next_check"]))
             if now < expires:
                 return None, min(now + thread_discussion.INTERVAL, expires)
         if not early and said + thread_discussion.INTERVAL > now:

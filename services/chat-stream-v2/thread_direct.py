@@ -441,6 +441,7 @@ def _reserve_recovery(conn, ledger, args, actor, observed):
     if latest["generation"] is None and not latest["launch_lost"]:
         _same_binding(_previous(latest), current)
     elif not leads.qualifies(conn, thread_id):
+        registry.require_evolution(conn)
         _same_binding(expected, current)
         _same_binding(observed, current)
         latest = _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]), previous=current)

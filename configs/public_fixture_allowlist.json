@@ -90,6 +90,7 @@
     "services/chat-stream-v2/tests/test_nudges.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_outbound_notices.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_peer_message_provenance.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
+    "services/chat-stream-v2/tests/test_private_schedules.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_provider_wrappers.py": "Synthetic stream identities in provider-envelope normalization and receipt regression fixtures.",
     "services/chat-stream-v2/tests/test_question_contract_d3.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_receipt_anchor.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",

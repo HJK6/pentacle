@@ -36,7 +36,7 @@ class History:
         return ids
 
     @asynccontextmanager
-    async def connect(self, credential=None):
+    async def connect(self, credential=None, **hello):
         credential = self.operator if credential is None else credential
         async with websockets.connect(f"ws://127.0.0.1:{self.port}", max_size=None) as ws:
             welcome = json.loads(await asyncio.wait_for(ws.recv(), 5))
@@ -49,6 +49,7 @@ class History:
                         welcome["auth"]["operator"]["nonce"], credential["credential_id"],
                         credential["client_kind"])},
                 "subscribe": {"snapshot": False, "mode": "rpc", "include_subagents": True},
+                **hello,
             }))
             async with asyncio.timeout(5):
                 while True:
@@ -332,6 +333,33 @@ def test_mobile_older_pages_only(tmp_path, monkeypatch, caplog):
                 monkeypatch.setattr(server, "MOBILE_OLDER_PAGES_PER_MINUTE", 0)
                 assert_history(await h.request(ws, before_daemon_seq=ids[-1], limit=1), ids[:-1], 1)
     caplog.set_level("INFO", logger="chat_streamd_v2.server")
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("sent,limited", [({"history_self_bound_v1": True}, False), ({"history_self_bound_v1": "true"}, True),
+                                          ({"status_log_v1": True}, True), (None, True)])
+def test_a_phone_that_bounds_its_own_reads_has_no_page_limit(tmp_path, monkeypatch, sent, limited):
+    import server
+
+    async def run():
+        async with history(tmp_path) as h:
+            ids = await h.seed(500)
+            now = server._monotonic()
+            monkeypatch.setattr(server, "_monotonic", lambda: now)
+            async with h.connect(mobile(h), **({} if sent is None else {"capabilities": sent})) as ws:
+                for i in range(8):
+                    frames = await h.request(ws, before_daemon_seq=ids[-1 - 48 * i], limit=48)
+                    stop = limited and i >= 6
+                    assert_history(frames, [] if stop else ids[:-1 - 48 * i], 0 if stop else 48)
+                    assert frames[0].get("history_limited", False) is stop and frames[-1]["complete"] is True
+                for i in range(4):
+                    frames = await h.request(ws, request_id=f"assistant-origins-{i}", before_daemon_seq=ids[-1], limit=1,
+                                             include_thread_origins=True)
+                    assert_history(frames, [] if limited else ids[:-1], 0 if limited else 1, request_id=f"assistant-origins-{i}")
+                    assert frames[-1]["complete"] is not limited
+            async with asyncio.timeout(5):  # A closed connection leaves nothing behind.
+                while h.server._client_history_self_bound:
+                    await asyncio.sleep(0.01)
     asyncio.run(run())
 
 

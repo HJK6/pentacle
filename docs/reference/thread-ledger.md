@@ -382,7 +382,9 @@ the remaining thread.
 
 A repeat with the same ID returns the first result. A changed thread is
 refused with `thread_revision_conflict` and never finished by the repeat of a
-waiting finish. A finish that was replaced, refused or withdrawn stays so:
+waiting finish. One change is allowed: when the operator answers a question
+while their Delete waits, the Delete stays in force. A new question or message
+still ends it. A finish that was replaced, refused or withdrawn stays so:
 the same request gets the same refusal, whoever sends it. Each run of the command
 sends its own ID. A request without one repeats another only while the thread is
 unchanged. On a daemon without an assistant nobody could take the open
@@ -852,7 +854,8 @@ These authenticated daemon operations use the prefix `thread_ledger.thread.`.
 The `thread` tag kind is always on. `thread.evolution.writes` is retired
 at `off`: it reads as `off` marked retired and refuses `on` with
 `thread_setting_retired`. New private starts and lead relaunches are
-refused with `thread_evolution_disabled`. Existing private threads stay
+refused with `thread_evolution_disabled`. So is `direct.recover` when it
+would need a new agent. Existing private threads stay
 readable. The steps below describe the remaining code.
 
 1. On confirmation, save the draft with its unique request ID in the
@@ -1238,11 +1241,21 @@ that started late and never makes a second one. A desk that took over after
 the planner had started cannot use that key. The item then shows
 `blocked: "launch_lost"` and no command. Open a chat by hand and answer the
 message as usual. The same holds if the repeat finds that the planner of the
-first launch is gone. Known behaviour: if `failure` starts with `staging:` or
-`opening:` and the item has no command, the first turn did not reach the
-planner. The final stays refused until the Start is withdrawn, which needs a
-later message of the operator, or the switch is turned off. The command keeps
-the dispatch and revision only. It accepts no delivery flags.
+first launch is gone. The command keeps the dispatch and revision only. It
+accepts no delivery flags.
+
+If the planner started but nothing proves that it got its first turn, the item
+shows `blocked: "opening_lost"`. Nothing is sent again. Open a chat by hand and
+answer the message as usual. If the proof arrives before that answer, the item
+offers the command again and the planner keeps the answer. After your answer a
+late turn changes nothing in the chat, but that planner works on unseen. Close it
+once you have answered.
+
+If the planner was stopped or closed before its Chat was registered, no repeat can
+register it, even when it got its first turn, unless you lift a stop
+after a changed model first. After a refusal the item shows
+`blocked: "planner_refused"`, otherwise `blocked: "planner_unavailable"`. Answer the
+message yourself. After a refusal, give it to no other agent.
 
 The new Chat starts without a home lane, and the daemon never guesses
 one. A Home Chat takes no title hint, since its title comes from the saved
@@ -1460,8 +1473,10 @@ message or verified card answer. If there is none, count from opening
 or reopening. Lead replies and work updates never move the deadline.
 After an upgrade, the desk reconsiders pre-upgrade decisions once.
 A decision to keep the thread open stands until the exchange changes,
-for at most six hours. Then the assistant is asked again. A new operator
-input supersedes an older assessment even at the same timestamp.
+for six hours or until the `--next-check` named with it or after it,
+whichever is later. Then the assistant is asked again. A date from before the
+decision only stays as a reminder. A new operator input supersedes
+an older assessment even at the same timestamp.
 A timer cannot close a thread.
 
 Only after that hour can a message still marked as waiting in the agent’s
@@ -1602,7 +1617,9 @@ with the same ID and fields.
 The reply contains `replacement` with its `operation_id`, `state`,
 `started_at`, `elapsed_ms`, `target` and any `prompt` and `error`. To follow the
 progress, an operator's client reads the same `thread.show` again and the
-desk repeats its command with the same request ID.
+desk repeats its command with the same request ID. If the same operator
+login requested the change, `thread.show` includes `replacement.request_id` so the
+client can recognize its own request after a lost answer.
 
 `replace-dismiss` hides the notice of a failed replacement. The operator or
 the bound desk gives it the operation ID from the reply to `thread replace`.
@@ -1744,6 +1761,9 @@ discussions in `candidates`. Titles and goals are data.
 - The service starts a new planner when requested. It checks the original
   sender, lead assignment and receipt. No second command or manual paste
   is needed. A delivery attempt alone never earns a sent label.
+  A planner that is stopped or closed before its thread exists gives the
+  message back to you with the reason `planner_refused` or `planner_unavailable`.
+  After a refusal, a second thread that has not got the message yet does not get it either.
 - Each lead answers normally in their Chat. Only a final proven to answer that
   single delivered input also appears in Home. Both answers to a two-thread
   message point to the same parent. The first is a partial answer. Joint
@@ -1804,9 +1824,10 @@ agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGEN
 command, else the thread stays closed with `thread_reopen_lead_required`. The
 start names the thread and the operator's Home message that asks for it, sent
 after the thread was closed. The thread keeps its lane unless `--home-lane`
-names another one. Tell the agent to wait silently for the reopening and end
+names another one or `null` for none. Tell the agent to wait silently for the reopening and end
 its first turn with exactly "Nothing new." The service checks the first input
-against its staged delivery receipt. It marks the start and that turn’s exact
+against its delivery receipt, whether the start came as a file, on the command
+line or as a short text. It marks the start and that turn’s exact
 closing line as private and leaves the line out of the saved replies. Without
 that proof both rows stay visible. Questions and results stay visible.
 
@@ -2828,6 +2849,9 @@ record preserves this distinction.
 With `thread.review.rolling` on, save progress with a decision or after
 processing an operator answer. Record the result, next action (including
 its date or dependency) and owner, or record the outcome when done.
+A decision whose source is no operator input, such as the lead's own answer
+or a card answer another agent passed on, is covered by any progress saved
+after it.
 When the discussion itself is over, the lead adds `"done": true` and, as
 `source`, the operator's newest message to that outcome. The desk then finishes the thread or lets the agent
 go on. Work that is still running is no reason to wait with it.
@@ -3399,14 +3423,16 @@ agent-orch thread-ledger subscription list
 agent-orch thread-ledger subscription remove --all-led-lanes --kind tell --detail blocker
 ```
 
-The event selectors are `spec_completion`, `lane_update`, `tell`, `failure`
-and `notice`. The timings are `immediate`, `next_wake`, `record_only` and
+The event selectors are `spec_completion`, `lane_update`, `tell` and
+`notice`. The timings are `immediate`, `next_wake`, `record_only` and
 `dropped`.
 Use `--detail` for an exact detail. Lane updates include `lane_blocked`,
 `lane_unblocked`, `milestone` and `major_decision`. The tell selector covers
-blocker tells. A failure needs a proved lane. Known behaviour: a `failure` row
-is stored and listed, but it queues no desk copy in this release. Heartbeat failures are seatless
-and retain their current route.
+blocker tells. A failure goes to the agent that gave the work and to the owner
+of its lane, so there is no copy to set. `subscription set --kind failure` is
+refused with `thread_subscription_kind_unavailable`. A row saved earlier can
+still be listed and removed. Heartbeat failures are seatless and retain their
+current route.
 
 Eligible tells to a bound lead file using the existing sender placement. A
 blocker matches when its proved recipient lane agrees with that placement.

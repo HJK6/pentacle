@@ -1388,6 +1388,26 @@ def test_a_working_agent_ends_its_turn_first_and_a_long_one_keeps_the_thread(tmp
     journey(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("by", ["operator", "desk"])
+def test_the_operator_sees_the_id_of_their_own_change_only(tmp_path, monkeypatch, by):
+    """An ID is unique per sender, so the same one from somebody else would be mistaken for one's own."""
+    async def body(h, client, pane, filing, tid, lead):
+        if by == "operator":
+            asked = await ask(client, tid, lead, key="same")
+        else:
+            asked = await rpc(h, replace.REPLACE, seat(h, SEAT_A), request_id="same", thread_id=tid, target={"model": another()["model"]})
+        assert "error_code" not in asked, asked
+        await deliver(h)
+        for state in "confirming", "complete":
+            await reach(h, tid, state)
+            shown = (await show(client, tid))["replacement"]
+            assert shown["state"] == state and shown.get("request_id") == ("same" if by == "operator" else None)
+            if state == "confirming":
+                await pane.reply()
+
+    journey(tmp_path, monkeypatch, body)
+
+
 def test_only_one_replacement_of_a_thread_runs(tmp_path, monkeypatch):
     async def body(h, client, pane, filing, tid, lead):
         await ask(client, tid, lead)

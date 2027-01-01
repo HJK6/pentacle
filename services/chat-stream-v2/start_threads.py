@@ -78,12 +78,14 @@ def _work(msg):
             or SpawnCtl._prompt_requested(msg) or bool(normalize_spec_ids(msg.get("spec_ids"), msg.get("spec_id"))))
 
 
-def _started(binding):
+def _started(binding, scheduled=False):
     from work_attendance import WORKING_STATUSES
     assigned = binding.get("assigned_spec_id")
     if not assigned or not any(row.get("spec_id") == assigned and row.get("provenance") == "spawn_explicit"
                                for row in binding.get("spec_binding_provenance", ())):
         return False
+    if scheduled:
+        return True  # The schedule was accepted with this item. It runs until it is paused or removed, wherever the item stands.
     try:
         return binding.spec_view.read_spec_status(assigned) in WORKING_STATUSES
     except (AttributeError, ValueError):
@@ -101,7 +103,7 @@ class StartThreads:
             msg = {**msg, "handoff_from_stream_id": None}
         return front_desk_commission(msg, getattr(self.ledger, "composite", None))
 
-    def _check_origin(self, conn, msg, binding=None):
+    def _check_origin(self, conn, msg, binding=None, scheduled=False):
         """A citation always needs its own proof, even alongside an active spec."""
         if tags.setting(conn, tags.HOME_ROUTE) != "on":
             return
@@ -115,13 +117,14 @@ class StartThreads:
             except ValueError:
                 if not asked_back(conn, self.ledger.composite_stream, key, thread):
                     raise origin_error() from None
-        elif _work(msg) and (binding is None or not _started(binding)):
+        elif _work(msg) and (binding is None or not _started(binding, scheduled)):
             raise origin_error()
 
     def check_claim(self, conn, msg, binding):
         """Under the reservation lock, before capacity exemptions or any pane."""
         auth = msg.get("_auth_context") or {}
-        if auth.get("service_authenticated"):
+        scheduled = bool(auth.get("service_authenticated"))
+        if scheduled:
             kept = msg.get("_start_thread") or {}
             if auth.get("service_actor") != "daemon:scheduler" or not kept.get("front_desk") or msg.get("handoff"):
                 return
@@ -132,7 +135,7 @@ class StartThreads:
             from assistant_lane_rulings import advisor_never_chosen_conn
             if not advisor_never_chosen_conn(conn):
                 raise VerbError("spawn_advisor_chosen", "An advisor was chosen meanwhile. Send the start again.", retryable=True)
-        self._check_origin(conn, msg, binding)
+        self._check_origin(conn, msg, binding, scheduled)
 
     async def refusal(self, msg, schedule=None):
         """The request-time check. ``schedule`` is the stored row an edit changes."""
@@ -227,6 +230,27 @@ class StartThreads:
                           kept.get("no_thread_reason"), tags.timestamp()))
         except Exception:
             log.exception("subsystem=start_threads action=count_failed stream=%s:%s", host, session_name)
+
+    async def settled(self, host, session_name, kept):
+        """A start is saved in the chat before it counts as delivered. Only now is a thread's start known to be private.
+
+        Clients get the same event again with its mark, and the session summary forgets the text. Never fails the start."""
+        if not (kept and kept.get("front_desk") and kept.get("thread_id")):
+            return
+        server, stream = self.ledger.server, f"{host}:{session_name}"
+        try:
+            row = await server.store.read_feature(lambda conn: conn.execute(
+                """SELECT t.event_id FROM sessions s JOIN session_event_tail t
+                       ON t.stream_id=? AND t.session_created_at=s.created_at
+                   WHERE s.host=? AND s.session_name=? AND json_extract(t.event_json,'$.kind') IN ('USER','TELL')
+                   ORDER BY t.event_id LIMIT 1""", (stream, host, session_name)).fetchone())
+            event = row and await server.store.fetch_projected_session_event(stream, row["event_id"])
+            if event and event["raw"].get("private_thread_start"):
+                server.sessions.drop_message_summary(stream, row["event_id"])
+                await server.broadcast({"type": "chat.event", "event": event})
+                await server.sessions.emit_inventory(immediate=True)
+        except Exception:
+            log.exception("subsystem=start_threads action=hide_start_failed stream=%s", stream)
 
 
 def audit(conn, since=None):

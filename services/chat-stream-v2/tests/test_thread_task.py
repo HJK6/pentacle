@@ -640,6 +640,41 @@ async def test_open_decision_returns_for_review_six_hours_after_the_answer(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dated", ["with", "after", "past", "before", "new_words"])
+async def test_an_open_decision_holds_until_the_day_the_desk_named(tmp_path, monkeypatch, dated):
+    async with live(tmp_path, preview=False) as h:
+        async def place(at, **extra):
+            with monkeypatch.context() as clock:
+                stamp = tags.timestamp
+                clock.setattr(tags, "timestamp", lambda value=None: stamp(value or at))
+                await reviewed(h, h.desk, **extra)
+
+        now = tags.instant((await decide(h))["happened_at"]) + QUIET
+        check = now + (timedelta(hours=1) if dated == "past" else timedelta(days=3))
+        day, judged = {"next_check": tags.timestamp(check)}, {"review": {"kind": "open", "reason": "The result comes on that day."}}
+        if dated == "before":
+            await place(now - timedelta(minutes=1), **day)
+        assert await look(h, monkeypatch, now) == ["done"]
+        await place(now, **judged, **(day if dated in ("with", "past", "new_words") else {}))
+        if dated == "after":
+            await place(now + timedelta(minutes=1), **day)
+        if dated == "new_words":  # The next decision names no day, so the older one no longer holds.
+            now = max(now, tags.instant((await decide(h, key="new"))["happened_at"]) + QUIET)
+            assert await look(h, monkeypatch, now) == ["done"]
+            await place(now, **judged)
+        six = now + timedelta(hours=6)
+        assert not await look(h, monkeypatch, six - timedelta(seconds=1))
+        if dated in ("with", "after"):
+            assert not await look(h, monkeypatch, six)
+            assert not await look(h, monkeypatch, check - timedelta(seconds=1))
+            assert await look(h, monkeypatch, check) == ["done"]
+            return
+        assert await look(h, monkeypatch, six) == ["done"]
+        if dated != "past":  # It still is the day of the desk's reminder.
+            assert await h.store.submit(lambda c: events.job(c, h.thread)["deadline"]) == day["next_check"]
+
+
+@pytest.mark.asyncio
 async def test_operator_keep_open_still_prevents_review_after_six_hours(tmp_path, monkeypatch):
     from test_thread_rolling import suggest, send, state, tap
 

@@ -164,6 +164,11 @@ ordinary events and cursor ordering are unchanged. This bound covers backfill,
 not live pushes or `inspect_stream` replies, and assumes valid bounded identity
 and request-envelope fields.
 
+A phone connection gets at most six older pages a minute for each chat, three of
+them for thread labels. A page beyond that comes back empty with
+`history_limited: true`. A phone build that limits its own reads sends
+`history_self_bound_v1` in the hello `capabilities` and has no such limit.
+
 Every `request_stream_events.chunk` and `request_stream_events.ok` carries
 `session_generation`: the lifecycle generation its events were read from. It is
 the same value as the session row's `session_generation` for that lifecycle,
@@ -328,7 +333,20 @@ See [network access](REMOTE_AUTH.md) for trust boundaries.
 
    The `work_lanes.inventory` frame includes `projects` for projects with
    lanes in that frame, listing only in-frame lane ids in stored order. Member
-   lanes carry `project_id`; ungrouped lanes omit it.
+   lanes carry `project_id`; ungrouped lanes omit it. `question_places` gives
+   the lane and goal of each item with an open question, so a client need not
+   read lanes to find it; `null` means not known yet.
+   Places, each member’s `open_questions`, a lane’s `waiting_on_you` and its
+   counts never cover a question this reader may not open: a private chat’s
+   is for its own person, a thread’s for signed-in people, any other for every
+   lane reader. The front desk may open a thread’s question but gets no mark
+   for it.
+   Everything else a private chat sends by itself follows the same rule: its
+   questions (`notification`), reports (`asset.update`, `asset.removed`),
+   schedules and rules (`schedule.lifecycle`) go to its own person alone, and
+   lists and single reads leave them out for everyone else. The chat's next
+   agent can open its reports, but not the schedules an earlier agent made.
+   The person keeps both.
    Read-only RPC example: send
    `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
    read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the

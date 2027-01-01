@@ -52,11 +52,17 @@ class AssistantModel:
 
     # -- the verb ---------------------------------------------------------------
 
+    def startup_refusal(self):
+        if self.server.stopping or not self.server.spawn_ready.is_set():
+            return VerbError(UNCONFIRMED, phase="not_started")
+
     async def request(self, msg, auth):
         """Without a choice the present model. With one the change starts and its state is read the same way."""
         operator = auth.get("operator_authenticated") is True and auth.get("operator_authority_source") != "stream_token"
         if not (operator or auth.get("token_verified")):
             raise VerbError("assistant_model_unauthorized", "assistant.model requires authenticated access")
+        if msg.get("choice") is not None and (refusal := self.startup_refusal()):
+            raise refusal
         binding, seat = await self._bound()
         # The assistant itself may order it too, because its owner can ask for it in the chat.
         own = auth.get("token_verified") is True and (auth.get("stream_id"), auth.get("session_generation")) == (
@@ -109,6 +115,9 @@ class AssistantModel:
             if not restart and health != "healthy":
                 raise VerbError(UNAVAILABLE, "The assistant is not running")
         if _tuple(seat) == target and not restart:
+            await self._confirm_current(binding)
+            if self._joined(target):
+                return
             self.change = None
             return
         if seat["status"] != "open" or seat.get("presumed_dead_at") or seat.get("bootstrap_state") != "ready":
@@ -122,9 +131,35 @@ class AssistantModel:
         await self._known_before(binding, seat, target, owner)
         if self._joined(target):  # Another order came first meanwhile.
             return
+        if refusal := self.startup_refusal():
+            raise refusal
         self.change = dict(state="starting" if restart else "waiting", target=target,
                            began=time.monotonic(), ended=None)
         self._task = asyncio.create_task(self._run(binding, seat, target, owner), name="assistant-model")
+
+    async def _confirm_current(self, binding):
+        """A live pane can be either side of an interrupted change. Leave recovery to its owner."""
+        seat = binding["stream_id"], binding["generation"]
+
+        def pending(conn):
+            # Before delivery the reservation is the only evidence of a start.
+            if conn.execute("""SELECT 1 FROM v2_handoff_successors JOIN v2_stream_reservations USING(host,session_name)
+                               WHERE source_stream_id=? AND source_generation=?""", seat).fetchone():
+                return True
+            for _, receipt in handoffs.candidates(conn, self.sessions.local_host):
+                if seat in ((receipt.get("predecessor"), receipt.get("source_generation")),
+                            (receipt.get("successor"), receipt.get("successor_generation"))):
+                    return True
+            return False
+
+        try:
+            if await self.store.read_feature(pending):
+                raise VerbError(UNCONFIRMED)
+            current = await self.composite.binding()
+        except (ValueError, TimeoutError) as exc:
+            raise VerbError(UNCONFIRMED) from exc
+        if any(current[k] != binding[k] for k in ("stream_id", "generation", "revision")):
+            raise VerbError(UNCONFIRMED)
 
     def _joined(self, target):
         if self._task is None or self._task.done():
@@ -252,10 +287,6 @@ class AssistantModel:
 
     async def _replace(self, binding, seat, target, owner):
         source, generation = binding["stream_id"], binding["generation"]
-        current = await self.composite.binding()
-        if any(current[k] != binding[k] for k in ("stream_id", "generation", "revision")):
-            raise VerbError(CHANGING, "Another agent took the assistant over")
-        await self._tidy()
         folder, instructions = await self._setup(seat)
         self.change["instructions"] = instructions is not None
         key = "assistant-model:" + uuid.uuid4().hex
@@ -266,9 +297,19 @@ class AssistantModel:
         if seat.get("_restart"):
             await self._absent(source, generation)
             order["_assistant_restart_revision"] = binding["revision"]
+        # A deferred handoff may still finish on a periodic pass after the startup gate opened.
+        if await self._tidy():
+            raise VerbError(UNCONFIRMED)
+        current = await self.composite.binding()
+        if any(current[k] != binding[k] for k in ("stream_id", "generation", "revision")):
+            raise VerbError(CHANGING, "Another agent took the assistant over")
+        if self.server.stopping:
+            raise VerbError(UNCONFIRMED)
         try:
             await self.ctl.spawn(order, self.sessions.local_host)
         except VerbError as exc:
+            if exc.code == UNCONFIRMED and exc.extra.get("phase") == "not_started":
+                raise  # No claim to look up while the store shuts down.
             refused = exc
         end = time.monotonic() + START_WAIT.total_seconds()
         while True:
@@ -308,7 +349,14 @@ class AssistantModel:
             self._unsettled = await self._tidy()
 
     async def _tidy(self):
-        """Close and forget a successor of the present assistant that never got the chat. True while one still settles."""
+        """Clean up an abandoned successor. True while either side of a handoff still settles."""
+        def arriving(conn):
+            # The binding can already name the successor before its reservation and handoff clear.
+            seat = binding["stream_id"].split(":", 1)
+            return conn.execute("SELECT 1 FROM v2_stream_reservations WHERE host=? AND session_name=? "
+                                "UNION ALL SELECT 1 FROM v2_spawn_outcomes WHERE host=? AND session_name=? AND "
+                                + handoffs.PENDING_SQL, (*seat, *seat)).fetchone() is not None
+
         def left(conn):
             return [dict(row) for row in conn.execute("""SELECT h.*, s.status, EXISTS (SELECT 1 FROM v2_stream_reservations r
                 WHERE r.host=h.host AND r.session_name=h.session_name) AS starting FROM v2_handoff_successors h
@@ -329,7 +377,7 @@ class AssistantModel:
                     log.info("assistant model change ended by a restart successor=%s", successor)
             else:
                 await self._release(claim_of, claim)
-        return waiting
+        return waiting or await self.store.read_feature(arriving)
 
     async def _release(self, claim_of, claim):
         """This attempt moved nothing and its seat is gone. The same assistant may be replaced again."""

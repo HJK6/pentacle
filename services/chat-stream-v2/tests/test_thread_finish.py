@@ -264,6 +264,65 @@ async def test_a_thread_that_changed_is_never_finished_by_the_repeat(tmp_path):
         assert (await show_thread(h))["state"] == "open"
 
 
+def question(h, key):
+    h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+        "question_id": key, "dedup_key": key, "producer_stream_id": h.source[0],
+        "producer_session_generation": h.source[1], "title": "Which?", "body": "Choose", "response_mode": "free_text"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", ["operator", "desk"])
+@pytest.mark.parametrize("then", ["answer", "answer and question", "question", "message", "reopened"])
+async def test_only_an_answer_leaves_a_delete_that_waits_in_force(tmp_path, monkeypatch, by, then):
+    from test_thread_filing import set_stored_answer
+
+    monkeypatch.setattr("thread_start._operator", lambda ledger, auth: OPERATOR["operator_principal"])
+    async with live(tmp_path, preview=False) as h:
+        question(h, "first")
+        await h.ledger.filing.tick()
+        reasons, before = waits(monkeypatch), fields(await show_thread(h))
+        if by == "operator":
+            with pytest.raises(ValueError, match="thread_report_pending"):
+                await h.ledger.request("thread.archive.v1", before, OPERATOR)
+        else:
+            await finish(h, h.thread, h.desk)
+        intent = json.loads((await task(h))["finish_intent"])
+        if then.startswith("answer"):
+            set_stored_answer(h.db, "first", {"text": "The blue one"})
+            await h.ledger.filing.tick()
+            assert (await show_thread(h))["revision"] != before["expected_revision"]
+        if then.endswith("question"):
+            question(h, "second")
+        elif then == "message":
+            await input_source(h, "later", "Wait, one more question")
+        elif then == "reopened":
+            await h.ledger.store.submit(lambda conn: reopened(conn, h))
+        if then == "answer" and by == "operator":
+            # It still waits, also for the app that asks again, and the desk cannot push it out.
+            await lifecycle.repeat(h.ledger, intent)
+            with pytest.raises(ValueError, match="thread_report_pending"):
+                await h.ledger.request("thread.archive.v1", before, OPERATOR)
+            with pytest.raises(ValueError, match="thread_operator_finish_waiting"):
+                await finish(h, h.thread, h.desk)
+            intent = json.loads((await task(h))["finish_intent"])
+            reasons.clear()
+            assert (await lifecycle.repeat(h.ledger, intent))["state"] == "finished"
+            assert (await h.ledger.request("thread.archive.v1", before, OPERATOR))["state"] == "finished"
+            return
+        reasons.clear()
+        with pytest.raises(ValueError, match="thread_revision_conflict"):
+            await lifecycle.repeat(h.ledger, intent)
+        assert (await show_thread(h))["state"] == "open"
+
+
+def reopened(conn, h):
+    """What a reopening writes of its own: an event, and the word that the thread goes on."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        lifecycle._write(conn, h.thread, "reopened", {"action": "thread.reopen", "reason": "Go on"}, "operator:fixture", None)
+        lifecycle.goes_on(conn, "reopened", "operator:fixture", [h.thread], h.ledger.questions_path)
+
+
 @pytest.mark.asyncio
 async def test_a_finish_is_written_once_and_never_changed(tmp_path):
     async with live(tmp_path, preview=False) as h:

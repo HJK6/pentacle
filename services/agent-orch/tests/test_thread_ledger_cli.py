@@ -151,6 +151,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"thread_id": "key", "lead": "host_b:lead", "home_lane": "wl-garden"}),
     (["thread", "open", "--title", "Led", "--lead", "host:agent", "--home-lane", "null"], "thread.open",
      {"title": "Led", "lead": "host:agent", "home_lane": None}),
+    (["thread", "reopen", "key", "--lead", "host_b:lead", "--home-lane", "null"], "thread.reopen",
+     {"thread_id": "key", "lead": "host_b:lead", "home_lane": None}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -384,3 +386,12 @@ def test_place_help_separates_review_from_hold_changes(monkeypatch, capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     warning = "Do not combine --review-json with --keep-open, --keep-open-until, or --clear-keep-open."
     assert help_text.count(warning) == 4
+
+
+def test_a_failure_subscription_can_only_be_read_and_removed(capsys):
+    parser = cli.build_parser()
+    for verb in ("list", "remove"):
+        assert parser.parse_args(["thread-ledger", "subscription", verb, "--lane", "wl-example", "--kind", "failure"]).kind == "failure"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["thread-ledger", "subscription", "set", "--lane", "wl-example", "--kind", "failure", "--timing", "immediate"])
+    assert "invalid choice: 'failure'" in capsys.readouterr().err

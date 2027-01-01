@@ -1,7 +1,28 @@
 """Schedule one feature's passes from committed work, and wake proof waiters on commit."""
 
 from asyncio import Event, get_running_loop, timeout_at
+from contextvars import ContextVar
+from functools import wraps
 from math import inf
+
+
+# A detached spawn may return admission before it finishes, or finish before
+# its caller has built the reply. Neither side should wait on an observation.
+pending_replies = ContextVar("pending_replies", default=())
+
+
+def reply_scope(method):
+    @wraps(method)
+    async def answer(*args, **kwargs):
+        done = get_running_loop().create_future()
+        parents = tuple(reply for reply in pending_replies.get() if not reply.done())
+        token = pending_replies.set((*parents, done))
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            pending_replies.reset(token)
+            done.set_result(None)
+    return answer
 
 
 class CommitWake:

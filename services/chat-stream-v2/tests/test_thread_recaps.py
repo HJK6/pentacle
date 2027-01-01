@@ -7,6 +7,7 @@ import pytest
 
 from _shared.thread_update_form import SOURCE, form
 from outbound_notices import ensure_notice_marker
+import thread_remaining
 import thread_staffing as staffing
 import thread_review_events as events
 import thread_tags as tags
@@ -286,6 +287,38 @@ async def test_late_answer_consumption_after_recovery_wakes_once_without_another
         assert len(pings) == 1
         exact_ping(h, pings[0])
         assert not h.phones.sent
+
+
+@pytest.mark.parametrize("sourced", [True, False])
+@pytest.mark.parametrize("kind", ["direct_reply", "answer"])
+async def test_progress_settles_an_earlier_decision_from_an_agents_words(tmp_path, kind, sourced):
+    """Such a source has no place among the operator's messages, so the time of the save decides."""
+    from test_thread_status_enforcement import provider_event
+
+    async with live(tmp_path, preview=False) as h:
+        source = await decide(h)
+        if kind == "direct_reply":
+            key = str(await provider_event(h, "ASSIST_TEXT", "We take the folded map."))
+        else:  # Another agent passed the answer on.
+            key = "format"
+            card = h.db.create_agent_question(origin_thread_id=h.thread, envelope={
+                "question_id": key, "dedup_key": key, "producer_stream_id": h.source[0],
+                "producer_session_generation": h.source[1], "title": "Which format?", "body": "Choose",
+                "response_mode": "free_text"})
+            h.db.answer_agent_question_for_notification(card["notification_id"], {
+                "actor_class": "verified_agent_relay", "actor_verified": True, "actor_stream_id": h.desk["stream_id"],
+                "text": "Folded."}, now=tags.timestamp())
+            h.db.consume_answered_agent_question_for_notification(card["notification_id"])
+        await h.ledger.request("tag.add", {"subject": f"{kind}:{key}", "tag": "thread:" + h.thread}, OPERATOR)
+        words, = [row for row in await timeline(h, h.thread, kind=kind) if row["subject_id"] == key]
+
+        async def missing():
+            return await h.store.submit(lambda conn: thread_remaining.unconfirmed(conn, h.ledger, h.thread))
+        assert await missing() == []
+        await update(h, "choice", [dict(kind="decision", choice="Folded map", source={name: words[name] for name in SOURCE})])
+        assert "after 1 decision" in (await missing())[0]
+        await update(h, "result", [dict(PROGRESS, result="Folded", **({"source": {name: source[name] for name in SOURCE}} if sourced else {}))])
+        assert await missing() == []
 
 
 async def test_visible_final_keeps_quiet_boundary_after_lead_clears(tmp_path):

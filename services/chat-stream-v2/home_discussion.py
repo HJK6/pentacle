@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+import agent_stop
 from _shared.operator_auth import CLIENT_KINDS
 import thread_chat
 import thread_direct
@@ -16,6 +17,9 @@ import thread_tags as tags
 import thread_turns
 from store_assistant_binding import _seat_conn
 from store_lifecycle_authority import configured, effective
+
+
+NO_OTHER_AGENT = "Answer it yourself. The provider refused it, so give this message to no other agent."
 
 
 def enabled(conn):
@@ -482,7 +486,7 @@ def check_final(conn, stream, members, payload):
         return
     for key in members:
         row = _opening(conn, stream, key)
-        if not row or row["mode"] == "auto" or row["stopped"] or _launch_lost(row):
+        if not row or row["mode"] == "auto" or row["stopped"] or _launch_lost(row) or _planner_out(conn, row) or _opening_lost(conn, row):
             continue  # Without a planner to wait for, the desk opens a chat by hand and answers itself.
         if row["completed_at"]:
             # Its one credited final answered it. Same-key replay returns before this guard.
@@ -508,9 +512,10 @@ def switched_off(conn, stream):
 
 def _staged(conn, row):
     seat = _seat_conn(conn, row["target"])
+    desks = (row["desk"], (_desk(conn) or {}).get("stream_id"))  # The children of a desk move with it.
     if (not seat or seat["session_generation"] != row["target_generation"]
             or seat["created_at"] != row["birth"] or seat["visibility"] != "hidden"
-            or seat["role"] != "planner" or seat["parent_stream_id"] != row["desk"]
+            or seat["role"] != "planner" or seat["parent_stream_id"] not in desks
             or not thread_leads.seat_active(conn, row["target"], row["target_generation"])):
         raise ValueError("home_discussion_planner_unavailable")
 
@@ -573,6 +578,23 @@ async def _write(ledger, operation):
 def _launch_lost(row):
     """The key belongs to a planner that no repeat can take over: another desk's, or one that is gone."""
     return not row["target"] and row["failure"] in ("launch: idempotency_key_conflict", "launch: replayed_stream_dead")
+
+
+def _opening_lost(conn, row):
+    """The planner started, but nothing proves that it got its first turn. No repeat sends it again. A late proof ends this."""
+    return bool(row["target"] and not row["receipt_id"] and row["failure"]
+                and row["failure"].startswith(("staging", "opening")) and not _confirmed(conn, row))
+
+
+def _planner_out(conn, row):
+    """Why no repeat can register this planner, not even after a proven turn: it was stopped or closed before its Chat."""
+    if not row["target"] or row["receipt_id"]:
+        return None
+    stop = agent_stop.current(conn, row["target"])
+    if stop and stop["stop_cause"] == agent_stop.REFUSAL:
+        return "planner_refused"
+    active = thread_leads.seat_active(conn, row["target"], row["target_generation"])
+    return "planner_unavailable" if stop or not active else None
 
 
 def _launch_ended(row):
@@ -815,11 +837,17 @@ def lookup(conn, stream, actor, generation, dispatch):
                                        "Do not promise a lead reply for those threads.")
         if missing == "linked_final":
             item["final_message"] = _answer(conn, row)
+        elif out := _planner_out(conn, row):
+            item["blocked"] = out
+            if out == "planner_refused":
+                item["instruction"] = NO_OTHER_AGENT
         elif missing == "opening" and _confirmed(conn, row):
             # Delivery was proven after the reply was lost. This readback only registers the same claim.
             item["command"] = command
         elif _launch_lost(row):
             item["blocked"] = "launch_lost"
+        elif _opening_lost(conn, row):
+            item["blocked"] = "opening_lost"
         elif missing == "start" or _launch_ended(row):
             from store_routing import _classification_owner_conn
             try:

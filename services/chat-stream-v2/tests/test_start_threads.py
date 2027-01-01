@@ -11,6 +11,9 @@ import uuid
 
 import pytest
 
+from claude_jsonl_norm import normalize_claude_jsonl_record
+from ingest import append_ingested_event
+from inventory import InventoryEmitter
 from main import assemble_server
 from sessions import VerbError
 from submission_events import EventProof, EventWatermark
@@ -19,6 +22,7 @@ from test_thread_brief import OPERATOR
 from test_thread_registry import ENABLED, UNKNOWN
 from test_window_schedule_contract import FakeComms, FakeSpawn, future_time
 from test_work_lane_assignment import agent, env, front_desk, lane, seat  # noqa: F401 - env is a fixture
+from v2_runtime import iso_now
 from window_schedule import WindowSchedule
 
 SWITCH = "thread.start.require.mode"
@@ -629,6 +633,94 @@ async def test_a_prompted_start_keeps_its_choice_through_the_refresh_before_the_
         assert await desk.counted() == [("peer:child", "Routine check")]
 
 
+class Transcript(Proof):
+    """The agent's saved transcript shows the pasted start, and only that proves the start."""
+    def __init__(self, desk):
+        self.desk, self.seq, paste = desk, None, desk.tmux.paste
+
+        async def pasted(name, text, *args, **kwargs):
+            self.text = text
+            return await paste(name, text, *args, **kwargs)
+
+        async def staged(_path, _data):
+            return None
+        desk.tmux.paste, desk.tmux.stage_text = pasted, staged
+
+    async def says(self, role, text, **message):
+        event, = normalize_claude_jsonl_record({
+            "type": role, "sessionId": "native", "uuid": text[-8:], "timestamp": iso_now(),
+            "message": {"role": role, "content": [{"type": "text", "text": text}], **message}},
+            host="peer", session_name="child")
+        return await append_ingested_event(self.desk.store, self.desk.server.broadcast, event, recent_limit=100,
+                                           sessions=self.desk.sessions)
+
+    async def wait(self, stream_id, **_kwargs):
+        if self.seq is None:
+            self.seq = await self.says("user", self.text)
+            self.summary = self.desk.sessions.get(stream_id)["last_text"]
+        return EventProof("proven", stream_id, 0, event_id=self.seq, event_ts="2026-12-24T00:00:00Z")
+
+    lookup = wait
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled", ["at once", "after a restart"])
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("prompt", ["Look. " * 1000, "Look."])
+async def test_the_private_start_of_a_thread_leaves_the_summary(env, prompt, private, settled):
+    """The start is saved before it counts as delivered, so only afterwards it is known to be private."""
+    desk = await Desk.open(env)
+    frames, stream, settle = [], "peer:child", env.store.set_spawn_outcome
+
+    async def broadcast(frame):
+        frames.append(frame)
+    env.monkeypatch.setattr(desk.server, "broadcast", broadcast)
+    desk.sessions.set_inventory_emitter(InventoryEmitter(desk.sessions, broadcast))
+    desk.ctl.hosts, desk.ctl.submission_proof = Peer(desk.tmux), Transcript(desk)
+    proof = desk.ctl.submission_proof
+    start = dict(host="peer", key="start", provider="claude", model="claude-opus-5-5", command="", prompt=prompt,
+                 **({"thread_id": await desk.thread()} if private else {"no_thread_reason": "Routine check"}))
+    if settled == "at once":
+        assert (await desk.spawn(**start))["type"] == "spawn.ok"
+    else:
+        async def stopped(host, name, state, **fields):
+            if state == "delivered":
+                raise asyncio.CancelledError
+            return await settle(host, name, state, **fields)
+        env.monkeypatch.setattr(env.store, "set_spawn_outcome", stopped)
+        with pytest.raises(asyncio.CancelledError):
+            await desk.spawn(**start)
+        env.monkeypatch.setattr(env.store, "set_spawn_outcome", settle)
+        reservation, = await env.store.reservations(include_expired=True)
+        desk.ctl.instance_id = "next-daemon"
+
+        async def nonce(*_args):
+            return True, reservation["nonce"]
+        env.monkeypatch.setattr(desk.ctl, "_tmux_nonce", nonce)
+        await change(env.store, "UPDATE v2_stream_reservations SET expires_at=0")
+        await desk.ctl.reconcile_spawn_intents()
+    assert await desk.kept()
+    # A long start is staged as a file and the chat holds a pointer to it. A short one is there word for word.
+    assert ("pentacle-prompt-stage" in proof.summary) is (len(prompt) > 256) is ("Look." not in proof.summary)
+
+    row = desk.sessions.get(stream)
+    assert ("last_text" in row, "last_kind" in row) == (not private, not private)
+    # An open page already holds the text. The same event comes again with the mark.
+    sent = [(frame["event"]["daemon_seq"], frame["event"]["raw"].get("private_thread_start", False))
+            for frame in frames if frame["type"] == "chat.event"]
+    assert sent == [(proof.seq, False)] + [(proof.seq, True)] * private
+    if private:
+        # The new summary follows at once. Until then the page would repeat the text from the old one.
+        assert frames[-1]["type"] == "session.inventory"
+        assert "last_text" not in next(row for row in frames[-1]["sessions"] if row["stream_id"] == stream)
+    # The next daemon reads the summary from the saved chat.
+    rebuilt, = [row for row in await env.store.list_open_sessions_with_event_summary() if row["stream_id"] == stream]
+    assert ("last_text" in rebuilt) is not private
+
+    await proof.says("assistant", "The map is ready.", stop_reason="end_turn")
+    assert desk.sessions.get(stream)["last_text"] == "The map is ready."
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late", ["shadow", "filing"])
 async def test_a_ledger_that_fails_after_reading_the_switch_asks_nothing(env, late):
@@ -700,3 +792,30 @@ def test_a_guarded_start_binds_its_choice():
                               {"thread_id": UNKNOWN, "home_message_id": "second"})}
     assert len(digests) == 6
     assert json.dumps(guard.logical_action(plain)) == json.dumps(plain)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["rule", "once"])
+@pytest.mark.parametrize("status", ["backlog", "blocked", "completed"])
+async def test_an_accepted_schedule_keeps_running_when_its_item_leaves_work(env, form, status):
+    """Its item and reason were checked when it was added. Only a pause, a cancel or an edit ends it."""
+    from _shared.specs_service import SpecResolutionSnapshot
+
+    desk = await Desk.open(env)
+    await change(env.store, "INSERT OR REPLACE INTO kv(k,v) VALUES ('thread.home.route.mode','on')")
+    reason = dict(no_thread_reason="Daily review")
+    if form == "rule":
+        identity = (await desk.schedules.recurring_create(desk.rule(**reason)))["recurring"]["recurring_id"]
+        await desk.fire_rule(identity)
+    else:
+        identity = (await desk.schedules.schedule_insert(desk.once(**reason)))["schedule"]["schedule_id"]
+    env.monkeypatch.setattr(SpecResolutionSnapshot, "read_spec_status", lambda self, spec_id: status)
+    if form == "rule":
+        stream = await desk.fire_rule(identity)
+    else:
+        stream = (await desk.schedules.schedule_run(desk.call("schedule.run", schedule_id=identity)))["spawn"]["stream_id"]
+    assert (await desk.kept(stream.split(":", 1)[1]))["no_thread_reason"] == "Daily review"
+    # A new start of the desk still needs an item that is being worked on.
+    with pytest.raises(VerbError) as refused:
+        await desk.spawn(key="by-hand", session_name="by-hand", **reason)
+    assert refused.value.code in ("work_item_not_started", "home_work_requires_thread")

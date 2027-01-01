@@ -53,6 +53,19 @@ def test_a_change_that_failed_says_why_and_that_nothing_changed(capsys, error, w
     assert code == 1 and words in shown and shown.endswith("Nothing was changed.\n")
 
 
+def test_service_transition_refuses_the_order_without_retrying(capsys):
+    code, asked = run(WANTED, dict(type="assistant.model.error", error_code="assistant_model_unconfirmed",
+                                   phase="not_started"))
+    shown = capsys.readouterr()
+    assert code == 1 and asked == [{"type": "assistant.model", "choice": WANTED}]
+    assert not shown.out and shown.err == "The service is starting or stopping. Try again later.\n"
+
+
+def test_a_refusal_without_the_phase_still_reports_uncertainty(capsys):
+    code, _ = run(WANTED, dict(type="assistant.model.error", error_code="assistant_model_unconfirmed"))
+    assert code == 1 and "not confirmed" in capsys.readouterr().err
+
+
 def test_an_unconfirmed_start_never_claims_that_nothing_changed(capsys):
     code, _ = run(WANTED, reply(FIRST, change("failed", error="assistant_model_unconfirmed")))
     shown = capsys.readouterr().err

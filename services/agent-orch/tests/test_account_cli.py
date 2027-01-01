@@ -576,3 +576,11 @@ def test_managed_host_usage(monkeypatch, capsys, provider, weekly, short):
     assert read("--max-age-seconds", "29")["source"] == "cadence-file"
     reply.update(enabled=False, accounts=[account])
     assert read("--max-age-seconds", "29")["source"] == "cadence-file"
+
+
+def test_help_names_every_default_deadline(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["account", "--help"])
+    text = "".join(capsys.readouterr().out.split())  # The terminal width decides where a line breaks.
+    assert ("relogin/repin:415;pin-set/pin-statuswith--pin-file:330;probe/revalidate-health/upgrade:210;"
+            "otheractions:30") in text

@@ -266,8 +266,9 @@ def test_shared_goals_fixture_matches_inventory_and_show(cell_name):
                        'pentacle-chat-core/tests/fixtures/work-lanes-inventory.json').read_text())[cell_name]
     sessions = {stream: {**row, "session_generation": "fixture-generation", "pane_status": "pane_alive"}
                 for stream, row in cell["sessions"].items()}
-    assert build_frame([cell["lane"]], sessions, now_iso=cell["now_iso"],
-                       worked_by_spec=cell["worked_by_spec"]) == cell["inventory_frame"]
+    frame = build_frame([cell["lane"]], sessions, now_iso=cell["now_iso"], worked_by_spec=cell["worked_by_spec"])
+    assert frame.pop("question_places") is None  # Added later than this shared cell.
+    assert frame == cell["inventory_frame"]
     assert project_lane(cell["lane"], None, cell["now_iso"], all_members=True,
                         sessions_by_stream=sessions, worked_by_spec=cell["worked_by_spec"]) == cell["show_projection"]
 

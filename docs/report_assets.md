@@ -34,6 +34,7 @@ Required rules:
 - `schema_version` is `1`.
 - Every section has a unique stable `id`, a `title`, a `status`, and a `blocks` array.
 - Every block has a unique stable `id`. Prefer keeping the same id for the same logical paragraph/list/table/callout, and give new content a new id.
+- A report published from a private chat belongs to the person who has that chat and to the chat’s own agents. For everyone else, other agents on the same item and the front desk included, it does not exist: `asset.list` leaves it out, every other request answers `asset_not_found` or `asset_unauthorized`, and `asset.update` and `asset.removed` go to its person alone. A private chat and another agent cannot share an `asset_id` on the same item: the second publish answers `asset_invalid`. Choose another ID.
 - Comments are lightweight, per-revision feedback and do **not** carry across revisions: re-publishing an `asset_id` clears the prior comments (a revision is a fresh document). Within a single revision, if a commented block disappears before you re-publish, Pentacle shows the comment in the unanchored bucket with the saved excerpt.
 - Payloads share the normal asset body cap and must not embed images.
 - Every row has a `revision`: 1 when first published, one more on each publish of the same row, and unchanged by the review status or the read mark. `asset.get`, `asset.list` and the asset update broadcast return it.

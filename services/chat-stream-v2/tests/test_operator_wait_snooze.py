@@ -16,7 +16,7 @@ from notify import Notify
 from store import STREAM_TOKEN_HASH_VERSION
 from test_question_contract_d3 import _FakeSessions, _ask
 from test_voice_answers import _Harness as VoiceHarness
-from work_lanes_projection import project_lane
+from work_lanes_projection import project_lane, questions_for
 
 LEAD = "fixture:v2-lead"
 FD = "fixture:v2-desk"
@@ -261,15 +261,15 @@ async def test_wire_lists_replay_and_needs_you_counts(tmp_path, monkeypatch):
         assert broadcast.await_args.args[0]["notification"]["question"]["snoozed_until"] is None
         clock[0] += timedelta(seconds=1)
         await ask(notify, "q-second")
-        assert await notify.open_questions_by_spec() == {SPEC: {"count": 2, "first_question_id": "q-one"}}
+        assert questions_for(await notify.open_questions_by_spec(), None) == {SPEC: {"count": 2, "first_question_id": "q-one"}}
         assert (await snooze(notify))["type"] == "prompt.snooze.ok"
         assert (await ask(notify))["question"]["snoozed_until"] == FUTURE
         duplicate = ask_request("q-duplicate")
         duplicate["envelope"]["dedup_key"] = original["question"]["dedup_key"]
         assert (await notify.prompt(duplicate))["error_code"] == "prompt_invalid"
-        assert await notify.open_questions_by_spec() == {SPEC: {"count": 1, "first_question_id": "q-second"}}
+        assert questions_for(await notify.open_questions_by_spec(), None) == {SPEC: {"count": 1, "first_question_id": "q-second"}}
         assert (await snooze(notify, "q-second"))["type"] == "prompt.snooze.ok"
-        grouped = await notify.open_questions_by_spec()
+        grouped = questions_for(await notify.open_questions_by_spec(), None)
         assert grouped == {SPEC: {"count": 0, "first_question_id": None}}
         lane = {"lane_id": "wl-1", "work_state": "paused", "version": 1, "_work_index_available": True,
                 "_members": [{"spec_id": SPEC, "status": "blocked", "observation": {"quality": "fresh"}}]}
@@ -277,7 +277,7 @@ async def test_wire_lists_replay_and_needs_you_counts(tmp_path, monkeypatch):
                                  sessions_by_stream={}, questions_by_spec=grouped)
         assert projected["activity"] == "blocked"
         assert projected["visibility_counts"]["needs_answer"] == 0
-        assert projected["members"][0]["open_questions"] == grouped[SPEC]
+        assert projected["members"][0]["open_questions"] == {"count": 0, "first_question_id": None}
 
         listed = await notify.prompt({"type": "prompt.list", "open": True})
         assert {q["question_id"]: q["snoozed_until"] for q in listed["questions"]} == {

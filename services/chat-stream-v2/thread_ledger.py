@@ -941,7 +941,7 @@ class ThreadLedger:
         """A thread that the desk opens, or opens again, gets its lead and lane in the same transaction."""
         lead, again = args.get("lead"), "thread_id" in args
         if lead is None:
-            if args.get("home_lane") is not None or thread_home_route.one_way(conn):
+            if args.get("home_lane") is not None or again and "home_lane" in args or thread_home_route.one_way(conn):
                 asked = shlex.quote(str(args.get("ruling_message_id") or "MESSAGE_ID"))
                 raise ValueError("thread_reopen_lead_required: nobody would work there. Start an agent with agent-orch "
                                  f"spawn --thread {args['thread_id']} --home-message-id={asked} and its role and "
@@ -952,9 +952,9 @@ class ThreadLedger:
                                  "with its lead, or open it with --lead and --home-lane")
             return opened
         identity, filed = opened["thread_id"], organization.filing(conn, opened["thread_id"])
-        # A thread that comes back stays in its lane unless the desk names another one.
-        lane = filed["home_lane"] if again and args.get("home_lane") is None else None
-        declined = not again and "home_lane" in args and args["home_lane"] is None
+        # A thread that comes back stays in its lane unless the desk names another one or none.
+        lane = filed["home_lane"] if again and "home_lane" not in args else None
+        declined = "home_lane" in args and args["home_lane"] is None
         if not lane and not declined:
             lane = organization.opening_lane(conn, self.composite_stream, args.get("home_lane"))
         bound = thread_registry.request(conn, self.composite_stream, "thread.lead.set", dict(thread_id=identity, stream=lead),
@@ -1487,7 +1487,7 @@ class ThreadLedger:
         if protocol == thread_record.PROTOCOL:
             thread_record.advertise(conn, self, item, auth)
             if item.get("pending_protocol"):
-                thread_replace.advertise(conn, item)
+                thread_replace.advertise(conn, item, _actor_role(conn, self.composite, self.server, auth)[1])
 
     async def read_brief_facts(self, target, auth, now):
         from thread_brief import read_sections

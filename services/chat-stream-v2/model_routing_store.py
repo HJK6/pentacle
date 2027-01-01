@@ -1,11 +1,67 @@
 """Single-daemon model settings, exact grants and launch evidence."""
 from __future__ import annotations
 
+import asyncio
+from collections import deque
+from contextvars import Context
+from copy import deepcopy
 import hashlib
 import json
 import time
 
+from commit_wake import pending_replies
 from sessions import VerbError
+
+
+class Comparisons:
+    """Best-effort samples. Only the existing store writer touches SQLite."""
+    limit = 32
+    lifetime = 1.0
+
+    def __init__(self, store):
+        self.store = store
+        self.queue = deque()
+        self.worker = None
+        self.dropped = 0
+
+    def offer(self, receipt):
+        if len(self.queue) >= self.limit:
+            self.dropped += 1
+            return
+        self.queue.append((time.monotonic() + self.lifetime, pending_replies.get(), deepcopy(receipt)))
+        if self.worker is None or self.worker.done():
+            # Do not retain the request's authority or cancellation context.
+            self.worker = asyncio.create_task(self._drain(), context=Context())
+
+    async def _drain(self):
+        from account_store import transaction
+        while self.queue:
+            deadline, replies, receipt = self.queue.popleft()
+            if replies:
+                _, pending = await asyncio.wait(replies, timeout=max(0, deadline - time.monotonic()))
+                if pending:
+                    self.dropped += 1
+                    continue
+
+            def write(conn):
+                if time.monotonic() >= deadline or self.store.model_routing.comparisons is not self:
+                    return False
+                with transaction(conn):
+                    active = current(conn)
+                    if active["mode"] != "compare" or active["revision"] != receipt["revision"]:
+                        return False
+                    # A comparison must never establish a real launch binding.
+                    record(conn, receipt)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                return True
+
+            try:
+                if time.monotonic() < deadline and await self.store._submit_spec_commit(write):
+                    continue
+            except Exception:
+                pass
+            self.dropped += 1
 
 
 def install(conn):
@@ -117,6 +173,13 @@ def for_session(conn, stream_id, generation):
 def update(conn, receipt):
     conn.execute("UPDATE routing_decisions SET receipt=? WHERE decision_id=?",
                  (canonical(receipt), receipt["decision_id"]))
+
+
+def selection_only(receipt):
+    """A comparison describes a choice, including when later delivery fails."""
+    if receipt.get("outcome") == "comparison":
+        receipt["delivery_outcome"] = "outcome not recorded"
+    return receipt
 
 
 def review_outcome(conn, decision):

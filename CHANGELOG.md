@@ -19,6 +19,37 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+### Chats and threads
+
+- The private start of a thread’s new agent no longer appears as the latest message in lists and chats, also when the agent runs on Codex or the start is short. Starts from before the update disappear too.
+- When your assistant keeps a thread open until a date, it is no longer asked about it again every six hours. A decision an agent took from its own answer no longer counts as unfinished once later progress is saved.
+- When your assistant reopens a thread with `--home-lane null`, the thread comes back without a lane, as a new thread does. The help names this choice.
+- In a private thread whose agent is gone, recovering a waiting message no longer starts a new agent. It is refused like any other new start there, and the thread stays readable.
+- If a provider refuses the agent for a new discussion before its thread exists, or that agent is closed, your message goes back to your assistant, which answers you. Before, it could wait without an end.
+- If the agent for a new idea starts but your message does not reach it, your assistant can now answer you itself. Before, you got its acknowledgment and then nothing more.
+- When you delete a thread and answer one of its questions while the Delete still waits, the thread is deleted as you asked. Before, your answer stopped the Delete. A new question or message still stops it.
+- On iPhone, a build that limits its own reading of older messages loads them without the service’s limit of six pages a minute. Older builds keep the limit.
+- Each open question’s lane and goal come with the lane list, so clients place a question without reading every lane.
+- With more than one person on an installation, a question from a private chat marks its lane and item only for the person who has that chat. Before, everyone saw the mark and the question’s ID. Agents no longer see marks for questions asked inside a thread.
+- A question from a private chat now reaches the person who has that chat, and nobody else. Before, with more than one sign-in on an installation, its text could also go to another signed-in person, or its own person got no notice. It depended on who had connected first.
+- A report from a private chat is now for the person who has that chat and for the chat’s own agent. Before, everyone heard its title, and another signed-in person or an agent on the same item could open, change or delete it.
+- A schedule or a repeating rule made in a private chat is now for the person who has that chat and for the chat’s own agent. Before, every signed-in person could read, change, run or delete it.
+- An outside agent and a sign-in limited to one chat now receive only what they may see. Before, they could also get messages and notices from other chats, or keep an ordinary agent from getting its own. It depended on who had connected first.
+- On Web, the row above the message box always shows how a change of a thread’s agent stands, also after a lost connection. If the answer is lost, **Try again** repeats exactly the same request with its prompt. If the change is refused, the reason stands there and your prompt is back in the picker.
+- On Web, your reading place in a thread stays when its agent changes, also when fewer messages load at first.
+- On Web, the page loads faster after the service restarts: it reads again only the lane on screen. Other lanes are read when you open them.
+
+### Setup and work
+
+- If the service refuses a model change for your assistant during startup or shutdown, the command asks you to try again later. A request that reaches the service after startup runs normally. The command checks for an unfinished change before confirming that your assistant already uses the model you chose.
+- Model comparisons now show how many samples were dropped since startup and make clear that they track model choices, not delivery. A client can recognize its own thread agent change after a lost reply by reading `replacement.request_id` with the same operator login.
+- A scheduled job of your assistant keeps running when its work item is parked or finished. Before, it failed at its next run. Pause or remove the job to end it. While the item’s lane is parked or closed, the job waits, as before.
+- The help for `agent-orch account --timeout` shows the real waiting times. A new sign-in waits up to 415 seconds, so you no longer cut it short by trusting the help.
+- The help for `agent-orch spawn --resume` names Cursor too. Reopening a closed Cursor agent already worked.
+- The settings check lists the settings for videos and for keeping old chats by name, each as set or not set.
+- A subscription to failures is refused, because it never delivered anything. A failure still goes to the agent that gave the work and to the owner of its lane. Rows saved earlier show as inactive and can be removed.
+- When a lane setting that must stay immediate is refused, the message names the right event: a request that blocks, a report of a failure or the news that a lane is blocked.
+
 ## 2027-01-01
 
 ### Chats and threads

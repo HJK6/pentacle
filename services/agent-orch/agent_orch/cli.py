@@ -2235,7 +2235,7 @@ def thread_ledger(args):
             return 2
     if args.ledger_action == "thread.replace.v1":
         payload["target"] = {name: getattr(args, name) for name in REPLACEMENT if getattr(args, name)}
-    if args.ledger_action == "thread.open" and payload.get("home_lane") == "null":
+    if args.ledger_action in {"thread.open", "thread.reopen"} and payload.get("home_lane") == "null":
         payload["home_lane"] = None
     if args.ledger_action == "thread.file":
         payload["home_lane"] = args.home_lane  # Explicit null distinguishes a clear from omission.
@@ -6908,9 +6908,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         metavar="SESSION_ID",
         help=(
-            "Reopen a closed Codex seat or a dead/closed Claude seat by native session UUID, "
+            "Reopen a closed Codex or Cursor seat or a dead/closed Claude seat by native session UUID, "
             "continuing its transcript on the original stream. Codex requires the retained "
-            "account binding. Use --top-level from a parent seat. Incompatible with --handoff/--parent."
+            "account binding. Cursor runs only on the machine that runs Pentacle. Use --top-level from a parent seat. Incompatible with --handoff/--parent."
         ),
     )
     spawn_parser.add_argument(

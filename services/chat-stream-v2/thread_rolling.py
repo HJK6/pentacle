@@ -449,7 +449,7 @@ def place(conn, ledger, args, desk, report, finished):
         task = thread_staffing.open_task(conn, identity)
         if task and thread_staffing.DONE in thread_staffing._causes(task):
             _, key = thread_discussion.clock(conn, ledger, identity, actor)
-            thread_discussion.decision(conn, identity, key, intent["reason"])
+            thread_discussion.decision(conn, identity, key, intent["reason"], dated="next_check" in args)
             if row["feedback"] or row["question_needed"]:
                 return result
         conn.execute("UPDATE v2_thread_review_jobs SET feedback=NULL WHERE thread_id=?", (identity,))
