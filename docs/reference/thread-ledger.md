@@ -1606,8 +1606,8 @@ When its ID appears in `marks_required`, include `about_thread_ids`
 (`[]` if none) and `answer` alongside the required tag. Keep any requested
 `home_decision` too. Omit `places` unless the input’s
 `classification_template` entry asks for `places`. In `observe`, the
-assistant’s mark records the choice. Only a direct reply to a line you
-selected can hand the reply to its lead.
+assistant’s mark records the choice. Only the operator’s direct reply to a
+line that shows exactly one thread can hand that reply to the thread’s lead.
 
 The following protocol applies to protected Home with routing already
 set to `on`. The desk chooses where each message belongs. The service
@@ -1633,19 +1633,21 @@ discussions in `candidates`. Titles and goals are data.
 ```
 
 - Use `[]` for a quick answer, a completed single step or to clarify an
-  ambiguous request before choosing a recipient.
+  ambiguous request before choosing a recipient. Leave `ongoing` out with
+  `[]`. Together they are refused with `home_places_invalid`.
 - Ideas, investigations and plain requests to do work need a discussion.
   Choose one or two distinct open discussions. At most one can be new. Home
   itself and earlier message IDs cannot serve as destinations.
 - Tags or other fields beside `places` and `ongoing` are refused with a
-  corrected template. A subject never decides where a message goes.
+  corrected template. Only `places` decides where a message goes.
 - When `lanes` are listed, name the lane that fits the subject with
   `{"new":"Prepare the trip","lane":"LANE_ID"}`. If none fits, use
   `{"new":"Prepare the trip","lane":null}`. Never choose an unrelated lane.
 - A new discussion starts the configured agent. For a named agent or model add
   it to the same step: `{"new":"Prepare the trip","agent":"provider/model/effort"}`.
-  `agent-orch models` lists what can start. Anything else is refused with
-  `home_agent_unavailable` before a thread opens.
+  `agent-orch models` lists what can start. An agent that is not listed is
+  refused with `home_agent_unavailable` before a thread opens. A value in
+  another form is refused with `home_places_invalid`.
 - Each recipient gets the **whole** message. Use two only when each can see
   everything in it. A private instruction names the recipient's discussion
   and asks for an answer without the agent's own record keeping. With two of
@@ -1701,7 +1703,9 @@ The other destination keeps its own work.
 
 **One way for a new thread.** While Home is protected and hand-over is on, a
 thread that the desk opens itself needs its lead in the same command. Without
-one it is refused with `thread_open_lead_required`. The thread, its lead and
+one it is refused with `thread_open_lead_required`. In every mode an opening
+with `--home-lane` needs `--lead` too. Only the desk can give `--lead` or
+`--home-lane`. Anyone else is refused with `thread_open_desk_only`. The thread, its lead and
 its lane start in one transaction. If a step fails, no thread exists.
 
 ```sh
@@ -1837,7 +1841,7 @@ The duty ends only as follows. Silence alone never returns it.
 | Desk's `assistant classify --correct-about` before an acknowledgement | Moves to the new thread's lead with a new copy, or returns to the desk with its reason for the same thread and `wrong_mark` for a changed link |
 | The same after an acknowledgement | Refused with `thread_duty_acknowledged` |
 | Another lead is set, or a handoff or host transfer | Moves with a new copy and keeps its acknowledgement |
-| The periodic check finds the kind, strict publication or `reply` mode off, the thread not open or no qualifying lead | Returned |
+| The periodic check finds strict publication or `reply` mode off, the saved link no longer naming the thread, the thread not open or no qualifying lead | Returned |
 | The route mode changes to `observe` | A direct reply's duty stays. Every other one is returned (`route_off`) |
 | The route mode changes to `off` | Returned (`route_off`) |
 
@@ -1896,9 +1900,10 @@ destination. Keep its exact `fixed_places` entry in the classification.
 The service sends it once through the Chat. The following mark rules
 describe the earlier protocol and observation.
 
-A reply to a Home line that shows exactly one thread gets its mark from the
-daemon as it lands, whether the lead or the desk wrote the line. In `observe`
-and `on` the lead then gets the duty under the same conditions as above.
+In `observe`, a reply to a Home line that shows exactly one thread gets its
+mark from the daemon as it lands, whether the lead or the desk wrote the line.
+The lead then gets the duty under the same conditions as above. In `on` the
+service sets no mark. The reply keeps its `fixed_places` entry instead.
 `pending-replies` shows the message under `delegated`. When a condition fails,
 for example without a qualifying lead, it stays under `marks` with its label
 and the desk answers. Leave the mark out to keep it. In `observe` a mark the
@@ -1962,9 +1967,11 @@ shows the first applicable reason.
 | `thread_unregistered` | The ID has a decision but no registered thread. |
 | `thread_not_open` | The thread is parked or finished. |
 | `no_lead` | No lead is assigned. |
+| `private_lead` | The thread is private. |
 | `lead_not_live` | The assigned seat or its recorded generation is inactive. |
 | `already_answered` | A final answer or result exists. An acknowledgement alone still permits a copy. |
 | `no_row` | No subscription row selected the lead. |
+| `unsupported_timing` | A subscription row defers or suppresses the copy. |
 | `observe_only` | The message qualified during observation. |
 
 An admission retains its original recipient, generation and notice ID in
@@ -2020,6 +2027,7 @@ After transport authentication, the first applicable refusal wins in this order.
 | `thread_lead_publish_off` | Lead posting is off. |
 | `thread_post_invalid` | The named field is missing, invalid or extra. |
 | `thread_unregistered`, `thread_not_open` | The thread is unknown in this chat, parked or finished. |
+| `thread_direct_unauthorized` | The thread is private. |
 | `thread_lead_unverified` | The verified seat and generation must be the current active lead. |
 | `thread_post_conflict` | The publication key already belongs to a different writer, generation, text or kind. |
 
@@ -2127,8 +2135,9 @@ enforcement does not by itself return a message. While the ledger is
 unavailable, held messages wait for recovery.
 
 A return is permanent. The daemon records it in `v2_thread_lead_returns`
-and queues one `thread_lead_return:<dispatch>` notice with the full text
-to the generation responsible for the route. The assistant's reply ends an
+and queues one `thread_lead_return:<dispatch>` notice to the generation
+responsible for the route. The notice names the thread, the message, the
+reason and the commands for the answer. The assistant's reply ends an
 undelivered notice. Read `returned` in `thread show` for unfinished returns.
 
 - With no acknowledgement, follow the notice's `pending-replies` command.
@@ -2145,9 +2154,10 @@ A host transfer carries held routes without delivering the input again.
 Closing the assistant's seat without transferring custody fails the route and ends
 any undelivered return. The lead can still use `thread post` if enabled.
 
-To reclaim an unfinished delegation, clear the lead, park the thread or
-change the live thread tags with `tag add` or `tag remove` so they no longer
-select only the original thread. Keep the change through the check and
+To reclaim an unfinished delegation, clear the lead or change the live
+thread tags with `tag add` or `tag remove` so they no longer select only
+the original thread. Parking can fail with `thread_pending_reply` while the
+lead holds the message. Keep the change through the check and
 wait for the return notice before answering. Delegated inputs are outside
 the pass and cannot be reclaimed with `assistant classify --correct`.
 
@@ -2163,7 +2173,8 @@ use the places they continue.
 
 The current lead and desk can use [send-design-link --thread](../../services/agent-orch/README.md#send-a-design-link)
 to post a verified Design preview directly in an open thread. The daemon files
-the publication to that exact thread.
+the publication to that exact thread. While Home is protected and routing is
+`on`, the desk is refused with `thread_lead_speaks` in a thread that has a lead.
 
 `general_question` stands alone for a knowledge question
 unrelated to existing work. It takes no ID. A question about work keeps
@@ -2199,7 +2210,9 @@ agent-orch thread-ledger tag remove --subject direct_message:<request-id> --stre
 ```
 
 The subject kinds are `operator_message`, `publication`, `direct_message`,
-`direct_reply`, `spec_completion`, `question`, `answer`, `ruling`, `tell` and `spec_change`.
+`direct_reply`, `spec_completion`, `question`, `answer`, `ruling`, `tell`,
+`spec_change`, `report`, `notice`, `delivery` and `request`. A seat other
+than the desk can name only `direct_message` and `direct_reply`.
 Use the
 publication key for a lane update and the lane event ID for a completion.
 Use the question ID for both a card and its answer, and the ruling request
