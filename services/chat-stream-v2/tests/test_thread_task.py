@@ -640,6 +640,35 @@ async def test_open_decision_returns_for_review_six_hours_after_the_answer(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dated", ["before", "after", "past", "new_words"])
+async def test_an_open_decision_holds_until_the_day_the_desk_named(tmp_path, monkeypatch, dated):
+    async with live(tmp_path, preview=False) as h:
+        said = tags.instant((await decide(h))["happened_at"])
+        now = said + QUIET
+        check = now + (timedelta(hours=1) if dated == "past" else timedelta(days=3))
+        if dated != "after":
+            await reviewed(h, h.desk, next_check=tags.timestamp(check))
+        assert await look(h, monkeypatch, now) == ["done"]  # A date alone judges nothing.
+        with monkeypatch.context() as clock:
+            stamp = tags.timestamp
+            clock.setattr(tags, "timestamp", lambda value=None: stamp(value or now))
+            await reviewed(h, h.desk, review={"kind": "open", "reason": "The operator brings the result on that day."})
+        if dated == "after":
+            await reviewed(h, h.desk, next_check=tags.timestamp(check))
+        six = now + timedelta(hours=6)
+        if dated == "past":
+            assert await look(h, monkeypatch, six) == ["done"]
+            return
+        assert not await look(h, monkeypatch, six)
+        if dated == "new_words":
+            said = tags.instant((await decide(h, key="new"))["happened_at"])
+            assert await look(h, monkeypatch, max(said + QUIET, six + QUIET)) == ["done"]
+            return
+        assert not await look(h, monkeypatch, check - timedelta(seconds=1))
+        assert await look(h, monkeypatch, check) == ["done"]
+
+
+@pytest.mark.asyncio
 async def test_operator_keep_open_still_prevents_review_after_six_hours(tmp_path, monkeypatch):
     from test_thread_rolling import suggest, send, state, tap
 

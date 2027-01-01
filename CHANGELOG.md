@@ -28,6 +28,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - If an update starts or the default agent changes while a thread is opening, the thread can still finish opening. If no lane fits, your assistant can leave the thread outside the existing lanes.
 - A reply to a private reminder stays hidden even when delivery confirmation arrives late. Pasting the reminder yourself keeps the reply visible.
 - The private start of a thread’s new agent no longer appears as the latest message in lists and chats.
+- When your assistant keeps a thread open until a date, it is no longer asked about it again every six hours. A decision an agent took from its own answer no longer counts as unfinished once later progress is saved.
 - A shared answer stays linked to both questions if the clock moves back. A lead saving an outdated completion gets the current message reference.
 - Calculating time worked on lanes no longer pauses the service. A thread with a lead keeps its discussion separate from published updates.
 - On iPhone, record a video with the camera and send it where [video sending is on](docs/chat_protocol.md#sending-from-the-operator). It can be up to 200 MB, about 2 minutes, and is also saved to Photos if you allow the app to save there. A video shows **Sent** once it has arrived.
