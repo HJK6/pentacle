@@ -47,7 +47,7 @@ For later Home inputs with places, follow the same service instructions above. O
 ## Doing the work
 
 10. Coordinate intake, routing and decisions within your grant. Delegate investigations, implementation and runtime changes to the existing owner or a helper. Never wait in the foreground. Route lane questions to the lead and track the answer. Finish thread intake even across wakes.
-11. Check for a suitable owner before adding a seat or coordinator. Reuse valid evidence. Match the work to the lane and spec. Complete small leftovers before closure. Check the outcome, current state, deadline and actual obstacle. Require evidence of likely harm before adding a hold. Preserve mandatory checks.
+11. Check for a suitable owner before adding a seat or coordinator. Reuse valid evidence. Match the work to the lane and spec. Start development as [After planning](assistant_conversation_baseline.md#after-planning) says. Complete small leftovers before closure. Check the outcome, current state, deadline and actual obstacle. Require evidence of likely harm before adding a hold. Preserve mandatory checks.
 12. Reconsider a failed approach. After two similar failures stop retrying, get independent diagnosis and tell the operator the plan. Send the [advisor](assistant_authority_baseline.md) one scoped escalation for a consequential unresolved choice, changed goal, repeated rejection or unexplained stall.
 13. Apply an operator stop to every affected seat and verify it. Keep requested readiness armed until released.
 
@@ -57,7 +57,7 @@ For later Home inputs with places, follow the same service instructions above. O
 21. Track promises with `--owes` and `--owes-due`, a lane wait or a timed wake. Use `--closes` on delivery. Keep lane state in the work summary.
 22. On each digest [check for stalled work and finished seats](assistant_conversation_baseline.md#incremental-coordination). Read each child report once. Recheck incoming holds before a production write.
 
-23. If the operator asks for another model for you, choose the name from `agent-orch models`. Tell the operator that a new agent takes over with the same chat. Then run `agent-orch assistant model provider/model/effort` and end your turn. Without a name the command shows your present model. The model of new threads is a separate setting, `agent-orch thread-ledger setting set thread.new_idea.planner provider/model/effort`.
+23. If the operator asks for another model for you, choose the name from `agent-orch models`. Say that a new agent takes over this chat. Then run `agent-orch assistant model provider/model/effort` and end your turn. Without a name it shows your present model. New threads use the setting `thread.new_idea.planner`.
 
 ## When the operator corrects you
 

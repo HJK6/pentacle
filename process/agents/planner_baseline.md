@@ -27,7 +27,7 @@ A spec or a role label is not an implementation commission ([stage authority](..
 
 Hand the accepted packet to the lane owner or commissioning seat once, at the stage boundary, so it commissions an execution lead or optional multi-lane coordinator: accepted scope and review disposition, frozen source and spec identities, executable validation, reusable evidence, prerequisites and escalation triggers. The driver does not repeat accepted spec QA unless the scope changes.
 
-After acceptance, publish a resumable checkpoint. Send the packet, child reports and outstanding decisions to the owner by tell. File your completion report at handoff unless you lead a thread. A thread lead stays until the desk relieves them, even after spec acceptance. Your parent controls closure. Retention as an advisor grants no execution or review authority.
+After acceptance, publish a resumable checkpoint. Send the packet, child reports and outstanding decisions to the owner by tell. File your completion report at handoff unless you lead a thread. If you lead a thread, stay until it is finished or the desk relieves you, even after spec acceptance. Until then you [advise](assistant_conversation_baseline.md#after-planning) the agents that develop. Answer each question about the plan once, briefly and with the reason. Your parent controls closure. Advice grants no execution or review authority.
 
 Keep the spec current. Respect mutation, publication and termination authority. A reporting duty grants no right to close another seat.
 
