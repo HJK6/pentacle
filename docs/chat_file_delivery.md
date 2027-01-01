@@ -2,7 +2,8 @@
 
 You can send files to your assistant or an agent in a direct chat, and agents
 can send files to you. A message carries at most 5 attachments, each up to
-25 MiB. The sections below are for developers. They describe the wire contract
+25 MiB. On iPhone the files in one message must also total 20 MiB or less.
+The sections below are for developers. They describe the wire contract
 and record how each stage (M1 to M4) was built and checked.
 
 ## Wire and limits
