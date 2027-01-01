@@ -337,9 +337,10 @@ See [network access](REMOTE_AUTH.md) for trust boundaries.
    the lane and goal of each item with an open question, so a client need not
    read lanes to find it; `null` means not known yet.
    Places, each member’s `open_questions`, a lane’s `waiting_on_you` and its
-   counts cover only the questions this reader may open: a private chat’s
-   for its own person, a thread’s for signed-in people, any other for every
-   lane reader.
+   counts never cover a question this reader may not open: a private chat’s
+   is for its own person, a thread’s for signed-in people, any other for every
+   lane reader. The front desk may open a thread’s question but gets no mark
+   for it.
    Read-only RPC example: send
    `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
    read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the
