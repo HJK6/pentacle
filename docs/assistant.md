@@ -9,7 +9,7 @@ that runs a thread, a **planner** is the agent that takes up a new idea and a
 **seat** is one running agent. **Home** is your main chat. You need the words
 composite, backend and generation only to compare values when a setup check fails.
 
-- **Already chatting with your assistant?** [Check automatic threads](#supplying-assistant-guidelines).
+- **Already chatting with your assistant?** [Check automatic threads](#3-check-automatic-threads).
 - **First installation?** Complete [Quick start](../README.md#quick-start) through step 1, then [connect the assistant](#bootstrap-your-own-assistant).
 - **Prefer to choose an agent yourself?** [Start a thread manually](thread-ledger.md#start-one-yourself). You can skip assistant setup.
 
@@ -53,6 +53,11 @@ send follow-up work and ask you questions without waiting for a ruling.
 Spending approvals and other limits still apply. Losing an advisor keeps
 existing safeguards in place.
 
+To see whether you have an advisor, run `agent-orch assistant authority`.
+Turning the advisor off starts held work and delivers held messages at once.
+First ask your assistant what is still waiting. Then ask it to run
+`agent-orch assistant authority --disable`.
+
 ### 2. Check your installation
 
 Open a separate operator shell with the installed `agent-orch` on your path.
@@ -77,7 +82,14 @@ Save your other current settings so you can restore them.
 
 ### 3. Check automatic threads
 
-The four settings below default to `on`, `on`, `reply` and `on`, in order.
+These settings have the following defaults.
+
+- `thread.first_reply_enforcement`: `on`
+- `thread.delivery.lead.mode`: `on`
+- `thread.lead.publish.mode`: `reply`
+- `thread.home.route.mode`, automatic handover: `on`
+- `assistant.home.protection`: `off` until Home is enrolled
+
 Saved choices take precedence. An unreadable value counts as `off`.
 
 Automatic handover is on by default for new installations.
@@ -127,9 +139,11 @@ Enrollment respects saved settings. If it refuses a saved choice,
 review the settings before trying again.
 
 Check the [planner choice](reference/thread-ledger.md#start-a-new-idea-with-a-planner)
-for threads that your assistant or the service opens. Setup leaves this
-setting alone. Upgrades keep saved choices, including the assistant’s model
-if setup saved it in 3.1.0.
+for threads that your assistant or the service opens. It is separate from
+your assistant’s own model. Setup leaves this setting alone. Upgrades keep
+saved choices. If you set up your assistant with 3.1.0, setup saved your
+assistant’s model for these threads. It stays until you choose another
+with the commands below.
 
 **New thread** doesn’t use this choice. On Web, pick the provider and model
 yourself. The phone preselects its own default. You can change it before you
@@ -144,6 +158,10 @@ Check that the provider is signed in.
 ```sh
 agent-orch thread-ledger setting get thread.new_idea.planner
 ```
+
+Without a saved choice, this command shows the general default. It can show
+Claude even when your assistant runs on Codex. Threads your assistant opens
+from Home still use your assistant’s provider. To be sure, save your choice.
 
 To change the planner, run the command for your provider.
 It saves your choice for future automatic threads.
@@ -344,7 +362,7 @@ python3 services/chat-stream-v2/main.py \
   --spawn-cwd "$PRIVATE_WORKSPACE"
 ```
 
-4. In another shell, activate the same environment and set the same paths and memory configuration as in step 1. Invoke the actual [bootstrap tool](../tools/bootstrap_assistant.py). All authority-bearing inputs are explicit; it never selects an inherited endpoint or invents an operator CLI flag. It uses the daemon's operator nonce challenge/proof, requests a top-level protected role, and inspects the ready backend's actual stream, generation and effective tuple. Optional `--account` selects an alias and verifies its actual binding, retained in the intent and receipt. It refuses a folder or service that already has an assistant and changes nothing there. `--dry-run` validates inputs and prints a plan with no network, spawn or file mutation; remove that flag to provision. The tool preserves the instructions and writes `assistant.env`, `assistant-config.json`, `assistant-receipt.json`, `assistant-client.cjs` and a durable `assistant-bootstrap-intent.json` with mode 0600. The intent records the exact request/backend before spawn so an ambiguous failure cannot create a second owner. If setup stops, follow its message and run the same command again. A try that was not ready in time is ended first. After a lost connection the command goes on with the request it saved.
+4. In another shell, activate the same environment and set the same paths and memory configuration as in step 1. Invoke the actual [bootstrap tool](../tools/bootstrap_assistant.py). All authority-bearing inputs are explicit; it never selects an inherited endpoint or invents an operator CLI flag. It uses the daemon's operator nonce challenge/proof, requests a top-level protected role, and inspects the ready backend's actual stream, generation and effective tuple. Optional `--account` selects an alias and verifies its actual binding, retained in the intent and receipt. It refuses a folder or service that already has an assistant and changes nothing there. `--dry-run` validates inputs and prints a plan with no network, spawn or file mutation; remove that flag to provision. The tool preserves the instructions and writes `assistant.env`, `assistant-config.json`, `assistant-receipt.json`, `assistant-client.cjs` and a durable `assistant-bootstrap-intent.json` with mode 0600. The intent records the exact request/backend before spawn so an ambiguous failure cannot create a second owner. If setup stops, follow its message and run the same command again. Setup waits 90 seconds for the new agent. On a slow computer add `--timeout 180`. A try that was not ready in time is ended first. After a lost connection the command goes on with the request it saved.
 
    With Claude, answer its two questions first, as in step 1.
 
