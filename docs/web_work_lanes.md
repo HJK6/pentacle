@@ -17,7 +17,7 @@ area of work. Open a goal to see the individual tasks and their owners.
 
 An item can be **In progress** with **No agent assigned**. Its goal still
 counts as started, even when the item is waiting for review. **Working now**
-means an agent is active.
+means an agent is active. An item lists the agents working right now first.
 
 When there’s an estimate, Atlas shows the middle value rounded to hours.
 **~3h left** means about three hours of work. The finish time depends on
@@ -126,6 +126,11 @@ In 3.1, the process guide’s check `validate_memory_v2.py` rejects the `lane_id
 in a goal and reports errors for its work items. Keep the `lane_id`. The service
 needs it to create the lane.
 Use the same lane for later work in that area.
+
+A lane name or project name can have up to 20 characters, a goal name up
+to 32. A longer new name is refused, for example with “Please choose a
+shorter lane name (20 characters or fewer).” Names you already have stay
+until you change them.
 
 A new lane can stay paused at first because no agent leads its work yet. You can
 already open it and its goal in Atlas. To get it going, ask your assistant to

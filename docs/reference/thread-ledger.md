@@ -20,10 +20,13 @@ original records and show up to 160 characters of their opening words.
 To create a named entry without starting a Chat, use the operator CLI.
 With automatic handover on, the front desk must
 [open it in one command](#hand-a-home-message-to-its-threads-lead) with its
-lead and, if lanes are open, its lane.
+lead and, if lanes are open, its lane or `--home-lane null` when none fits.
+An opening without a lead is then refused with `thread_open_lead_required`.
+The first command is for handover off, the second for handover on.
 
 ```sh
 agent-orch thread-ledger thread open --title "Review reminders" --request-id reminders-1 --json
+agent-orch thread-ledger thread open --title "Review reminders" --lead HOST:AGENT --home-lane LANE_ID --request-id reminders-1 --json
 ```
 
 The daemon returns a stable `thread_id` under the ledger parent.
@@ -3560,11 +3563,15 @@ Setting the same value never replaces a saved choice.
 | `thread.append.v2.enabled` | `on` |
 | `thread.filing.enabled` | `on` |
 | `thread.delivery.request.enabled` | `on` |
+| `thread.delivery.subscriptions.enabled` | `on` |
+| `thread.delivery.parent_report.enabled` | `on` |
+| `thread.delivery.subscriber_timing.enabled` | `on` |
+| `thread.evolution.writes` | `off` |
 
 A choice saved by an earlier release is ignored. It stays in the settings
 store, so that release reads it again after a rollback. While the ledger is
 unavailable and no kinds are saved, routing uses the built-in list without
-`thread`. The four [routing defaults](../assistant.md#supplying-assistant-guidelines)
+`thread`. The four [routing defaults](../assistant.md#3-check-automatic-threads)
 apply on installation and update. Each stored choice overrides its default.
 Invalid stored values for these four settings count as `off`.
 

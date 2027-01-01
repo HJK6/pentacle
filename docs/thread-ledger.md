@@ -16,13 +16,14 @@ message in the main chat.
 
 A new thread opens together with its lead agent. If you have open
 [lanes](web_work_lanes.md), your assistant also picks the one that fits.
+If none fits, the thread stays outside your lanes.
 To choose the agent or model, name an available one in your message.
 
 The lead answers and posts its progress in the thread. Your assistant adds
 no notes of its own there and doesn’t repeat the progress in the main chat.
 It steps in if the lead stops. Lane updates still appear in the thread.
 
-For a new discussion, check that the [configured planner](assistant.md#supplying-assistant-guidelines)
+For a new discussion, check that the [configured planner](assistant.md#3-check-automatic-threads)
 is available.
 
 1. Ask the assistant, “Open a thread to discuss how to organize my screenshots so I can find the right one later.”
@@ -61,17 +62,32 @@ from the matching message. Save the first batch with
 Run the status command again to verify the save. Record later decisions
 and changes to checks with a new key for each batch.
 
-In 3.1.0, reminders after a reply are on by default. Upgrading from 3.0.0
+Since 3.1.0, reminders after a reply are on by default. Upgrading from 3.0.0
 turns them on if you never set `thread.status.enforcement.enabled`.
 A saved `off` stays off. Reminders start with new messages. Ask the lead
 to fill in older threads.
+
+Check the setting with
+`agent-orch thread-ledger setting get thread.status.enforcement.enabled`.
+Closure notices use `thread.close.notice`, also `on` by default. If turning
+reminders off is refused with `thread_close_check_disable_first`, set
+`thread.close.check` to `off` first.
+
+## Change the agent
+
+Open **Thread options** and choose **Change agent**. In **Swap model**, pick
+a provider and model. You can add a request for the new agent under
+**Optional prompt**. The current agent keeps the thread until the new one
+has confirmed. Your request then appears once in the conversation, and
+replies still owed pass to the new agent. Earlier answers stay complete.
 
 ## Finish a discussion
 
 Ask the agent to close the thread when you’re done. You can also ask it
 to close its own chat after saving its final answer. To close the thread
-yourself on Web, open **Thread options** (the three dots), choose **Delete**
-and confirm. This archives the thread and keeps its history. An agent with
+yourself, open **Thread options** (the three dots on Web), choose **Delete**
+and confirm. This works on Web and on the phone. It archives the thread and
+keeps its history. An agent with
 other work stays open.
 
 With an assistant, an unanswered message, open question, report or promise
@@ -147,7 +163,7 @@ has read the thread or the discussion ends.
 
 ## Thread settings
 
-For automatic discussions, [check the routing settings and planner](assistant.md#supplying-assistant-guidelines).
-Manual threads need no setting. [Five settings are fixed](reference/thread-ledger.md#thread-settings).
+For automatic discussions, [check the routing settings and planner](assistant.md#3-check-automatic-threads).
+Manual threads need no setting. [Nine settings are fixed](reference/thread-ledger.md#thread-settings).
 For command syntax, message routing and client behavior, see the
 [thread reference](reference/thread-ledger.md).
