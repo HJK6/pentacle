@@ -6908,9 +6908,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         metavar="SESSION_ID",
         help=(
-            "Reopen a closed Codex seat or a dead/closed Claude seat by native session UUID, "
+            "Reopen a closed Codex or Cursor seat or a dead/closed Claude seat by native session UUID, "
             "continuing its transcript on the original stream. Codex requires the retained "
-            "account binding. Use --top-level from a parent seat. Incompatible with --handoff/--parent."
+            "account binding. Cursor runs only on the machine that runs Pentacle. Use --top-level from a parent seat. Incompatible with --handoff/--parent."
         ),
     )
     spawn_parser.add_argument(
