@@ -130,6 +130,10 @@ def test_publish_parser_supports_repeated_tag(tail):
       "--review-json", '{"kind":"question","reason":"Which version?"}'], "thread.place",
      {"thread_id": "key", "expected_revision": "abc", "filing_position": "1.0", "places": [],
       "review": {"kind": "question", "reason": "Which version?"}}),
+    (["thread", "place", "key", "--expected-revision", "abc", "--filing-position", "1.0",
+      "--review-json", '{"kind":"open","reason":"Waiting"}', "--clear-keep-open"], "thread.place",
+     {"thread_id": "key", "expected_revision": "abc", "filing_position": "1.0", "places": [],
+      "review": {"kind": "open", "reason": "Waiting"}, "keep_open": False}),
     (["thread", "finish", "key", "--reason", "All settled"], "thread.finish", {"thread_id": "key", "reason": "All settled"}),
     (["thread", "finish", "key", "--operator-source", "input", "--final", "Done.", "--covers", "direct_message", "fixture:seat", "a",
       "--covers", "direct_message", "fixture:seat", "b"], "thread.finish",
@@ -370,3 +374,13 @@ def test_post_help_names_the_thread(capsys):
     assert done.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Post to this thread as its lead" in help_text
+
+
+def test_place_help_separates_review_from_hold_changes(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "260")  # Keep argparse from wrapping at a hyphen inside a flag.
+    with pytest.raises(SystemExit) as done:
+        cli.build_parser().parse_args(["thread-ledger", "thread", "place", "--help"])
+    assert done.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    warning = "Do not combine --review-json with --keep-open, --keep-open-until, or --clear-keep-open."
+    assert help_text.count(warning) == 4

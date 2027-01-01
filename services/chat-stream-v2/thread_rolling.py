@@ -40,6 +40,9 @@ ENDS = ("finish", "close")
 KINDS = {"close": {"show_first_message_id"}, "finish": set(),
          "defer": {"due_at"}, "merge": {"survivor_id", "expected_survivor_revision"},
          "open": set(), "question": set()}
+OPTIONAL = {"defer": {"return_event"}, "finish": {"ruling_message_id"}}
+REVIEW_FIELDS = {"kind", "reason"}.union(*KINDS.values(), *OPTIONAL.values())
+PREVIEW_CONFLICTS = {"places", "review", "next_check", "keep_open", "keep_open_until"}
 
 
 def digest(value):
@@ -255,6 +258,15 @@ def project(conn, ledger, items, auth, *, include_recap=False):
                 continue
 
 
+def _field_problems(extra, known, prefix):
+    # Even a key can contain private text. Render names only from the schema.
+    names = sorted(name for name in known if name in extra)
+    problems = [f"{prefix} {', '.join(names)}."] if names else []
+    if extra - known:
+        problems.append("The review has fields that are not allowed.")
+    return problems
+
+
 def _intent(raw):
     if not isinstance(raw, dict):
         raise ValueError(f"{INVALID}: Supply one review object with kind and reason.")
@@ -264,12 +276,12 @@ def _intent(raw):
     if not isinstance(kind, str) or kind not in KINDS:
         raise ValueError(f"{INVALID}: Choose a review kind from {', '.join(sorted(KINDS))}.")
     required = {"kind", "reason"} | KINDS[kind]
-    allowed = required | {"defer": {"return_event"}, "finish": {"ruling_message_id"}}.get(kind, set())
+    allowed = required | OPTIONAL.get(kind, set())
     problems = []
     if missing := required - raw.keys():
         problems.append(f"The {kind} review is missing {', '.join(sorted(missing))}.")
     if extra := raw.keys() - allowed:
-        problems.append(f"The {kind} review does not allow {', '.join(sorted(extra))}.")
+        problems.extend(_field_problems(extra, REVIEW_FIELDS, f"The {kind} review does not allow"))
     if problems:
         raise ValueError(f"{INVALID}: {' '.join(problems)}")
     for field in required:
@@ -398,11 +410,13 @@ def place(conn, ledger, args, desk, report, finished):
         if args.get("places"):
             extra.add("places")
         if extra:
-            raise ValueError(f"{INVALID}: Do not combine show_first_message_id with {', '.join(sorted(extra))}.")
+            problems = _field_problems(extra, PREVIEW_CONFLICTS, "Do not combine show_first_message_id with")
+            raise ValueError(f"{INVALID}: {' '.join(problems)}")
     ordinary = {k: v for k, v in args.items() if k not in ("review", "show_first_message_id")}
     actor, generation = desk
     if intent and ("keep_open" in args or "keep_open_until" in args):
-        raise ValueError(f"{INVALID}: A review and a hold cannot be sent together. Send them one after the other.")
+        raise ValueError(f"{INVALID}: A review cannot be sent together with a change to the hold. "
+                         "Send them one after the other.")
     if reference is None and not (intent and intent["kind"] in ENDS):
         events.guard_home(conn, ledger, [identity])
     prior = review._record(conn, identity)
