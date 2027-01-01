@@ -2281,7 +2281,9 @@ agent-orch thread-ledger thread update THREAD_ID --key initial --json < changes.
 ```
 
 The update takes a nonempty JSON array on stdin, at most 16 KiB. Each change
-has a `kind` and the fields below. The command's `--help` shows a complete example. Text fields have at most 500 characters.
+has a `kind` and the fields below. The command's `--help` shows a complete example. Text fields are one line of at most 500 characters.
+They cannot be blank or hold line breaks or other control characters. A
+`check_id` has 1 to 128 letters, digits, `_`, `.`, `:` or `-`.
 The first save must contain an objective. Include only facts that changed.
 
 | Kind | Fields |
@@ -2291,7 +2293,8 @@ The first save must contain an objective. Include only facts that changed.
 | `decision` | `choice`, optional `reason`, optional `supersedes` point, `source` |
 | `idea` | `text`, optional `supersedes` point, `source` |
 | `filing` | `point`, `home`. See [Points](#points-and-where-they-were-filed). |
-| `progress` | `result`, `next`, `owner`, or `outcome`. Optional `source`. An `outcome` with a `source` can carry `done: true`. |
+| `progress` | Either `result`, `next` and `owner` together, or `outcome` alone. Optional `source`. An `outcome` with a `source` can carry `done: true`. |
+| `mark` | `classification` of `query`, `decision` or `objective`, and `source`. See [Message coverage and reminders](#message-coverage-and-reminders). |
 
 A source has the exact `subject_kind`, `subject_stream` and `subject_id`
 of an occurrence in the thread's authorized timeline. The daemon resolves
@@ -2308,9 +2311,24 @@ transport-verified writer and generation. Retry an uncertain delivery with
 the exact key and original array. Reauthorization comes first. Reusing a key
 with a different writer, generation or array fails. With `done: true` the lead says
 that the discussion is over, which gives the desk its task for this thread. The
-receipt and the saved record do not show it. An unchanged save's
+`source` of that outcome must be the operator's newest message or card answer in
+the thread. With an older one the save is refused with `thread_revision_conflict`,
+and the error names the newest one as `latest_source`. The
+receipt and the saved record do not show `done`. An unchanged save's
 receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
 facts have contiguous thread-local sequences and one server save time.
+
+| Refusal | Meaning |
+| --- | --- |
+| `thread_status_invalid` | The array, a change, a field or the key is malformed. |
+| `thread_status_objective_required` | The thread has no objective yet and the batch saves a fact without one. |
+| `thread_status_source_unavailable` | A source is not a visible occurrence of this thread. |
+| `thread_status_key_conflict` | The key was used before with another writer, generation or array. |
+| `thread_status_decision_invalid` | `supersedes` names no current point. |
+| `thread_status_mark_conflict` | A mark contradicts a fact saved from the same message. |
+| `thread_point_home_not_found` | The named spec or goal is not in the work index. |
+| `thread_point_drop_source_invalid` | The source of a drop is no visible operator message of this thread. |
+| `thread_point_unavailable` | A `home` or `filing` names something that is no point, or a point that was replaced. |
 
 The authenticated wire operations are `thread_ledger.thread.update` with
 `thread_id`, `key` and `changes`, and `thread_ledger.thread.status` with
@@ -2389,11 +2407,13 @@ never replaces a point or takes its number. A replaced point holds again while
 none of its successors has a visible message. After a merge the survivor's
 lead can cite only the survivor's own messages in a save.
 
-For the current lead and the desk, the first status page has `open_points`,
-which lists every point without a statement, and `filing_position`, which
+Once message coverage has started, the first status page for the current lead
+and the desk has `open_points`, which lists every point without a statement
+that has not been replaced, and `filing_position`, which
 moves with each saved point or statement. The thread revision does not move
-with them. Ideas appear only in point reads, because released clients refuse
-a status page with an unknown kind. A daemon that predates ideas shows one as
+with them. Ideas appear in `open_points` and in point reads. They never appear
+in `current` or `events`, because released clients refuse
+a status record with an unknown kind. A daemon that predates ideas shows one as
 an open check and keeps its number.
 
 Read points by their home or by their message:
@@ -2416,7 +2436,7 @@ thread and that the exact message is still visible to the reader, and
 omits the rest. The checks run again before the page is returned, and
 `next` follows from what is left. A point from several messages stays
 while one of them is visible. A drop whose message is gone shows a null
-`source`. Points of a merged thread keep their original thread and
+`source` inside its `home`. Points of a merged thread keep their original thread and
 number, and the survivor's lead can read them.
 
 ### The desk's review and the close check
@@ -2484,8 +2504,10 @@ any remaining filing. It does not reopen a completed filing.
 
 A missing delivery record
 for a current counted message stops a merge with `thread_ledger_source_unavailable`. A retired or untagged
-message is not current. An operator tell counts only while its delivery row
-exists, and retention deletes delivered rows beyond the newest 1000. With
+message is not current. Retention deletes delivered tell rows beyond the newest 1000. The service
+keeps the reservation time of a filed operator tell, so the tell still counts.
+An older tell that has lost both stops the merge, unless its admission position
+excludes it or an earlier mark or reminder in the same thread proves it. With
 coverage off nothing is refused.
 Stop rolling review before pausing a prerequisite. If you explicitly enabled
 the check or chose a trial, turn it off before turning coverage off.
@@ -2500,23 +2522,31 @@ the open tasks of threads that wait for the desk, whether or not reviews are
 on, and comes first in the text. Before rolling
 review is enabled, a thread is due when
 its next check has passed, or when it changed since the desk's last call and
-the operator left it for 3 hours while writing elsewhere. A thread without a
-review counts from its opening. The change is a new revision or filing
+the operator left it for 3 hours while writing elsewhere. A thread that the desk has never
+reviewed needs no change to be due. The 3 hours count from the operator's last
+message in the thread, or from its opening if there is none. The change is a new revision or filing
 position, so the desk's own call is none. Only proven operator messages count.
 Without proof that all admitted messages are filed, or when a source cannot be
-read, a thread is `unknown`. A kept-open thread is never due. `missed` lists
+read, a thread is `unknown`. A kept-open thread is not due by silence
+or by its next check. It is still listed with the reason `unplaced` while its
+lead has answered and the thread has no lane or no objective. `missed` lists
 each message still pending after its one reminder reached the lead and that
 same lead finished a turn that began after the reminder.
 
 A thread with a lead but no lane or no objective is named by title and ID, in
 plain words, with the command that sets its lane. Its text comes right after
 the tasks, for the first five such threads and a count of the rest. The desk
-digest names this command and the same threads in `due_threads`. It copies
+digest carries `due_threads`: the command `agent-orch thread-ledger thread due`
+and the same lines for these threads. It copies
 nothing else from this read.
 
 Write the finish reason in plain words without internal IDs. The operator
-sees the wording directly. With `thread.close.notice` on, a desk finish with a reason
-records one `milestone` update on the home lane. It reads `Thread closed:` and
+sees the wording directly. With `thread.close.notice` on, a desk finish
+records one `milestone` update on the home lane. This includes a close that the
+operator approves on the desk's card. A finish without `--reason` uses the
+reason `Finished`. When the lead finishes its own thread with
+`--operator-source`, the phones get the notification and the lane gets no update.
+The update reads `Thread closed:` and
 the reason, cut at 280 characters, and carries the `thread_id`. Its source ID
 is `thread-finish:<thread ID>:<request ID>`, and a second update with that ID
 returns the first. The daemon then sends one notification with the thread
@@ -2563,7 +2593,8 @@ agent-orch thread-ledger thread due --json
 To require unchanged membership, pass the preview's `digest` as
 `--expected-review`. A mismatch in `open_ids` or `home_handoffs` refuses the
 transaction. The digest is optional for the bound desk and remains required
-for direct operator activation. Activation queues the existing opens once.
+for direct operator activation. Only the desk can read the preview. A missing or
+different digest is refused with `thread_review_preview_changed`. Activation queues the existing opens once.
 Compare the switch response's `reconciled` count with `open_count`, verify the
 setting and inspect the queue. An exact retry or restart keeps the queue.
 
@@ -2647,7 +2678,7 @@ Send a single explicit response using `thread_ledger.thread.review.answer`
 with `thread_id`, `revision`, stable `request_id`, `question_id`,
 `notification_id`, optional `selections` and optional `text`. Any words
 preserve the choice and go to the lead as feedback without granting any
-action. An unqualified `approve` applies only the exact proposed action.
+action. Without a reachable lead the feedback goes to the desk. An unqualified `approve` applies only the exact proposed action.
 `not_now` dismisses this suggestion until facts change, leaving it available
 for manual review with fresh IDs. `keep_open` protects this exchange from
 ordinary closure until a new operator message or ordinary card answer.
@@ -2735,8 +2766,8 @@ record preserves this distinction.
 With `thread.review.rolling` on, save progress with a decision or after
 processing an operator answer. Record the result, next action (including
 its date or dependency) and owner, or record the outcome when done.
-When the discussion itself is over, the lead adds `"done": true` and the
-`source` to that outcome. The desk then finishes the thread or lets the agent
+When the discussion itself is over, the lead adds `"done": true` and, as
+`source`, the operator's newest message to that outcome. The desk then finishes the thread or lets the agent
 go on. Work that is still running is no reason to wait with it.
 When the operator tells the lead to close the thread and itself, one request
 does both. The last answer is saved first, and what is still open passes to
@@ -2880,7 +2911,7 @@ with the last one seen.
 Both `thread_ledger.timeline` and `thread_ledger.assistant.home.history`
 return `has_more`. It is true only when an additional row matches the
 same access rules and filters beyond the page. A final nonempty page
-still carries `next_key`. Web shows “Load earlier” in Chat and Status
+still carries `next_key`. Web shows “Show earlier messages” in Chat and “More thread events” in Status
 only with positive evidence. If an older service omits the flag, Web
 may request one row after that exact key in the same scope. The probe
 must return a strictly older row in timeline order. It never advances
@@ -2893,7 +2924,7 @@ leaves an older page request in flight. A failed detail read or a background
 timeline timeout alone does not reopen a confirmed end. A revision can add
 older rows to a plain thread. If the refreshed page stops short of the old
 end, Web offers a retry. When a history read or probe leaves the boundary
-uncertain, shorter polls cannot restore it. Choose Retry to read from the
+uncertain, shorter polls cannot restore it. Choose “Try again” to read from the
 retained position. The archive stays open and keeps authorized rows when
 a continuation fails validation.
 A confirmed end removes any obsolete tail. A denial or change of scope
@@ -2926,7 +2957,9 @@ into `include_thread_origins: true` on `request_stream_events`. The optional
 sequence. A user input has `direction: "for"` and ordered distinct accessible
 ordinary `thread_ids`. The legacy `thread_id` scalar is present only for a
 genuine sole destination (legacy ordinary single origins may contain just that
-scalar). A publication with `direction: "from"` has one `thread_id`. Its
+scalar). An input that was handed over can also have `sent_thread_ids`, the
+listed threads that received it. A publication with `direction: "from"` has one
+`thread_id`. An answer that came back from a handover also has `handover: true`. Its
 authorized row can also include `title`, the current registry name of
 that same ordinary thread, and `color_key` from its filed home lane. Clients use the ID as the link. They can show
 the name and Open immediately, while a separate read checks the reply
@@ -2979,6 +3012,7 @@ Older servers can still send an unmarked publication.
 After classification, correction, publication or a relevant ledger change,
 the operator receives `assistant.thread_origins.changed` with `stream_id`.
 An explicit `refresh_only: true` preserves existing evidence during recheck.
+With `list_only: true` beside it, no message label changed.
 When it names a `publication_seq` already delivered with proof, a client can
 skip the compatibility refresh for that publication.
 A nonempty `affected_seqs` list scopes a withdrawal to those event sequences
@@ -2995,7 +3029,8 @@ Loss of access or a different reader retires the affected proof immediately.
 An ordinary lane inventory update can change the decoration without
 requiring another history request.
 The signal also follows a rename and a move to another home lane, but not a
-write that changes neither. Finishing, parking, reopening, a lane's color and
+write that changes neither. Opening, parking, reopening or finishing a thread,
+and removing its lead, send it with `refresh_only: true`. A lane's color and
 a new lead send none. Neither does a publication whose tags also file the
 message it answers, nor a closed seat whose unanswered messages lose their
 label.
@@ -3013,7 +3048,7 @@ To refresh labels without reading those windows again, use
 `rows` takes 1 to 500 different daemon sequences, and `request_id` at most 200
 printable characters. The rights and the proof of each row are those of the
 history page, and neither quoted text nor the scalar `thread_id` of an input is
-repeated. The answer never carries `duty`. Keep the one you hold from the
+repeated. `sent_thread_ids` and `handover` are repeated. The answer never carries `duty`. Keep the one you hold from the
 history page or from `message.duty`. After a reconnect take the duty from the
 history page again. A row that is missing has no label for this reader: no
 thread, not filed, merged away, not in this history or not accessible.
