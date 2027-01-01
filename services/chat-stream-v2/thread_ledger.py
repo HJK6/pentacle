@@ -1487,7 +1487,7 @@ class ThreadLedger:
         if protocol == thread_record.PROTOCOL:
             thread_record.advertise(conn, self, item, auth)
             if item.get("pending_protocol"):
-                thread_replace.advertise(conn, item)
+                thread_replace.advertise(conn, item, _actor_role(conn, self.composite, self.server, auth)[1])
 
     async def read_brief_facts(self, target, auth, now):
         from thread_brief import read_sections

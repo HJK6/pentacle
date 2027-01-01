@@ -1602,7 +1602,9 @@ with the same ID and fields.
 The reply contains `replacement` with its `operation_id`, `state`,
 `started_at`, `elapsed_ms`, `target` and any `prompt` and `error`. To follow the
 progress, an operator's client reads the same `thread.show` again and the
-desk repeats its command with the same request ID.
+desk repeats its command with the same request ID. To whoever asked for the
+change, `thread.show` also names its `request_id`, so a client can tell its own
+request after a lost answer.
 
 `replace-dismiss` hides the notice of a failed replacement. The operator or
 the bound desk gives it the operation ID from the reply to `thread replace`.

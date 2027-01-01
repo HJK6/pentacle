@@ -359,7 +359,7 @@ def _progress(row):
     return result | {k: row[k] for k in ("prompt", "error") if row[k]}
 
 
-def advertise(conn, item):
+def advertise(conn, item, actor):
     """What the button may offer and how the latest replacement stands."""
     if item["state"] != "open" or item.get("merged_into") or not item.get("lead"):
         return
@@ -368,6 +368,8 @@ def advertise(conn, item):
     if row and not row["dismissed_at"] and (not row["settled_at"] or item["lead"] == (
             _source(row) if row["state"] == "failed" else _successor(row))):
         item["replacement"] = _progress(row)
+        if row["actor"] == actor:  # An ID is unique only per actor. Anybody else could take it for their own.
+            item["replacement"]["request_id"] = row["request_id"]
     if not row or row["settled_at"]:
         item["replacement_protocol"] = PROTOCOL
 
