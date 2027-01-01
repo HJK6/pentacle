@@ -20,7 +20,7 @@ from `serve_forever()` so the ordering is enforceable, not aspirational.
 from __future__ import annotations
 
 from session_names import is_direct_stream
-from work_lanes_projection import frame_for_reader
+from work_lanes_projection import frame_for_reader, questions_for, reader_view
 import store_host_transfer as host_transfer
 import qa_dispatch
 import desk_stamp
@@ -516,6 +516,12 @@ def _ignore(*_args: Any, **_kwargs: Any) -> None:
 
 async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
     return None
+
+
+def _lane_read_by(msg: dict[str, Any]) -> str | None:
+    """`Server._lane_reader` for a read, which may not carry its connection."""
+    auth = msg.get("_auth_context") or {}
+    return auth.get("operator_principal") if auth.get("operator_authenticated") is True else None
 
 
 @dataclass
@@ -2519,7 +2525,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool, bool, bool, str | bool | None], list[Any],
         ] = {}
         origin_credentials = None
         if frame_type in ORIGIN_FRAMES or _thread_summary(frame_type, frame):
@@ -2555,6 +2561,8 @@ class Server:
                 websocket in self._client_status_log_v1,
                 bool(self._client_assistant_input_results_v1.get(websocket, False)),
                 frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
+                # A private chat's question marks an item for its own person only.
+                frame_type == "work_lanes.inventory" and reader_view(frame, self._lane_reader(websocket)),
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():
@@ -4306,7 +4314,11 @@ class Server:
 
     async def _lanes_for_message(self, msg: dict[str, Any]) -> dict[str, Any]:
         frame = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
-        return frame_for_reader(frame, operator=self._operator_authenticated(msg.get("_client_websocket")))
+        return frame_for_reader(frame, self._lane_reader(msg.get("_client_websocket")))
+
+    def _lane_reader(self, websocket):
+        """The person whose own questions a lane may show on this connection, None for anyone not signed in."""
+        return f"operator:{self._connection_trust[websocket].credential_id}" if self._operator_authenticated(websocket) else None
 
     def _work_lanes_capable_for_message(self, msg: dict[str, Any]) -> bool:
         """Lane data only for non-scoped, non-Dot clients that negotiated work_lanes_v1."""
@@ -4532,7 +4544,7 @@ class Server:
         if frame_type == "work_lanes.inventory":
             if not self._client_work_lanes_v1.get(websocket, False):
                 return None
-            return frame_for_reader(payload, operator=self._operator_authenticated(websocket))
+            return frame_for_reader(payload, self._lane_reader(websocket))
         if frame_type == "working.state" and self._uses_mobile_summary(websocket):
             return self._mobile_working_state(websocket, payload)
         return dict(payload)
@@ -6814,7 +6826,8 @@ class Server:
             raise VerbError("work_lanes_list_invalid", "before_lane_id must be a string")
         try: return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
                                                before_updated_at=before, before_lane_id=before_lane_id,
-                                               with_updates=self._lane_updates_enabled(msg))
+                                               with_updates=self._lane_updates_enabled(msg),
+                                               reader=_lane_read_by(msg))
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lanes are busy; retry", retryable=True, action_committed=False) from None
 
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -6828,10 +6841,12 @@ class Server:
         # The cursor can become known during the read, so the event is read without checking it here.
         after, event_after = msg.get("changed_after"), msg.get("events_after")
         delta = isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
-        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if delta else None,
+        try:
+            shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if delta else None,
                                                    events_tail=True,
                                                    with_updates=self._lane_updates_enabled(msg),
                                                    with_slices=slices) if lane_id else None
+            asked = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
         if shown is None or shown["_projection_row"] is None:
             self._lane_detail_history.pop(lane_id, None)
@@ -6839,7 +6854,7 @@ class Server:
         from work_lanes_projection import project_lane, session_presence, _iso_now, page_lane_detail
         row = shown["_projection_row"]
         open_sessions = session_presence(self.sessions)
-        questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
+        questions = questions_for(asked, _lane_read_by(msg))
         projected = project_lane(row, (open_sessions or {}).get(str(row.get("bound_stream_id") or "")), _iso_now(),
                                  all_members=True, sessions_by_stream=open_sessions,
                                  worked_by_spec=self.work_lanes.worked.values if self.work_lanes is not None else None,

@@ -72,6 +72,7 @@ def lane_input_signature(sessions: list[dict[str, Any]]) -> str:
     return json.dumps(sorted([[*(row.get(key) for key in LANE_INPUT_FIELDS), _grants(row)] for row in sessions],
                              key=str), default=str, separators=(",", ":"))
 log = logging.getLogger(__name__)
+OPERATORS = "operators"  # Beside None, every lane reader, and the principal of one person.
 _STATE_ORDER = {"blocked": 0, "active": 1, "paused": 2, "done": 3}
 
 
@@ -509,12 +510,16 @@ class _InventoryFrame(dict):
 def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[str, Any]] | None,
                 *, now_iso: str | None = None, cap: int = LANE_FRAME_CAP,
                 work_index: dict[str, Any] | None = None,
-                questions_by_spec: dict[str, dict[str, Any]] | None = None,
+                asked: dict[str, list[dict[str, Any]]] | None = None,
                 worked_by_spec: dict[str, dict[str, Any] | None] | None = None) -> dict[str, Any]:
-    lanes = [lane for lane in project_lanes(rows, presence_by_stream, now_iso,
-             index_available=bool(work_index["available"]) if work_index is not None else None,
-             questions_by_spec=questions_by_spec, worked_by_spec=worked_by_spec)
-             if lane["state"] != "done"]
+    now_iso = now_iso or _iso_now()
+
+    def project(rows, questions):
+        return project_lanes(rows, presence_by_stream, now_iso,
+                             index_available=bool(work_index["available"]) if work_index is not None else None,
+                             questions_by_spec=questions, worked_by_spec=worked_by_spec)
+    questions = questions_for(asked, None)
+    lanes = [lane for lane in project(rows, questions) if lane["state"] != "done"]
     counts = {"open": len(lanes), "active": 0, "paused": 0, "blocked": 0}
     for lane in lanes:
         counts[lane["state"]] += 1
@@ -526,12 +531,20 @@ def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[s
         if selected:
             projects.append({key: project[key] for key in ("project_id", "title", "icon", "version")} | {"lanes": selected})
     frame = _InventoryFrame(type="work_lanes.inventory", lanes=frame_lanes, projects=projects, counts=counts,
-                            truncated=len(lanes) > cap, generated_at=now_iso or _iso_now(),
+                            truncated=len(lanes) > cap, generated_at=now_iso,
                             work_index=work_index or {"available": False, "root_configured": False,
                                 "snapshot_at": None, "last_sweep_at": None, "error": "work_index_unavailable"})
-    frame["question_places"] = None  # Not known yet: a page keeps what it was told last.
-    if questions_by_spec is not None:
-        frame["question_places"], frame["_operator_places"] = _question_places(frame_lanes, rows, questions_by_spec)
+    # None is not known yet: a page keeps what it was told last.
+    frame["question_places"] = None if asked is None else _question_places(frame_lanes, rows, questions)
+    readers = {}
+    shown = [row for row in rows if row["lane_id"] in included]
+    for reader in {q["reader"] for entry in (asked or {}).values() for q in entry} - {None, ""}:
+        own = questions_for(asked, reader)
+        other = {spec for spec in own if own[spec] != questions.get(spec)}
+        touched = [row for row in shown if any(m["spec_id"] in other for m in row.get("_members") or [])]
+        readers[reader] = {"lanes": project(touched, own), "question_places": _question_places(frame_lanes, rows, own)}
+    if readers:
+        frame["_readers"] = readers
     from work_activity import paused_candidates
     frame.waking = _waking_lanes(lanes)
     frame.paused = paused_candidates(rows)
@@ -539,33 +552,54 @@ def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[s
 
 
 def _question_places(lanes, rows, questions):
-    """Where each item with an open question is, Later included: the first of the shown lanes that names it.
-
-    An item only thread questions ask about goes to operators alone. One only private chats ask about is not named."""
+    """Where each item with an open question is, Later included: the first of the shown lanes that names it."""
     rows = {row["lane_id"]: row for row in rows}
-    shared, operator = {}, {}
+    places = {}
     for lane in lanes:
         row = rows[lane["lane_id"]]
         goals = {goal_id(identity): wire_title(record["facts"]["title"])
                  for identity, record in (row.get("_goals") or {}).items()}
         for member in row.get("_members") or []:
             spec = member["spec_id"]
-            question = questions.get(spec)
-            if question is None or not question.get("operator") or spec in shared or spec in operator:
+            if spec not in questions or spec in places:
                 continue
             goal = member.get("goal_id") if member.get("goal_id") in goals else None
-            (shared if question.get("shared") else operator)[spec] = {
-                "lane_id": lane["lane_id"], "goal_id": goal, "goal_title": goals.get(goal), "title": member.get("title")}
-    return shared, operator
+            places[spec] = {"lane_id": lane["lane_id"], "goal_id": goal, "goal_title": goals.get(goal),
+                            "title": member.get("title")}
+    return places
 
 
-def frame_for_reader(frame, *, operator):
-    """Settle the places for one reader. Every sender of a frame goes through here."""
-    if "_operator_places" not in frame:
-        return dict(frame)
-    shown = {key: value for key, value in frame.items() if key != "_operator_places"}
-    if operator:
-        shown["question_places"] = {**frame["question_places"], **frame["_operator_places"]}
+def questions_for(asked, reader):
+    """What one reader may know: the questions of each item that need an answer now, and the oldest of them.
+
+    `reader` is the principal of a person who is signed in, OPERATORS for any of them, None for everyone else.
+    An item whose questions all wait for Later stays with a count of 0. One only others are asked about is absent."""
+    if asked is None:
+        return None
+    mine = {None, *((OPERATORS, reader) if reader else ())}
+    out = {}
+    for spec, entry in asked.items():
+        seen = [question for question in entry if question["reader"] in mine]
+        if seen:
+            due = [question["question_id"] for question in seen if question["now"]]
+            out[spec] = {"count": len(due), "first_question_id": due[-1] if due else None}  # newest first
+    return out
+
+
+def reader_view(frame, reader):
+    """Whose copy of a frame this reader gets: the person's own, the one for operators, or None for the common one."""
+    views = frame.get("_readers") or {}
+    return reader if reader in views else OPERATORS if reader and OPERATORS in views else None
+
+
+def frame_for_reader(frame, reader):
+    """Settle a frame for one reader. Every sender of a frame goes through here."""
+    shown = {key: value for key, value in frame.items() if key != "_readers"}
+    if view := reader_view(frame, reader):
+        own = frame["_readers"][view]
+        lanes = {lane["lane_id"]: lane for lane in own["lanes"]}
+        shown.update(question_places=own["question_places"],
+                     lanes=[lanes.get(lane["lane_id"], lane) for lane in frame["lanes"]])
     return shown
 
 
@@ -612,7 +646,7 @@ def frame_signature(frame: dict[str, Any]) -> str:
     body = {k: v for k, v in frame.items() if k != "generated_at"}
     for key in ("snapshot_at", "last_sweep_at"):
         (body.get("work_index") or {}).pop(key, None)
-    for lane in body.get("lanes") or []:
+    for lane in [*(body.get("lanes") or []), *(lane for own in (body.get("_readers") or {}).values() for lane in own["lanes"])]:
         presence = (lane.get("lead") or {}).get("presence")
         if isinstance(presence, dict):
             presence.pop("last_activity", None)
@@ -664,7 +698,7 @@ class WorkLanesInventory:
         if not math.isfinite(self.refresh_min_s) or self.refresh_min_s < 0:
             raise ValueError("work_lanes_refresh_interval_invalid")
         # Optional async reader of open operator questions keyed by spec (main wires notify).
-        self.open_questions: Callable[[], Awaitable[dict[str, dict[str, Any]]]] | None = None
+        self.open_questions: Callable[[], Awaitable[dict[str, list[dict[str, Any]]]]] | None = None
         self.open_goal_questions: Callable[[], Awaitable[frozenset[str]]] | None = None
         self._last_pass = float("-inf")
         self._last_sweep = float("-inf")
@@ -1044,11 +1078,14 @@ class WorkLanesInventory:
             log.exception("work lanes goal question attribution unavailable")
             return None
 
-    async def questions_by_spec(self) -> dict[str, dict[str, Any]] | None:
+    async def questions_by_spec(self) -> dict[str, list[dict[str, Any]]] | None:
+        """For everyone together. Nothing of it leaves the service before `questions_for` or `frame_for_reader`."""
         if self.open_questions is None:
             return None
         try:
             return await self.open_questions()
+        except (StoreReadBusy, FeatureReadTimeout):  # Who may see them is not known yet. The caller asks again.
+            raise StoreReadBusy("lane question readers unavailable") from None
         except NotificationStoreNotStarted:  # The service is still starting. The next pass asks again.
             return None
         except Exception:  # noqa: BLE001 - an unavailable question source yields unknown
@@ -1084,14 +1121,14 @@ class WorkLanesInventory:
     async def current(self, *, read=False, with_updates=False) -> dict[str, Any]:
         rows, work_index, *extra = await self._source_snapshot(read=read, with_updates=with_updates)
         frame = build_frame(rows, _inventory_presence(self.sessions), work_index=work_index,
-                            worked_by_spec=self.worked.values, questions_by_spec=await self.questions_by_spec())
+                            worked_by_spec=self.worked.values, asked=await self.questions_by_spec())
         if extra:
             frame.update(extra[0])
         return frame
 
     async def list(self, *, include_done: bool = False, limit: int = 200,
                    before_updated_at: str | None = None, before_lane_id: str | None = None,
-                   members: bool = False, with_updates=False) -> dict[str, Any]:
+                   members: bool = False, with_updates=False, reader: str | None = None) -> dict[str, Any]:
         """Page by the compound key (updated_at, lane_id) descending, so ties never drop lanes."""
         key = lambda lane: (str(lane.get("updated_at") or ""), lane["lane_id"])  # noqa: E731
         def select_rows(rows):
@@ -1104,7 +1141,7 @@ class WorkLanesInventory:
                                                               with_updates=with_updates)
         lanes = project_lanes(rows, session_presence(self.sessions),
                               worked_by_spec=self.worked.values,
-                              questions_by_spec=await self.questions_by_spec())
+                              questions_by_spec=questions_for(await self.questions_by_spec(), reader))
         page = select_rows(lanes)
         more = sorted(lanes, key=key, reverse=True)
         if before_updated_at:
@@ -1135,7 +1172,7 @@ class WorkLanesInventory:
             if self.update_clients:
                 rows, index, extra = await self._source_snapshot(read=True, with_updates=True)
                 inputs = dict(presence_by_stream=_inventory_presence(self.sessions), work_index=index,
-                              worked_by_spec=self.worked.values, questions_by_spec=await self.questions_by_spec())
+                              worked_by_spec=self.worked.values, asked=await self.questions_by_spec())
                 updates = {**build_frame(rows, **inputs), **extra}
                 for row in rows:
                     row.pop("_updates", None)

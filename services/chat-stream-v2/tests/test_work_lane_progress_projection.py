@@ -62,11 +62,16 @@ def test_v2_golden_cells_and_deferred_keys():
                 stored = next(lane for lane in cell["rows"] if lane["lane_id"] == row["lane_id"])
                 reason = stored.get("work_state_reason")
                 row["state_reason"] = None if reason in {"lead_lost", "lead_lost_unreconciled"} else reason
+        counted = cell.get("questions_by_spec")
+        asked = None if counted is None else {
+            spec: [{"question_id": entry["first_question_id"], "now": True, "reader": None}] * entry["count"]
+            for spec, entry in counted.items()}
         actual = build_frame(cell["rows"], sessions, now_iso=cell["frame"]["generated_at"],
-                             work_index=cell["work_index"], questions_by_spec=cell.get("questions_by_spec"))
-        actual = frame_for_reader(actual, operator=True)
-        # Added later than these shared cells. Their questions do not say who may know of them, so none is placed.
-        assert actual.pop("question_places") == (None if cell.get("questions_by_spec") is None else {})
+                             work_index=cell["work_index"], asked=asked)
+        actual = frame_for_reader(actual, None)
+        # Added later than these shared cells.
+        placed = actual.pop("question_places")
+        assert placed is None if asked is None else set(placed) <= set(asked)
         assert actual == cell["frame"]
         for lane in actual["lanes"]:
             assert {"completion_pending", "lead_reported_done", "stale"} <= lane.keys()

@@ -336,6 +336,10 @@ See [network access](REMOTE_AUTH.md) for trust boundaries.
    lanes carry `project_id`; ungrouped lanes omit it. `question_places` gives
    the lane and goal of each item with an open question, so a client need not
    read lanes to find it; `null` means not known yet.
+   Places, each member’s `open_questions`, a lane’s `waiting_on_you` and its
+   counts cover only the questions this reader may open: a private chat’s
+   for its own person, a thread’s for signed-in people, any other for every
+   lane reader.
    Read-only RPC example: send
    `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
    read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the
