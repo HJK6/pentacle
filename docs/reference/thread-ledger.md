@@ -3335,11 +3335,13 @@ no successor copy.
 
 A proof-pending notice that passes the 30-minute settle deadline ends as
 `unproved_after_deadline` and is filed `undeliverable`, as is
-`tell_row_missing`. `cancelled` is reserved for deliberate supersession. The
+`tell_row_missing`. A notice that was superseded or folded into a digest is
+filed `superseded`. Any other terminal reason is filed `cancelled`. The
 `delivery_outcome` notice that reports an adverse terminal is not filed as a
 delivery of its own. `thread-ledger audit --outbox [--since <timestamp>]` lists
 terminal outbox rows, pending rows past the deadline and unconfirmed
-parent report notices in place of the coverage sections. See the
+parent report notices in place of the coverage sections. It shows at most the
+200 newest terminal rows and at most 200 overdue rows. See the
 [daemon README](../../services/chat-stream-v2/README.md#proof-pending-settlement).
 
 An attachment records the existing wake receipt and its held members. A
@@ -3376,6 +3378,8 @@ startup for a front desk successor when the input precedes the binding swap.
 
 The current front desk or operator can subscribe the primary desk to events
 from an exact work lane or from every lane with a qualifying bound lead.
+A lane that is not a current work lane, or a detail the kind does not allow,
+is refused with `thread_subscription_invalid`.
 
 ```sh
 agent-orch thread-ledger subscription set --all-led-lanes --kind tell --detail blocker --timing immediate
@@ -3384,7 +3388,9 @@ agent-orch thread-ledger subscription list
 agent-orch thread-ledger subscription remove --all-led-lanes --kind tell --detail blocker
 ```
 
-The event selectors are `spec_completion`, `lane_update`, `tell` and `failure`.
+The event selectors are `spec_completion`, `lane_update`, `tell`, `failure`
+and `notice`. The timings are `immediate`, `next_wake`, `record_only` and
+`dropped`.
 Use `--detail` for an exact detail. Lane updates include `lane_blocked`,
 `lane_unblocked`, `milestone` and `major_decision`. The tell selector covers
 blocker tells. A failure needs a proved lane. Heartbeat failures are seatless
@@ -3542,7 +3548,7 @@ agent-orch request "Need the gate slot for 1a2b3c4" [--blocked] [--lane <id> | -
 
 The daemon authenticates the sender and files one `request` entry with
 detail `blocked` or `none`. Placement follows the seat rules: the sender's
-work item, then its parent's place, then its own lane for a bound lead.
+work item, then its own lane for a bound lead, then its nearest parent's place.
 `--lane` or `--goal` overrides that. A goal places its lane when the goal
 observation names one. An unplaced request is filed with its reason. The
 request ID is the RPC request ID, so a transport replay files nothing new,
@@ -3583,8 +3589,10 @@ agent-orch thread-ledger rows remove --lane <id> --kind request --detail none
 The bound lead may manage its own lane's rows, and the desk and the
 operator may manage any lane's. A row has kind `request`, an exact detail
 and a timing of `immediate`, `next_wake`, `record_only` or `dropped`. The
-lane owner's `request:blocked` must stay `immediate`, and default rows
-cannot be removed.
+command also accepts `failure` with detail `report` and `lane_update` with
+detail `lane_blocked`. These two and the lane owner's `request:blocked` must
+stay `immediate`; another timing is refused with `thread_rows_floor`. Default
+rows cannot be removed.
 
 For one event and one subscriber, a matching user-set row replaces that
 subscriber's default rows, and the fastest matching user-set row wins.
@@ -3601,8 +3609,9 @@ requests out of the legacy lookup comparison.
 ## Desk heartbeat
 
 The [daemon installer](../../services/chat-stream-v2/deploy/desk-heartbeat.md#automatic-observation)
-schedules a check every five minutes. The observer checks the local desk’s
-transcript and pane only after verifying its binding. It never pastes text
+schedules a check every five minutes. In `on` or `passive` the observer checks
+the local desk’s transcript and pane after verifying its binding. In `off` it
+only pings the daemon. It never pastes text
 or sends email, even if you saved `on`. The operator or primary desk can
 inspect the last live ping and up to 20 recent receipts and change the
 persistent settings.
@@ -3639,8 +3648,10 @@ setting `passive` is refused with `heartbeat_timer_upgrade_required` unless a
 ping in the last 15 minutes came from a passive-capable timer. A daemon
 without passive support reads a stored `passive` as `off`.
 
-The ping reply carries `coverage` (`local`, `remote`, `unverified` or `none`)
-and `dispatch`, which is the oldest landed operator dispatch to the current desk
+The ping reply carries `coverage` (`local`, `remote`, `unverified` or `none`),
+`choice_wait`, which names an open choice that holds a queued operator message
+for the current desk, and `dispatch`. While `choice_wait` is set the timer does
+not paste. `dispatch` is the oldest landed operator dispatch to the current desk
 generation that has no publication yet and no assistant text or tool event
 from the desk since it landed. There is no age or row limit. Desk work after a
 dispatch removes it from the marker, so an older dispatch never hides a newer
@@ -3654,7 +3665,9 @@ sends one message in each case:
 - two consecutive due binding refusals;
 - two consecutive missed daemon pings (`daemon_unreachable`);
 - the same reported dispatch still unanswered 15 minutes after delivery while the
-  pane shows no running work (`dispatch_unanswered`).
+  pane shows no running work (`dispatch_unanswered`);
+- an open choice that has held a queued operator message for the local desk
+  for five minutes (`choice_wait`).
 
 Each email is keyed by its episode or dispatch and survives restarts. A
 healthy check or reply clears the episode. While the daemon is missing pings,
@@ -3666,8 +3679,8 @@ Only a unique live ping refreshes liveness. Rebuild uses
 `v2_heartbeat_runs` for delivery entries and `v2_heartbeat_failures` for
 failure entries. A confirmed paste files `delivery` with detail
 `immediate`. An uncertain paste uses `record_only`. Both point to the beat
-marker and use unknown placement for the seatless timer. Two consecutive
-definite refusals for a due beat open one `failure:heartbeat` keyed by the
+marker and use unknown placement for the seatless timer. Each email case
+above opens one `failure:heartbeat` keyed by the
 timer's failure ID. Mail results update that entry.
 
 After 15 minutes since the later of daemon boot and the last unique live
@@ -3717,7 +3730,7 @@ first replies on the primary assistant. Routing continues during a ledger outage
 `deferred_pending` count track work until healthy startup reconciles it.
 Corrections wait for recovery.
 
-The outbox advances up to 200 raw records per source per pass and checks up
+Filing advances up to 200 raw records per source per pass and checks up
 to 200 waiting replies and 200 waiting answers. An idle pass checks on the
 reader and skips the writer. Filing starts when the ledger first starts. It
 includes records stamped in or after that UTC second and resumes from stored
@@ -3813,7 +3826,9 @@ rollback. Filing can continue.
 
 ## Rollback
 
-Set `thread.first_reply_enforcement` to `off` first. New inputs outside a
+Set `thread.first_reply_enforcement` to `off` first. If the daemon refuses with
+`home_discussion_disable_first`, set `assistant.home.discussions` to `off` and
+repeat. New inputs outside a
 frozen pass use the previous reply behavior. Drain existing passes with
 `pending-replies`, verify zero deferred filings and preserve replayable
 receipts. Keep the receipt-aware reader through the replay window.
@@ -3838,20 +3853,30 @@ conversation has one box and one place for a pending recording. The Chat pane
 owns both and refuses a second box. The first message of a new thread uses the
 same box. An exact earlier source is read-only and has none.
 
-The words stay in the box until the message is accepted. A saved thread or a
+Send takes the words out of the box at once. The draft keeps them until the
+message is accepted. A saved thread or a
 first message is accepted once this device has stored it. An agent chat or a
-registered thread is accepted once its message row has taken the text. Then the
-box clears, unless it holds a newer edit. One draft gives up one message at a
-time, also after going back and reopening the conversation. Another Send in the
-meantime says "A message is already sending. Please wait." A second browser tab
+registered thread is accepted once its message row has taken the text. A
+message that is not accepted puts its words back in the box, in front of
+anything typed since, and the box says "Not sent" or the reason. Only a first
+message without pictures stays in the box until this device has stored it. One draft gives up its messages one after
+another, in the order of the taps, also after going back and reopening the
+conversation. A Send that cannot line up behind the earlier one, for example
+one with a picture, sends nothing and shows "Sending" until the earlier one is
+settled. A second browser tab
 shares the stored draft of a saved thread, and only one tab can claim a stored
-revision. Drafts of agent chats and registered threads live in the open page.
+revision. The draft of a registered thread is stored on this device as well. The draft
+of an agent chat lives in the open page. Only a message with a new picture or
+file that was sent from an agent chat is stored besides: if it did not arrive,
+a reload puts its words back in the box and names the files.
 
 A picture belongs to its draft from the moment it is picked or pasted. It stays
 there when the conversation is left, also while it is still being read or a
 Send with it did not go out. Pictures keep the order in which they were picked,
 at most five. They live in the open page, so a reload loses the ones that were
-not sent. Send waits until every picture is read. One that cannot be read, or
+not sent. If a Send with them was tried, the box names them afterwards, for
+example "<name> was not sent". While a picture is still being read, Send sends nothing and says "Wait for the
+images to finish loading before sending." Press Send again once it is read. One that cannot be read, or
 not within a minute, leaves the draft with a message; the words and the other
 pictures stay. A picture is not an edit of the words: one that is added while a
 message is on its way belongs to the next message. The same picture picked
@@ -3859,8 +3884,7 @@ twice counts as two. Once a message is stored on this device, its pictures are
 no longer in the draft, also when the conversation was left at that moment.
 
 If a saved thread is open in two boxes and one has no words of its own, its Send
-does not replace the words the other has stored. It shows them and says "Draft
-changed. Check your message and send again."
+does not replace the words the other has stored. It shows them and says "Not sent".
 
 An unsent draft belongs to the account that wrote it. The page asks the host for
 the account once its connection is open, after a reconnect and every 30 seconds.
@@ -3871,20 +3895,20 @@ answer goes to the first account that is named. If the account changes while
 the pictures of a message upload, no further picture is uploaded, the message is
 not sent and it stays in its draft. A reply to a line of the assistant chat does
 the same and leaves no failed row. A reply label to a thread is refused at once.
-An open thread or first message closes with its next reading, within about five
-seconds. A new name on an open connection can go unnoticed for up to 30 seconds.
+An open thread closes with its next reading, within about five seconds. A first
+message closes with the next reading of the list or its next edit. The list is
+read again after about five seconds, or after up to a minute in a tab that is
+told of list changes. A new name on an open connection can go unnoticed for up to 30 seconds.
 Until then the earlier words stay visible, and a message sent to an agent chat
 goes out under the new account. A host that names no account, for example one
 with several allowed logins, cannot tell them apart.
 
 Immediately before a message goes to a registered thread, a fresh contextual
 `thread.show` must name the original stream and generation as both chat and
-lead. Otherwise nothing is sent and the draft stays:
-
-| Reading | Message |
-| --- | --- |
-| Another agent, or no longer an open registered thread | The thread’s agent changed. |
-| No valid reading, or another account or connection | Couldn’t verify the thread’s agent. Your draft is saved. |
+lead. Otherwise nothing is sent, the words stay in the draft and the box says
+"Not sent". The message is the same for another agent, a thread that is no
+longer an open registered thread, a reading that is not valid, and another
+account or connection.
 
 A saved thread message that never left this device offers Retry and discard.
 Retry keeps its request ID. With an uncertain receipt neither is offered. The
@@ -3924,11 +3948,12 @@ its draft stay mounted while the panel is open. Status reads use
 ordinary thread ID. The current objective, checks, result and freshness are
 independent of the descending authored event page. The decisions filter and
 authored event log have independent exclusive `before` cursors; the ordinary
-timeline still uses its own `after_key`. Unknown freshness and denied optional
-reads have explicit display states. Neither opening the panel nor reading a
+timeline still uses its own `after_key`. A status read that fails or is
+denied shows "Status unavailable" with "Try again". Without a known save time
+the "Updated" line is left out. Neither opening the panel nor reading a
 source initiates a turn.
 
-In a registered Chat, linked Home questions and publications appear in time
+In a registered Chat, linked Home messages and publications appear in time
 order alongside the native messages. They are read only. The composer still
 sends to the registered chat. Only a fresh, authorized full timeline supplies
 these rows. The view identifies them by source stream, kind and ID, so two
@@ -3939,12 +3964,14 @@ Opening the view, returning to the foreground and reconnecting refresh the
 links. The open view also checks again five seconds after each refresh. It
 rechecks older loaded rows even when the thread revision stays the same.
 A correction removes the withdrawn rows and closes any picture they showed.
-A failed or denied read clears the linked history.
+A denied read or a lost connection clears the linked history. After a read
+that only failed, for example by a timeout, the rows stay until the next read,
+unless a change on the thread had put them in doubt.
 
 A saved objective, decision or check also reads as one line in the
 conversation, right after its source message: `Objective set`, `Decision`,
 `Superseded`, or for a check `Met` with a tick or `Open` with a ring, then the
-full saved text, and for a decision `P<sequence>`. Lines under one message run
+full saved text. Lines under one message run
 in sequence order. Opening a line shows the source message's full text; a
 preview row's line does not open. Lines come only from facts the client already
 holds (the current values and the status pages it has loaded). The conversation
