@@ -35,7 +35,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 - If the service refuses a model change for your assistant during startup or shutdown, the command asks you to try again later. A request that reaches the service after startup runs normally. The command checks for an unfinished change before confirming that your assistant already uses the model you chose.
 - Model comparisons now show how many samples were dropped since startup and make clear that they track model choices, not delivery. A client can recognize its own thread agent change after a lost reply by reading `replacement.request_id` with the same operator login.
-- A scheduled job of your assistant keeps running when its work item is parked or finished. Before, it failed at its next run. Pause or remove the job to end it.
+- A scheduled job of your assistant keeps running when its work item is parked or finished. Before, it failed at its next run. Pause or remove the job to end it. While the item’s lane is parked or closed, the job waits, as before.
 - The help for `agent-orch account --timeout` shows the real waiting times. A new sign-in waits up to 415 seconds, so you no longer cut it short by trusting the help.
 - The help for `agent-orch spawn --resume` names Cursor too. Reopening a closed Cursor agent already worked.
 - The settings check lists the settings for videos and for keeping old chats by name, each as set or not set.
