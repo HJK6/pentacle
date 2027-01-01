@@ -1,0 +1,1308 @@
+{
+ "schema": "design_comments_v1",
+ "note": "Real replies from the daemon's design review comment verbs (spec_pentacle__design_review_anchored_comments_2026_12), recorded by tests/test_design_review_fixture.py. Times are placeholders. Requests omit the connection's auth, named in `auth` instead: operator is a phone or Web operator connection, seat a verified agent seat token.",
+ "question_id": "q-fixture-design",
+ "asset_id": "design-review-q-fixture-design",
+ "revision_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "screens": [
+  {
+   "view_id": "overview",
+   "title": "Overview",
+   "w": 1440,
+   "h": 900
+  },
+  {
+   "view_id": "detail",
+   "title": "Project detail",
+   "w": 1440,
+   "h": 900
+  }
+ ],
+ "ask_reply_comments_asset_id": "design-review-q-fixture-design",
+ "update_frame": {
+  "type": "design_review.update",
+  "asset_id": "design-review-q-fixture-design",
+  "question_id": "q-fixture-design"
+ },
+ "answer_sent": {
+  "custom_text": "4 comments"
+ },
+ "answer_recorded": {
+  "custom_text": "5 comments"
+ },
+ "steps": [
+  {
+   "name": "list-empty",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comments.list",
+    "request_id": "list-empty",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comments.list.ok",
+    "request_id": "list-empty",
+    "asset_id": "design-review-q-fixture-design",
+    "session_key": {
+     "host": "fixture",
+     "session_name": "v2-test",
+     "stream_id": "fixture:v2-test"
+    },
+    "design_review": {
+     "schema_version": 1,
+     "question_id": "q-fixture-design",
+     "revision_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "open": true
+    },
+    "comments": []
+   }
+  },
+  {
+   "name": "add-pin",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.62,
+     "y": 0.18
+    },
+    "body": "Let me switch weeks here.",
+    "client_ref": "web-1",
+    "request_id": "add-pin",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-pin",
+    "comment": {
+     "comment_id": "7d99f9b5-b7a4-5c5e-abb0-d8750718cca0",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-1",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Let me switch weeks here.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:00.000000Z",
+     "updated_at": "2026-12-23T10:00:00.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.62,
+      "y": 0.18
+     }
+    }
+   }
+  },
+  {
+   "name": "add-pin-retry",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.62,
+     "y": 0.18
+    },
+    "body": "Let me switch weeks here.",
+    "client_ref": "web-1",
+    "request_id": "add-pin-retry",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-pin-retry",
+    "comment": {
+     "comment_id": "7d99f9b5-b7a4-5c5e-abb0-d8750718cca0",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-1",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Let me switch weeks here.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:00.000000Z",
+     "updated_at": "2026-12-23T10:00:00.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.62,
+      "y": 0.18
+     }
+    }
+   }
+  },
+  {
+   "name": "add-to-pin",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "pin-1",
+    "body": "Keep the label short.",
+    "client_ref": "web-2",
+    "request_id": "add-to-pin",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-to-pin",
+    "comment": {
+     "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-1",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Keep the label short.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:01.000000Z",
+     "updated_at": "2026-12-23T10:00:01.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.62,
+      "y": 0.18
+     }
+    }
+   }
+  },
+  {
+   "name": "add-pin-second",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.25,
+     "y": 0.7
+    },
+    "body": "Show the split by project.",
+    "client_ref": "web-3",
+    "request_id": "add-pin-second",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-pin-second",
+    "comment": {
+     "comment_id": "a1df6593-7e52-541e-96ca-acc26a93e325",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-2",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Show the split by project.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:02.000000Z",
+     "updated_at": "2026-12-23T10:00:02.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.25,
+      "y": 0.7
+     }
+    }
+   }
+  },
+  {
+   "name": "add-pin-other-screen",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "detail",
+     "x": 0.5,
+     "y": 0.5
+    },
+    "body": "Only for this project.",
+    "client_ref": "phone-1",
+    "request_id": "add-pin-other-screen",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-pin-other-screen",
+    "comment": {
+     "comment_id": "2b3a53a4-9c89-5fa0-9f4c-c8e4538827fb",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "detail",
+     "block_id": "pin-3",
+     "run_index": null,
+     "excerpt": "Project detail",
+     "body": "Only for this project.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:03.000000Z",
+     "updated_at": "2026-12-23T10:00:03.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "detail",
+      "x": 0.5,
+      "y": 0.5
+     }
+    }
+   }
+  },
+  {
+   "name": "add-whole",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "section_id": "design",
+    "block_id": "whole",
+    "body": "Keep this layout.",
+    "client_ref": "web-4",
+    "request_id": "add-whole",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-whole",
+    "comment": {
+     "comment_id": "0eedbcdf-8204-5e53-a67c-b57e3a6897c0",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "design",
+     "block_id": "whole",
+     "run_index": null,
+     "excerpt": "Whole design",
+     "body": "Keep this layout.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:04.000000Z",
+     "updated_at": "2026-12-23T10:00:04.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": null
+    }
+   }
+  },
+  {
+   "name": "edit",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.edit",
+    "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+    "body": "Keep the label to one word.",
+    "request_id": "edit",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.edit.ok",
+    "request_id": "edit",
+    "comment": {
+     "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-1",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Keep the label to one word.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:01.000000Z",
+     "updated_at": "2026-12-23T10:00:05.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.62,
+      "y": 0.18
+     }
+    }
+   }
+  },
+  {
+   "name": "add-to-delete",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "detail",
+     "x": 0.1,
+     "y": 0.1
+    },
+    "body": "Never mind.",
+    "client_ref": "web-5",
+    "request_id": "add-to-delete",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "add-to-delete",
+    "comment": {
+     "comment_id": "64e0826d-fa16-5acc-ae6c-0c6c9c34b0e4",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "detail",
+     "block_id": "pin-4",
+     "run_index": null,
+     "excerpt": "Project detail",
+     "body": "Never mind.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:06.000000Z",
+     "updated_at": "2026-12-23T10:00:06.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "detail",
+      "x": 0.1,
+      "y": 0.1
+     }
+    }
+   }
+  },
+  {
+   "name": "delete-last-of-pin",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.delete",
+    "comment_id": "64e0826d-fa16-5acc-ae6c-0c6c9c34b0e4",
+    "request_id": "delete-last-of-pin",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.delete.ok",
+    "request_id": "delete-last-of-pin",
+    "comment": {
+     "comment_id": "64e0826d-fa16-5acc-ae6c-0c6c9c34b0e4",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "detail",
+     "block_id": "pin-4",
+     "run_index": null,
+     "excerpt": "Project detail",
+     "body": "Never mind.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:06.000000Z",
+     "updated_at": "2026-12-23T10:00:06.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "detail",
+      "x": 0.1,
+      "y": 0.1
+     }
+    }
+   }
+  },
+  {
+   "name": "retry-after-delete",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "detail",
+     "x": 0.1,
+     "y": 0.1
+    },
+    "body": "Never mind.",
+    "client_ref": "web-5",
+    "request_id": "retry-after-delete",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "retry-after-delete",
+    "comment": {
+     "comment_id": "64e0826d-fa16-5acc-ae6c-0c6c9c34b0e4",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "detail",
+     "block_id": "pin-4",
+     "run_index": null,
+     "excerpt": "Project detail",
+     "body": "Never mind.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:06.000000Z",
+     "updated_at": "2026-12-23T10:00:06.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "detail",
+      "x": 0.1,
+      "y": 0.1
+     }
+    }
+   }
+  },
+  {
+   "name": "retry-with-other-text",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.62,
+     "y": 0.18
+    },
+    "body": "Let me switch months here.",
+    "client_ref": "web-1",
+    "request_id": "retry-with-other-text",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.add.ok",
+    "request_id": "retry-with-other-text",
+    "comment": {
+     "comment_id": "7d99f9b5-b7a4-5c5e-abb0-d8750718cca0",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-1",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Let me switch weeks here.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:00.000000Z",
+     "updated_at": "2026-12-23T10:00:00.000000Z",
+     "resolved": false,
+     "resolved_by": null,
+     "resolved_at": null,
+     "resolution_note": null,
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.62,
+      "y": 0.18
+     }
+    }
+   }
+  },
+  {
+   "name": "list",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comments.list",
+    "request_id": "list",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comments.list.ok",
+    "request_id": "list",
+    "asset_id": "design-review-q-fixture-design",
+    "session_key": {
+     "host": "fixture",
+     "session_name": "v2-test",
+     "stream_id": "fixture:v2-test"
+    },
+    "design_review": {
+     "schema_version": 1,
+     "question_id": "q-fixture-design",
+     "revision_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "open": true
+    },
+    "comments": [
+     {
+      "comment_id": "7d99f9b5-b7a4-5c5e-abb0-d8750718cca0",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-1",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Let me switch weeks here.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:00.000000Z",
+      "updated_at": "2026-12-23T10:00:00.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.62,
+       "y": 0.18
+      }
+     },
+     {
+      "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-1",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Keep the label to one word.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:01.000000Z",
+      "updated_at": "2026-12-23T10:00:05.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.62,
+       "y": 0.18
+      }
+     },
+     {
+      "comment_id": "a1df6593-7e52-541e-96ca-acc26a93e325",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-2",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Show the split by project.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:02.000000Z",
+      "updated_at": "2026-12-23T10:00:02.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.25,
+       "y": 0.7
+      }
+     },
+     {
+      "comment_id": "2b3a53a4-9c89-5fa0-9f4c-c8e4538827fb",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "detail",
+      "block_id": "pin-3",
+      "run_index": null,
+      "excerpt": "Project detail",
+      "body": "Only for this project.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:03.000000Z",
+      "updated_at": "2026-12-23T10:00:03.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "detail",
+       "x": 0.5,
+       "y": 0.5
+      }
+     },
+     {
+      "comment_id": "0eedbcdf-8204-5e53-a67c-b57e3a6897c0",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "design",
+      "block_id": "whole",
+      "run_index": null,
+      "excerpt": "Whole design",
+      "body": "Keep this layout.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:04.000000Z",
+      "updated_at": "2026-12-23T10:00:04.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "list-as-asker",
+   "auth": "seat",
+   "request": {
+    "type": "asset.comments.list",
+    "request_id": "list-as-asker",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comments.list.ok",
+    "request_id": "list-as-asker",
+    "asset_id": "design-review-q-fixture-design",
+    "session_key": {
+     "host": "fixture",
+     "session_name": "v2-test",
+     "stream_id": "fixture:v2-test"
+    },
+    "design_review": {
+     "schema_version": 1,
+     "question_id": "q-fixture-design",
+     "revision_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "open": true
+    },
+    "comments": [
+     {
+      "comment_id": "7d99f9b5-b7a4-5c5e-abb0-d8750718cca0",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-1",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Let me switch weeks here.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:00.000000Z",
+      "updated_at": "2026-12-23T10:00:00.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.62,
+       "y": 0.18
+      }
+     },
+     {
+      "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-1",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Keep the label to one word.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:01.000000Z",
+      "updated_at": "2026-12-23T10:00:05.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.62,
+       "y": 0.18
+      }
+     },
+     {
+      "comment_id": "a1df6593-7e52-541e-96ca-acc26a93e325",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-2",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Show the split by project.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:02.000000Z",
+      "updated_at": "2026-12-23T10:00:02.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.25,
+       "y": 0.7
+      }
+     },
+     {
+      "comment_id": "2b3a53a4-9c89-5fa0-9f4c-c8e4538827fb",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "detail",
+      "block_id": "pin-3",
+      "run_index": null,
+      "excerpt": "Project detail",
+      "body": "Only for this project.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:03.000000Z",
+      "updated_at": "2026-12-23T10:00:03.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "detail",
+       "x": 0.5,
+       "y": 0.5
+      }
+     },
+     {
+      "comment_id": "0eedbcdf-8204-5e53-a67c-b57e3a6897c0",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "design",
+      "block_id": "whole",
+      "run_index": null,
+      "excerpt": "Whole design",
+      "body": "Keep this layout.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:04.000000Z",
+      "updated_at": "2026-12-23T10:00:04.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "resolve-as-asker",
+   "auth": "seat",
+   "request": {
+    "type": "asset.comment.resolve",
+    "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+    "note": "Shortened",
+    "request_id": "resolve-as-asker",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comment.resolve.ok",
+    "request_id": "resolve-as-asker",
+    "comment": {
+     "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+     "host": "fixture",
+     "session_name": "v2-test",
+     "asset_id": "design-review-q-fixture-design",
+     "section_id": "overview",
+     "block_id": "pin-1",
+     "run_index": null,
+     "excerpt": "Overview",
+     "body": "Keep the label to one word.",
+     "author": "operator",
+     "created_at": "2026-12-23T10:00:01.000000Z",
+     "updated_at": "2026-12-23T10:00:07.000000Z",
+     "resolved": true,
+     "resolved_by": "fixture:v2-test",
+     "resolved_at": "2026-12-23T10:00:07.000000Z",
+     "resolution_note": "Shortened",
+     "parent_comment_id": null,
+     "anchor": {
+      "v": 1,
+      "view_id": "overview",
+      "x": 0.62,
+      "y": 0.18
+     }
+    }
+   }
+  },
+  {
+   "name": "refuse-anchor-invalid",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 1.5,
+     "y": 0.2
+    },
+    "request_id": "refuse-anchor-invalid",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-anchor-invalid",
+    "error_code": "design_anchor_invalid",
+    "error": "design_anchor_invalid"
+   }
+  },
+  {
+   "name": "refuse-anchor-unknown-key",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.5,
+     "y": 0.2,
+     "label": "Date"
+    },
+    "request_id": "refuse-anchor-unknown-key",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-anchor-unknown-key",
+    "error_code": "design_anchor_invalid",
+    "error": "design_anchor_invalid"
+   }
+  },
+  {
+   "name": "refuse-anchor-huge-integer",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+     "y": 0.2
+    },
+    "request_id": "refuse-anchor-huge-integer",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-anchor-huge-integer",
+    "error_code": "design_anchor_invalid",
+    "error": "design_anchor_invalid"
+   }
+  },
+  {
+   "name": "refuse-anchor-on-append",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "pin-1",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.5,
+     "y": 0.2
+    },
+    "request_id": "refuse-anchor-on-append",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-anchor-on-append",
+    "error_code": "design_anchor_invalid",
+    "error": "design_anchor_invalid"
+   }
+  },
+  {
+   "name": "refuse-view-unknown",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "settings",
+     "x": 0.5,
+     "y": 0.2
+    },
+    "request_id": "refuse-view-unknown",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-view-unknown",
+    "error_code": "design_view_unknown",
+    "error": "design_view_unknown"
+   }
+  },
+  {
+   "name": "refuse-pin-gone",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "pin-4",
+    "body": "x",
+    "request_id": "refuse-pin-gone",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-pin-gone",
+    "error_code": "design_pin_gone",
+    "error": "design_pin_gone"
+   }
+  },
+  {
+   "name": "refuse-reserved-publish",
+   "auth": "operator",
+   "request": {
+    "type": "asset.publish",
+    "stream_id": "fixture:v2-test",
+    "title": "x",
+    "content_type": "report",
+    "body": "{}",
+    "request_id": "refuse-reserved-publish",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-reserved-publish",
+    "error_code": "asset_id_reserved",
+    "error": "asset_id_reserved"
+   }
+  },
+  {
+   "name": "refuse-reserved-delete",
+   "auth": "operator",
+   "request": {
+    "type": "asset.delete",
+    "stream_id": "fixture:v2-test",
+    "request_id": "refuse-reserved-delete",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-reserved-delete",
+    "error_code": "asset_id_reserved",
+    "error": "asset_id_reserved"
+   }
+  },
+  {
+   "name": "refuse-operator-only",
+   "auth": "seat",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "pin-1",
+    "body": "x",
+    "request_id": "refuse-operator-only",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-operator-only",
+    "error_code": "design_review_operator_only",
+    "error": "design_review_operator_only"
+   }
+  },
+  {
+   "name": "refuse-unrelated-seat",
+   "auth": "other seat",
+   "request": {
+    "type": "asset.comments.list",
+    "request_id": "refuse-unrelated-seat",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-unrelated-seat",
+    "error_code": "asset_unauthorized",
+    "error": "asset_unauthorized"
+   }
+  },
+  {
+   "name": "refuse-unavailable",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comments.list",
+    "request_id": "refuse-unavailable",
+    "asset_id": "design-review-q-fixture-none"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-unavailable",
+    "error_code": "design_review_unavailable",
+    "error": "design_review_unavailable"
+   }
+  },
+  {
+   "name": "refuse-anchor-not-supported",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "asset_id": "fixture-report",
+    "stream_id": "fixture:v2-test",
+    "section_id": "s1",
+    "block_id": "b1",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.5,
+     "y": 0.5
+    },
+    "request_id": "refuse-anchor-not-supported"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-anchor-not-supported",
+    "error_code": "anchor_not_supported",
+    "error": "anchor_not_supported"
+   }
+  },
+  {
+   "name": "refuse-pins-full",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "new",
+    "body": "x",
+    "anchor": {
+     "v": 1,
+     "view_id": "overview",
+     "x": 0.5,
+     "y": 0.5
+    },
+    "request_id": "refuse-pins-full",
+    "asset_id": "design-review-q-fixture-full"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-pins-full",
+    "error_code": "design_pins_full",
+    "error": "design_pins_full"
+   }
+  },
+  {
+   "name": "refuse-closed",
+   "auth": "operator",
+   "request": {
+    "type": "asset.comment.add",
+    "block_id": "pin-1",
+    "body": "x",
+    "request_id": "refuse-closed",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.error",
+    "request_id": "refuse-closed",
+    "error_code": "design_review_closed",
+    "error": "design_review_closed"
+   }
+  },
+  {
+   "name": "list-after-answer",
+   "auth": "seat",
+   "request": {
+    "type": "asset.comments.list",
+    "request_id": "list-after-answer",
+    "asset_id": "design-review-q-fixture-design"
+   },
+   "reply": {
+    "type": "asset.comments.list.ok",
+    "request_id": "list-after-answer",
+    "asset_id": "design-review-q-fixture-design",
+    "session_key": {
+     "host": "fixture",
+     "session_name": "v2-test",
+     "stream_id": "fixture:v2-test"
+    },
+    "design_review": {
+     "schema_version": 1,
+     "question_id": "q-fixture-design",
+     "revision_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "open": false
+    },
+    "comments": [
+     {
+      "comment_id": "7d99f9b5-b7a4-5c5e-abb0-d8750718cca0",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-1",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Let me switch weeks here.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:00.000000Z",
+      "updated_at": "2026-12-23T10:00:00.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.62,
+       "y": 0.18
+      }
+     },
+     {
+      "comment_id": "be3248fd-18d4-5f6b-b19d-808354e42369",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-1",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Keep the label to one word.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:01.000000Z",
+      "updated_at": "2026-12-23T10:00:07.000000Z",
+      "resolved": true,
+      "resolved_by": "fixture:v2-test",
+      "resolved_at": "2026-12-23T10:00:07.000000Z",
+      "resolution_note": "Shortened",
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.62,
+       "y": 0.18
+      }
+     },
+     {
+      "comment_id": "a1df6593-7e52-541e-96ca-acc26a93e325",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "overview",
+      "block_id": "pin-2",
+      "run_index": null,
+      "excerpt": "Overview",
+      "body": "Show the split by project.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:02.000000Z",
+      "updated_at": "2026-12-23T10:00:02.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "overview",
+       "x": 0.25,
+       "y": 0.7
+      }
+     },
+     {
+      "comment_id": "2b3a53a4-9c89-5fa0-9f4c-c8e4538827fb",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "detail",
+      "block_id": "pin-3",
+      "run_index": null,
+      "excerpt": "Project detail",
+      "body": "Only for this project.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:03.000000Z",
+      "updated_at": "2026-12-23T10:00:03.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": {
+       "v": 1,
+       "view_id": "detail",
+       "x": 0.5,
+       "y": 0.5
+      }
+     },
+     {
+      "comment_id": "0eedbcdf-8204-5e53-a67c-b57e3a6897c0",
+      "host": "fixture",
+      "session_name": "v2-test",
+      "asset_id": "design-review-q-fixture-design",
+      "section_id": "design",
+      "block_id": "whole",
+      "run_index": null,
+      "excerpt": "Whole design",
+      "body": "Keep this layout.",
+      "author": "operator",
+      "created_at": "2026-12-23T10:00:04.000000Z",
+      "updated_at": "2026-12-23T10:00:04.000000Z",
+      "resolved": false,
+      "resolved_by": null,
+      "resolved_at": null,
+      "resolution_note": null,
+      "parent_comment_id": null,
+      "anchor": null
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -38,6 +38,10 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - On Web, the page loads faster after the service restarts: it reads again only the lane on screen. Other lanes are read when you open them.
 - On Web, a thread you opened before shows everything at once: messages, objective, decisions, questions and the message box. Your reading place stays. A thread opened for the first time appears in one step instead of piece by piece.
 
+### Design reviews
+
+- Comments on a design review are saved with their place on the screen, and the agent that asked reads them there. Everyone who is signed in can read and write them. They appear in the Web’s and the phone’s own updates.
+
 ### Setup and work
 
 - If the service refuses a model change for your assistant during startup or shutdown, the command asks you to try again later. A request that reaches the service after startup runs normally. The command checks for an unfinished change before confirming that your assistant already uses the model you chose.

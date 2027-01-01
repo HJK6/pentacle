@@ -1682,6 +1682,25 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
             self._require_open()
             return self._get_agent_question_locked(question_id)
 
+    def with_question_open(self, question_id: str, fn, *, now: str | None = None):
+        """Run ``fn(question, is_open)`` under this store's lock.
+
+        Every answer, cancellation and expiry takes the same lock, so none can commit between the
+        check and what ``fn`` writes elsewhere (a design review's comments). Open means the question
+        and its notification are open and its deadline, if any, has not passed. ``fn`` must not call
+        back into this store.
+        """
+        with self._lock:
+            self._require_open()
+            question = self._get_agent_question_locked(question_id)
+            is_open = False
+            if question is not None and question.get("state") == QUESTION_STATE_OPEN:
+                row = self._conn.execute("SELECT state, expires_at FROM notifications WHERE notification_id=?",
+                                         (question.get("notification_id"),)).fetchone()
+                is_open = (row is not None and row["state"] == STATE_OPEN
+                           and (not row["expires_at"] or _parse_iso(row["expires_at"]) > _parse_iso(now or _iso_now())))
+            return fn(question, is_open)
+
     def bound_report_review_exists(self, origin, publisher, asset_id, revision, *, include_open=False):
         """Check a single publication without loading other questions or their answers."""
         with self._lock:
@@ -2823,7 +2842,12 @@ class NotificationStore(ErrorNotificationMixin, SecretViewStoreMixin):
                     raise InvalidNotification("report preflight requires a normalized answer")
                 raise ReportPreflightPassed()
             if before_report_answer is not None and normalized_answer is not None:
-                before_report_answer(normalized_answer)
+                # A design review's hook returns the answer text with its stored comment count, and that count.
+                text, comments = before_report_answer(normalized_answer) or (None, 0)
+                if text and isinstance(normalized_answer.get("custom_text"), str):
+                    resolution["custom_text"] = normalized_answer["custom_text"] = text
+                if comments:
+                    resolution["design_comments"] = comments
             resolution_json = json.dumps(resolution)
             if not self._conn.in_transaction:
                 self._conn.execute("BEGIN IMMEDIATE")

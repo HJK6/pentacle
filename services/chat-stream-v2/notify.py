@@ -52,6 +52,7 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
+from _shared import design_review
 from _shared.report_review import ReviewError
 from _shared import secret_view as sv
 from secret_view_ask import SecretViewNotify
@@ -986,6 +987,14 @@ class Notify(SecretViewNotify):
             return [raw_value]
         return []
 
+    async def design_comments_line(self, question_id: str) -> str:
+        """Where to read an answered review's comments, for an answer that reaches the front desk as a chat message."""
+        await self._await_ready()  # The front desk's queue recovers before this store starts.
+        question = await self._db.call("get_agent_question", question_id)
+        record = await self._db.call("get_notification", question["notification_id"]) if question else None
+        count = ((record or {}).get("resolution") or {}).get("design_comments")
+        return _comments_line(count, design_review.asset_id_for(question_id)) if count else ""
+
     def _answer_payload(self, record: dict) -> dict | None:
         if record.get("state") not in TERMINAL_STATES:
             return None
@@ -1026,7 +1035,7 @@ class Notify(SecretViewNotify):
         elif isinstance(action, dict) and "value" in action:
             payload["value"] = action["value"]
         for key in ("actor_class", "actor_stream_id", "actor_client", "actor_verified", "claimed_by", "source",
-                    "plan_revision"):
+                    "plan_revision", "design_comments"):
             if key in resolution:
                 payload[key] = resolution[key]
         return payload
@@ -1194,6 +1203,9 @@ class Notify(SecretViewNotify):
             return
         nid = str(record["notification_id"])
         tell_id = ANSWER_TELL_ID_PREFIX + nid
+        if answer.get("design_comments"):
+            question = await self._agent_question_for_notification(record)
+            answer["comments_asset_id"] = design_review.asset_id_for(question["question_id"])
         body = build_message_envelope("notification_answer", notice_id=tell_id, body=_answer_back_text(answer))
         row = await self._enqueue_owned_notice(NOTICE_KIND_NOTIFICATION_ANSWER, tell_id, body, owner)
         if row.get("created"):
@@ -1824,6 +1836,10 @@ class Notify(SecretViewNotify):
         return cleared
 
     def _report_guard(self, question, *, recovering_home_answer=False):
+        if design_review.card_design(question) is not None and hasattr(self.report_assets, "design_answered"):
+            question_id = str(question.get("question_id") or "")
+            # Counts the review's comments inside the answer's acceptance; writes nothing (Contract 11).
+            return lambda answer: self.report_assets.design_answered(question_id, answer)
         report = _card_report((question or {}).get("envelope"))
         guard = getattr(self.report_assets, "answer_guard", None)
         if not report or guard is None:
@@ -2137,10 +2153,12 @@ class Notify(SecretViewNotify):
                 return self._prompt_error(request_id, "prompt_question_replay_conflict",
                                           question_id=question_id)
             await thread_assets.finish_admission(self.thread_ledger, existing, "question")
+            binding = await self._bind_design_review(existing) if existing.get("state") == "open" else None
             client_notification = await self._serialize(existing_notification)
             return {
                 "type": "prompt.ask.ok", "request_id": request_id, "ok": True,
                 "question": _without_plan(existing), "notification": client_notification,
+                **self._comments_asset(binding),
             }
         if plan_revision_of({"envelope": envelope}) is not None and not self.plan_cards_on:
             return self._plan_disabled(request_id, question_id)
@@ -2184,6 +2202,8 @@ class Notify(SecretViewNotify):
         if previous is not None:
             await self._question_replaced(previous)
         await thread_assets.finish_admission(self.thread_ledger, question, "question")
+        # After the question row exists and before it is delivered. A failure still delivers it.
+        binding = await self._bind_design_review(question)
         notification = await self._db.call("get_notification", str(question.get("notification_id") or ""))
         client_notification = await self._serialize(notification)
         # Checked once more immediately before the send, with nothing awaited in between: a card over since the
@@ -2200,6 +2220,7 @@ class Notify(SecretViewNotify):
         return {
             "type": "prompt.ask.ok", "request_id": request_id, "ok": True,
             "question": _without_plan(question), "notification": client_notification,
+            **self._comments_asset(binding),
         }
 
     async def _question_replaced(self, question_id: str) -> None:
@@ -2208,6 +2229,58 @@ class Notify(SecretViewNotify):
         record = await self._db.call("get_notification", str(question["notification_id"]))
         await self._question_guard_changed(record)
         await self._broadcast_notification_by_id(record["notification_id"])
+
+    async def _bind_design_review(self, question: dict) -> dict | None:
+        """The review's comment binding, created if absent. Any failure leaves the review without one."""
+        if design_review.card_design(question) is None or not hasattr(self.report_assets, "bind_design_review"):
+            return None
+        try:
+            return await self.report_assets.bind_design_review(question)
+        except Exception as exc:  # noqa: BLE001 - the question is delivered either way
+            log.error("design review binding not created question_id=%s error=%s",
+                      question.get("question_id"), type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _comments_asset(binding: dict | None) -> dict:
+        return {"comments_asset_id": binding["asset_id"]} if binding else {}
+
+    async def design_review_question(self, asset_id: str) -> dict | None:
+        """The design review question a reserved asset id names, if it exists."""
+        question = await self._db.call("get_agent_question", asset_id[len(design_review.PREFIX):])
+        return question if design_review.card_design(question) is not None else None
+
+    async def design_guarded(self, asset_id: str, fn):
+        """Run ``fn(question, is_open)`` under the notification store's lock (``with_question_open``)."""
+        def run(question, is_open):
+            if design_review.card_design(question) is None:
+                question, is_open = None, False
+            return fn(question, is_open)
+        return await self._db.call("with_question_open", asset_id[len(design_review.PREFIX):], run)
+
+    async def design_review_seats(self, question: dict | None, binding: dict | None) -> set[str]:
+        """Seats that may list and resolve a review's comments: the asker and where its answer goes."""
+        seats = {binding["stream_id"]} if binding else set()
+        if question is None:
+            return seats
+        producer = _nullable_text(question.get("producer_stream_id"))
+        seats.add(producer)
+        if origin := question.get("origin_thread_id"):
+            handler = await thread_assets.answer_handler(self.thread_ledger, origin, question)
+            if handler:
+                seats.add(handler["stream_id"])
+        else:
+            seats.add((await self._effective_host_owner(producer, self._stored_generation(question)))[0])
+        from thread_direct import reserved_name
+        if self.thread_ledger and reserved_name(producer):
+            from thread_direct_answers import recipient
+            nid = str(question.get("notification_id") or "")
+            target = await self.thread_ledger.write(lambda conn: recipient(conn, nid, producer))
+            if target is not None:
+                seats.add(target["stream_id"])
+        if _is_assistant_composite_question(question):
+            seats.add(await self._bound_assistant_stream_id())
+        return {seat for seat in seats if seat}
 
     @staticmethod
     def _prompt_notice_material(envelope: dict, actions: object) -> dict[str, Any]:
@@ -3768,6 +3841,10 @@ class Notify(SecretViewNotify):
         return normalized_envelope, normalized_actions
 
 
+def _comments_line(count: int, asset_id: str) -> str:
+    return f"comments={count}, read them with: agent-orch asset comments {asset_id}"
+
+
 def _answer_back_text(answer: dict) -> str:
     """A readable pane message carrying the operator's answer to the asking
     agent (v2's one-injection-path replacement for v1's peer-queue
@@ -3784,6 +3861,9 @@ def _answer_back_text(answer: dict) -> str:
         return key + "=" + value
 
     parts = ["[notification.answer]", f"notification_id={answer.get('notification_id')}"]
+    if answer.get("comments_asset_id"):
+        # Before the words, which a long answer may cut. Clients show the words alone.
+        parts.append(_comments_line(answer["design_comments"], answer["comments_asset_id"]))
     if answer.get("selections"):
         parts.append(answer_field("answer", ", ".join(str(s) for s in answer["selections"])))
     if isinstance(answer.get("text"), str):

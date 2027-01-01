@@ -129,6 +129,37 @@ def test_missing_attachment_pointer_fails_despite_readable_database(tmp_path):
         recovery_drill.validate_copy(state)
 
 
+def _comment(conn, comment_id, asset_id):
+    conn.execute("INSERT INTO asset_comments (comment_id, host, session_name, asset_id, section_id, block_id, excerpt,"
+                 " body, author, created_at, updated_at) VALUES (?, 'fixture', 'v2-test', ?, 'overview', 'pin-1',"
+                 " 'Overview', 'Fixture comment', 'operator', 'x', 'x')", (comment_id, asset_id))
+
+
+def test_design_review_comments_are_referenced_by_their_binding(tmp_path):
+    state = _seed(tmp_path / "state")
+    with closing(sqlite3.connect(state / "assets.db")) as conn, conn:
+        conn.execute("INSERT INTO design_review_bindings (asset_id, question_id, stream_id, host, session_name,"
+                     " project_id, design_id, revision_id, screens, created_at) VALUES ('design-review-q', 'q',"
+                     " 'fixture:v2-test', 'fixture', 'v2-test', 'p', 'd', ?, '[]', 'x')", ("a" * 64,))
+        _comment(conn, "c-bound", "design-review-q")
+    assert recovery_drill.validate_copy(state)["references"]["asset_comments"] == {"missing": 0}
+    with closing(sqlite3.connect(state / "assets.db")) as conn, conn:
+        _comment(conn, "c-orphan", "design-review-other")
+    with pytest.raises(recovery_drill.DrillFailed, match="reference:asset_comments"):
+        recovery_drill.validate_copy(state)
+
+
+def test_a_copy_made_before_bindings_is_still_checked(tmp_path):
+    state = _seed(tmp_path / "state")
+    with closing(sqlite3.connect(state / "assets.db")) as conn, conn:
+        conn.execute("DROP TABLE design_review_bindings")
+    assert recovery_drill.validate_copy(state)["references"]["asset_comments"] == {"missing": 0}
+    with closing(sqlite3.connect(state / "assets.db")) as conn, conn:
+        _comment(conn, "c-orphan", "report-gone")
+    with pytest.raises(recovery_drill.DrillFailed, match="reference:asset_comments"):
+        recovery_drill.validate_copy(state)
+
+
 def test_wrong_public_projection_fails_with_underlying_rows_still_readable(tmp_path, monkeypatch):
     from work_lanes_projection import WorkLanesInventory
     state = _seed(tmp_path / "state")

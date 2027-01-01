@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import design_review
 from . import report_review as review
 from .asset_schema import (
     report_block_text,
@@ -332,6 +333,7 @@ class AssetStore:
                 for row in self._conn.execute("PRAGMA table_info(asset_comments)").fetchall()
             }
             review.install(self._conn, comment_columns)
+            design_review.install(self._conn, comment_columns)
             self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_assets_thread
                 ON assets(origin_thread_id) WHERE origin_thread_id IS NOT NULL""")
             self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_pending_report_thread
@@ -385,6 +387,8 @@ class AssetStore:
         asset_id: str | None = None,
         now: str | None = None,
     ) -> dict:
+        if design_review.reserved(asset_id):
+            raise design_review.DesignReviewError("asset_id_reserved")
         host = normalize_asset_identity(host)
         session_name = normalize_asset_identity(session_name)
         stream_id = normalize_asset_identity(stream_id)
@@ -518,6 +522,8 @@ class AssetStore:
                     and (not unresolved or (r["parent_comment_id"] or r["comment_id"]) not in resolved)]
 
     def review_write(self, record, actor, msg, question, *, home_answer_actor=None, desk=None):
+        if design_review.reserved(record.get("asset_id")):
+            raise design_review.DesignReviewError("asset_id_reserved")
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             current = self._get_locked(*review.row_key(record))
@@ -562,6 +568,8 @@ class AssetStore:
 
     def submit_bound_review(self, record, status):
         """Commit one standalone schema-1 decision and its existing outbox receipt together."""
+        if design_review.reserved(record.get("asset_id")):
+            raise design_review.DesignReviewError("asset_id_reserved")
         if status not in {"approved", "changes_requested"}:
             raise InvalidAsset("review requires approved or changes_requested")
         key = review.row_key(record)
@@ -882,6 +890,8 @@ class AssetStore:
         review_status: str,
         now: str | None = None,
     ) -> dict:
+        if design_review.reserved(asset_id):
+            raise design_review.DesignReviewError("asset_id_reserved")
         if review_status not in REVIEW_STATUSES:
             raise InvalidAsset("review_status must be one of: " + ", ".join(sorted(REVIEW_STATUSES)))
         ts = now or _iso_now()
@@ -1051,6 +1061,8 @@ class AssetStore:
 
     def delete_asset(self, *, host: str, session_name: str, asset_id: str) -> dict:
         """Delete an asset and all of its comments. Returns the deleted record."""
+        if design_review.reserved(asset_id):
+            raise design_review.DesignReviewError("asset_id_reserved")
         with self._lock:
             self._require_open()
             record = self._get_locked(host, session_name, asset_id)
@@ -1131,6 +1143,63 @@ class AssetStore:
             sql += " ORDER BY created_at ASC, comment_id ASC"
             rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [_comment_row_to_dict(row, asset_body=asset.get("body")) for row in rows]
+
+    # -- design review bindings (design_review.py) ----------------------------
+
+    def design_binding(self, *, asset_id: str) -> dict | None:
+        with self._lock:
+            self._require_open()
+            return design_review.get(self._conn, asset_id)
+
+    def bind_design_review(self, *, question: dict) -> dict | None:
+        """The question's binding, created if absent; None when it cannot exist."""
+        with self._lock, self._conn:
+            self._require_open()
+            self._conn.execute("BEGIN IMMEDIATE")
+            return design_review.bind(self._conn, question, _iso_now())
+
+    def design_comments(self, *, asset_id: str, unresolved_only: bool = False) -> list[dict]:
+        with self._lock:
+            self._require_open()
+            binding = design_review.get(self._conn, asset_id)
+            if binding is None:
+                raise design_review.DesignReviewError("design_review_unavailable")
+            return design_review.comments(self._conn, binding, unresolved=unresolved_only)
+
+    def design_comment(self, *, asset_id: str, verb: str, msg: dict, by: str = "operator") -> dict:
+        """One comment write. Every write but resolve is refused once the answer is recorded."""
+        with self._lock, self._conn:
+            self._require_open()
+            self._conn.execute("BEGIN IMMEDIATE")
+            binding = design_review.get(self._conn, asset_id)
+            if binding is None:
+                raise design_review.DesignReviewError("design_review_unavailable")
+            if verb == "asset.comment.resolve":
+                return design_review.resolve(self._conn, binding, msg, by, _iso_now())
+            if binding["answered_at"] is not None:
+                raise design_review.DesignReviewError("design_review_closed")
+            if verb == "asset.comment.add":
+                return design_review.add(self._conn, binding, msg, _iso_now())
+            if verb == "asset.comment.edit":
+                return design_review.edit(self._conn, binding, msg, _iso_now())
+            return design_review.delete(self._conn, binding, msg)
+
+    def design_answered(self, *, question_id: str, custom_text: object) -> tuple[str | None, int] | None:
+        """The stored count for the review's answer. Reads only: the answer is recorded first."""
+        with self._lock:
+            self._require_open()
+            binding = design_review.get(self._conn, design_review.asset_id_for(question_id))
+            if binding is None:
+                return None
+            return design_review.counted(self._conn, binding, custom_text)
+
+    def close_design_review(self, *, asset_id: str) -> dict | None:
+        """Repeat a closed question's state on its binding; idempotent."""
+        with self._lock, self._conn:
+            self._require_open()
+            self._conn.execute("BEGIN IMMEDIATE")
+            binding = design_review.get(self._conn, asset_id)
+            return design_review.close(self._conn, binding, _iso_now()) if binding else None
 
     def close(self) -> None:
         with self._lock:

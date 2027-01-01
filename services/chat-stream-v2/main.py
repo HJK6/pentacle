@@ -1068,6 +1068,7 @@ async def run(args: argparse.Namespace) -> int:
             broadcast=server.broadcast,
             question_operation=server._assistant_question_operation,
             question_answer=server._assistant_question_answer,
+            question_comments=server._assistant_question_comments,
             home_question_state=server._assistant_home_question_state,
             home_question_recover=server._recover_assistant_home_question,
             publication_attachments=server._assistant_publication_attachments,

@@ -6562,6 +6562,9 @@ class Server:
     async def _recover_assistant_home_question(self, stream_id: str, input_id: str, question_id: str) -> bool:
         return self.notify is not None and await self.notify.recover_home_question(stream_id, input_id, question_id)
 
+    async def _assistant_question_comments(self, question_id: str) -> str:
+        return await self.notify.design_comments_line(question_id) if self.notify is not None else ""
+
     async def _assistant_question_answer(
         self, question_id: str, body: str, source_msg: dict[str, Any],
     ) -> dict[str, Any]:

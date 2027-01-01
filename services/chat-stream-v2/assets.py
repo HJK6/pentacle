@@ -54,6 +54,7 @@ from _shared.assets_store import (
     normalize_asset_identity,
 )
 
+from _shared import design_review
 from _shared import report_review as review
 from _shared.notifications_store import NotificationResolutionInProgress
 import report_producer
@@ -77,6 +78,10 @@ _HANDLER_READS = {"asset.get", "asset.review.get", "asset.comments.list"}
 _HANDLER_WRITES = {"asset.comment.add", "asset.comment.resolve"}
 # Why the front desk may answer another seat's report; stored with each write.
 _DESK_REASON = "current_front_desk"
+# A design review's comment store answers only these, and only through its binding.
+_DESIGN_VERBS = {"asset.comments.list", "asset.comment.add", "asset.comment.edit", "asset.comment.delete",
+                 "asset.comment.resolve"}
+_DESIGN_WRITES = {"asset.comment.add", "asset.comment.edit", "asset.comment.delete"}
 
 
 class Assets:
@@ -347,6 +352,10 @@ class Assets:
         verb = str(msg.get("type") or "")
         try:
             await self._await_ready()
+            if design_review.reserved(_asset_id(msg)):
+                return await self._design_review(msg, request_id, verb)
+            if verb.startswith("asset.comment.") and msg.get("anchor") is not None:
+                raise review.ReviewError("anchor_not_supported")
             if verb in ("asset.health", "asset.list", "asset.read.set"):
                 return await getattr(self, "_" + verb.replace(".", "_"))(msg, request_id)
             # Match the outgoing handler fence used by lead.set and lead.clear.
@@ -940,6 +949,71 @@ class Assets:
         await self._broadcast_update(updated)
         return {"type": "asset.comments.send_to_chat.ok", "request_id": request_id,
                 "asset": asset_metadata(updated), "unresolved": len(unresolved), "delivery": delivery}
+
+    # -- design review comments (design_review.py) ----------------------------
+
+    async def _design_review(self, msg: dict, request_id: str, verb: str) -> dict:
+        """Comment verbs on a reserved id: found by id alone, whatever stream the caller names."""
+        if verb not in _DESIGN_VERBS:
+            raise review.ReviewError("asset_id_reserved")
+        operator = self._operator(msg)
+        if verb in _DESIGN_WRITES and not operator:
+            raise review.ReviewError("design_review_operator_only")
+        asset_id = _asset_id(msg)
+        if self.notify is None:
+            raise review.ReviewError("design_review_unavailable")
+        question = await self.notify.design_review_question(asset_id)
+        binding = await self._call("design_binding", asset_id=asset_id)
+        auth = msg.get("_auth_context") or {}
+        if not operator:
+            seats = await self.notify.design_review_seats(question, binding)
+            if (auth.get("token_verified") is not True or auth.get("scope") or auth.get("service_authenticated")
+                    or auth.get("stream_id") not in seats):
+                raise ValueError("asset_unauthorized")
+        by = "operator" if operator else msg["_auth_context"]["stream_id"]
+        store = self._store
+
+        def guarded(question, question_open):
+            # Under the notification lock: no answer, cancellation or expiry commits between the
+            # check of the question, the repair of its binding and the write (Contracts 2 and 11).
+            binding = store.design_binding(asset_id=asset_id)
+            if binding is None and question_open and design_review.card_design(question) is not None:
+                # Repairs an interrupted ask, or a review asked before bindings existed.
+                binding = store.bind_design_review(question=question)
+            if binding is None:
+                raise review.ReviewError("design_review_unavailable")
+            if not question_open and binding["answered_at"] is None:
+                binding = store.close_design_review(asset_id=asset_id)
+            if verb == "asset.comments.list":
+                return binding, store.design_comments(asset_id=asset_id, unresolved_only=bool(msg.get("unresolved")))
+            if verb in _DESIGN_WRITES and not question_open:
+                raise review.ReviewError("design_review_closed")
+            return binding, store.design_comment(asset_id=asset_id, verb=verb, msg=msg, by=by)
+
+        binding, result = await self.notify.design_guarded(asset_id, guarded)
+        if verb == "asset.comments.list":
+            return {"type": "asset.comments.list.ok", "request_id": request_id, "asset_id": asset_id,
+                    "session_key": self._record_key(binding),
+                    "design_review": design_review.proof(binding, binding["answered_at"] is None), "comments": result}
+        await self._broadcast_design_update(binding)
+        return {"type": verb + ".ok", "request_id": request_id, "comment": result}
+
+    def design_answered(self, question_id: str, answer: dict) -> tuple[str | None, int] | None:
+        """Runs inside the answer's acceptance, on the notification worker (like answer_guard)."""
+        try:
+            return self._store.design_answered(question_id=question_id, custom_text=answer.get("custom_text"))
+        except Exception as exc:  # noqa: BLE001 - the answer never waits for its comments
+            log.error("design review comments not counted question_id=%s error=%s", question_id, type(exc).__name__)
+            return None
+
+    async def bind_design_review(self, question: dict) -> dict | None:
+        return await self._call("bind_design_review", question=question)
+
+    async def _broadcast_design_update(self, binding: dict) -> None:
+        # A new frame name: older tabs and phone builds ignore it. No content rides it.
+        if self._broadcast is not None:
+            await self._broadcast({"type": "design_review.update", "asset_id": binding["asset_id"],
+                                   "question_id": binding["question_id"]})
 
     # -- report review cards ------------------------------------------------
 
