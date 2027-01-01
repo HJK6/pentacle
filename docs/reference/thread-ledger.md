@@ -1255,7 +1255,8 @@ If the planner was stopped or closed before its Chat was registered, no repeat c
 register it, even when it got its first turn, unless you lift a stop
 after a changed model first. After a refusal the item shows
 `blocked: "planner_refused"`, otherwise `blocked: "planner_unavailable"`. Answer the
-message yourself. After a refusal, give it to no other agent.
+message yourself. After a refusal, give it to no other agent before
+[the ruling](../../services/chat-stream-v2/README.md#after-a-refusal).
 
 The new Chat starts without a home lane, and the daemon never guesses
 one. A Home Chat takes no title hint, since its title comes from the saved
