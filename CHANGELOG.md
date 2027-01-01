@@ -33,6 +33,7 @@ stays authoritative; see [releasing](docs/releasing.md)):
 - On Web, the row above the message box always shows how a change of a thread’s agent stands, also after a lost connection. If the answer is lost, **Try again** repeats exactly the same request with its prompt. If the change is refused, the reason stands there and your prompt is back in the picker.
 - On Web, your reading place in a thread stays when its agent changes, also when fewer messages load at first.
 - On Web, the page loads faster after the service restarts: it reads again only the lane on screen. Other lanes are read when you open them.
+- On Web, a thread you opened before shows everything at once: messages, objective, decisions, questions and the message box. Your reading place stays. A thread opened for the first time appears in one step instead of piece by piece.
 
 ### Setup and work
 
