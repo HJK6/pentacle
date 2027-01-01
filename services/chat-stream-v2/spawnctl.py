@@ -3065,7 +3065,7 @@ class SpawnCtl:
                     (resolution.get("actual_launch_tuple") or {}).get(k) != selected[k] for k in model_routing.PAIR):
                 raise VerbError("routing_identity_mismatch", "Launch command differs from the selected tuple")
         except VerbError as exc:
-            await model_routing.refused(self, msg, exc)
+            await model_routing.refused(self, msg, exc, name=name)
             raise
         finally:
             tmux_transport._ACTIVE_LAUNCH_TMUX.reset(launch_context)
@@ -3219,10 +3219,15 @@ class SpawnCtl:
                 raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
         except BaseException as exc:
             await self._settle_unresolved_spawn(host, name, request_id, nonce)
+            refusal = exc
             if self.commissioner_refusal is not None and await self.commissioner_refusal(
                 exc, tmux=tmux, host=host, name=name, request_id=request_id,
             ):
-                raise self._untracked_pane_error(host, name) from None
+                refusal = self._untracked_pane_error(host, name)
+            if isinstance(refusal, VerbError) and msg.get("_routing_comparison"):
+                await model_routing.refused(self, msg, refusal, selected=open_overrides, name=name)
+            if refusal is not exc:
+                raise refusal from None
             raise
 
         # A reservation does not prove tmux ownership; never kill an ambiguous pane.
@@ -3532,7 +3537,7 @@ class SpawnCtl:
                 reason = getattr(exc, "code", None) or "spawn_failed"
                 if isinstance(exc, VerbError) and (msg.get("_model_routing") or msg.get("_routing_comparison")):
                     try:
-                        if refused := await model_routing.refused(self, msg, exc):
+                        if refused := await model_routing.refused(self, msg, exc, selected=open_overrides, name=name):
                             delivery_receipt["model_routing"] = refused
                     except Exception:
                         log.exception("Cannot record routing refusal on %s:%s", host, name)

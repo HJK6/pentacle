@@ -366,7 +366,9 @@ def _compare(conn, msg, active, options, identifier):
 def _comparison(receipt, row, error=None):
     binding = row.get("account_binding") or {}
     account = {k: binding[k] for k in ("alias", "pool_id", "revision", "generation") if k in binding}
-    actual = dict(getattr(error, "routing_attempt", {}), error_code=error.code) if error else _tuple(row)
+    actual = _tuple(row) if not error or row.get("provider") else {}
+    if error:
+        actual.update(getattr(error, "routing_attempt", {}), error_code=error.code)
     proposed = {k: receipt[k] for k in (*PAIR, "error_code") if k in receipt}
     if selection := receipt.get("proposed_account"):
         proposed.update(account=selection["alias"], pool_id=selection["pool_id"])
@@ -504,10 +506,13 @@ def admission(msg, row, previous):
     return commit
 
 
-async def refused(ctl, msg, exc):
+async def refused(ctl, msg, exc, *, name, selected=None):
     if comparison := msg.get("_routing_comparison"):
-        row = dict(stream_id=f"{comparison['host']}:{msg.get('session_name')}")
-        await _record_comparison(ctl, _comparison(comparison, row, exc))
+        # A claim or admission can fail after selection. Keep the attempted
+        # tuple and binding even if the current default has changed since.
+        observed = _comparison(comparison, selected or {}, exc)
+        observed["stream_id"] = f"{comparison['host']}:{name}"
+        await _record_comparison(ctl, observed)
         return None
     receipt = msg.get("_model_routing")
     if not receipt or receipt["outcome"] == "comparison":

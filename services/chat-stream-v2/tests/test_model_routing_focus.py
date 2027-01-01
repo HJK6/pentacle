@@ -497,3 +497,60 @@ def test_missing_fallback_does_not_inherit_the_primary_pool():
         ordered_account(accounts.conn, policy, "host-a", "codex", now=NOW, attempt=attempt)
     assert err.value.code == "account_unconfigured"
     assert attempt == dict(alias="absent", pool_id=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,write_error", [("off", False), ("compare", False), ("compare", True)])
+@pytest.mark.parametrize("point,code", [
+    ("claim", "stream_id_unavailable"),
+    ("admit", "account_pool_cap_reached"),
+    ("default", "account_default_stale"),
+])
+async def test_refusal_after_selection_keeps_the_original_binding(journey, monkeypatch, mode, write_error, point, code):
+    from test_account_schedule_journey import SPEC, cap_fixture_pool
+
+    store, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="spare"))
+    data = await synthetic_policy(ctl, mode)
+    choose = runtime.choose_launch
+
+    async def change_before_admission(**kwargs):
+        selected = await choose(**kwargs)
+        assert selected.alias == "spare"
+        if point == "default":
+            await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="primary"))
+        elif point == "claim":
+            assert await store.reserve_stream_id(HOST, "later", ttl_s=60, request_id="another", nonce="other")
+        else:
+            await cap_fixture_pool(runtime, pct=50, revision=1)
+        return selected
+
+    monkeypatch.setattr(runtime, "choose_launch", change_before_admission)
+    writes = []
+    if write_error:
+        def fail(conn, receipt):
+            writes.append(receipt["actual"]["error_code"])
+            raise RuntimeError("unavailable comparison store")
+        monkeypatch.setattr(db, "record", fail)
+    choice = data["roles"]["worker"]["choices"]["codex"]
+    msg = message("spawn", session_name="later", spec_id=SPEC, provider="codex", **choice,
+                  initial_prompt="native user prompt", objective="Compare the final admission", idempotency_key="late-limit")
+    with pytest.raises(VerbError) as err:
+        await ctl._spawn_guarded(msg, HOST)
+    assert err.value.code == code and pane.launches == 0
+    assert "model_routing" not in err.value.extra
+    assert writes == ([code] if write_error else [])
+    rows = (await call(ctl, "differences"))["differences"]
+    if mode == "off" or write_error:
+        assert not rows
+        return
+    [entry] = rows
+    assert entry["stream_id"] == f"{HOST}:later"
+    assert entry["actual"] == dict(**choice, provider="codex", account="spare",
+                                   pool_id="pool-spare", error_code=err.value.code)
+    decision = (await call(ctl, "decision", decision_id=entry["decision_id"]))["decision"]
+    assert "native user prompt" not in str(decision)
+    assert not {"home", "observer", "token_hash", "jsonl_path"} & decision.keys()
+    assert entry["proposed"]["account"] == "primary"
+    assert entry["differences"] == ["refusal", "account"]
