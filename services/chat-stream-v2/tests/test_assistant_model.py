@@ -1109,6 +1109,27 @@ def test_periodic_recovery_blocks_a_fresh_start_until_settled(tmp_path, monkeypa
     journey(tmp_path, monkeypatch, body)
 
 
+def test_cli_refusal_during_startup(tmp_path, monkeypatch, capsys):
+    from agent_orch import cli
+    from test_thread_start import clients
+
+    async def body(h):
+        async with clients(h, tmp_path) as ((_, credential), _):
+            monkeypatch.setenv("AGENT_ORCH_WS_URL", f"ws://127.0.0.1:{h.server.port}")
+            monkeypatch.setenv("AGENT_ORCH_TOKEN", credential)
+            h.server.spawn_ready.clear()
+            args = cli.build_parser().parse_args(["assistant", "model", SECOND])
+            args.timeout = 2
+            code = await asyncio.to_thread(cli.assistant_model, args)
+            output = capsys.readouterr()
+            assert code == 1 and not output.out
+            assert output.err == "The service is starting or stopping. Try again later.\n"
+            open_spawn_gate(h.server)
+            assert h.model._task is None
+
+    journey(tmp_path, monkeypatch, body)
+
+
 @pytest.mark.parametrize("during_auth", [False, True])
 def test_startup_refuses_a_seat_before_its_actor_lock(tmp_path, monkeypatch, during_auth):
     async def body(h):

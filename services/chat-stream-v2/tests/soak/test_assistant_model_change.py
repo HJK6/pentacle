@@ -314,8 +314,13 @@ def test_owner_recovers_after_computer_restart(desk, target):
         {"stream_id": chat, "reply_to_message_id": message}]
 
 
-@pytest.mark.parametrize("point", ["before_pane", "booting"])
-def test_repeat_after_service_killed_during_recovery_start(desk, point):
+@pytest.mark.parametrize("point,target", [
+    pytest.param("before_pane", FIRST, id="before_pane"),
+    pytest.param("before_pane", SECOND, id="before-pane-change-model"),
+    pytest.param("booting", FIRST, id="booting"),
+    pytest.param("booting", SECOND, id="booting-change-model"),
+])
+def test_repeat_after_service_killed_during_recovery_start(desk, point, target):
     old = desk.seat()
     reboot(desk)
     cell = desk.cell
@@ -323,6 +328,8 @@ def test_repeat_after_service_killed_during_recovery_start(desk, point):
     message = ask(desk, text)["optimistic_id"]
     until(lambda: cell.sql("SELECT 1 FROM v2_assistant_composite_routes WHERE input_identity=? "
                            "AND error_code='assistant_awaiting_recovery'", (message,)))
+    starts = cell.control / "pane_starts"
+    starts.touch()
     block = cell.control / "block_new_session"
     if point == "before_pane":
         block.touch()
@@ -333,15 +340,35 @@ def test_repeat_after_service_killed_during_recovery_start(desk, point):
           else list(cell.control.glob("*.booting")))
     cell.daemon.stop(signal.SIGKILL)
     first.communicate(timeout=60)
+    interrupted = starts.read_text().splitlines()
+    assert len(interrupted) == (1 if point == "booting" else 0)
     block.unlink(missing_ok=True)
     cell.set_mode("answer")
     cell.release()
-    cell.daemon.start()
-    assert desk.model(FIRST)[0] == 0
+    # Hold the interrupted pane's liveness probe so the first order really arrives during adoption.
+    pending, = cell.sql("SELECT session_name FROM v2_stream_reservations")
+    adoption = cell.control / "block_adoption"
+    adoption.write_text(pending["session_name"])
+    refusal = (1, "", "The service is starting or stopping. Try again later.")
+    try:
+        cell.daemon.start()
+        assert desk.model(target) == refusal
+        assert starts.read_text().splitlines() == interrupted
+    finally:
+        adoption.unlink(missing_ok=True)
+    # Repeat only the explicit refusal. A genuinely uncertain start needs inspection.
+    for _ in range(10):
+        result = desk.model(target)
+        if result != refusal:
+            break
+        time.sleep(0.2)
+    assert result[0] == 0, result
     new = desk.seat()
+    assert desk.model() == (0, target, "") and desk.binding()["revision"] == 1
     assert new != old and [s[0] for s in desk.seats() if s[1] == "open"] == [new]
     wait_for_dispatch(desk, new, text, message)
     desk.answer(new, text, "The trail is open.")
+    assert len(starts.read_text().splitlines()) == len(interrupted) + 1
     assert sum(desk.got(s[0], text) for s in desk.seats()) == 1
     assert cell.sql("SELECT reply_to_message_id FROM v2_assistant_composite_publications") == [
         {"reply_to_message_id": message}]

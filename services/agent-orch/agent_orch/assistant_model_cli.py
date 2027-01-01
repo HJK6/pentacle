@@ -53,7 +53,11 @@ def run(args, *, load_config, assistant_once, sleep=time.sleep):
         target = "/".join((target, *parts))
     reply = ask(**({"choice": target} if target else {}))
     if reply.get("type") != "assistant.model.ok":
-        return _refused(str(reply.get("error_code") or "unknown"), target or "the provider")
+        code = str(reply.get("error_code") or "unknown")
+        if code in UNSURE and reply.get("phase") == "not_started":
+            print("The service is starting or stopping. Try again later.", file=sys.stderr)
+            return 1
+        return _refused(code, target or "the provider")
     change = reply.get("change")
     if not target:
         print(_name(reply))
