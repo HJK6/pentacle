@@ -560,7 +560,7 @@ proved is not filed, and `audit` counts it. The
 [three fixed sentences](#fixed-last-lines) are not filed where the chat hides
 them. The operator's timeline adds these turns to its stored entries
 with the same key, limit and full text. The database marks a run for good
-in the transaction that hides it or gives it a protected role
+in the transaction that hides it or gives it a role
 (`v2_run_marks`), so nothing of it is read again, also when it is shown again
 or another run takes its name. The one exception is the agent of a new thread
 from the main chat. It starts hidden and is shown with its first message, so
@@ -846,7 +846,7 @@ Do not rekey the request, clear a pending draft or delete lock files.
 ### Start a private conversation
 
 These authenticated daemon operations use the prefix `thread_ledger.thread.`.
-They require the `thread` tag kind. `thread.evolution.writes` is retired
+The `thread` tag kind is always on. `thread.evolution.writes` is retired
 at `off`: it reads as `off` marked retired and refuses `on` with
 `thread_setting_retired`. New private starts and lead relaunches are
 refused with `thread_evolution_disabled`. Existing private threads stay
@@ -894,9 +894,11 @@ readable. The steps below describe the remaining code.
 
 Request `show` with `include_context: true` for filing, question references
 and the current revision. Use `file` with `thread_id`, `expected_filing`
-(the last filing sequence, initially zero), `home_lane`, optional
-`linked_lanes` and `goal`. The home lane supplies the color. A null home
-clears filing. An operator override prevents later automatic changes.
+(the last filing sequence, initially zero) and `home_lane`. The home lane
+supplies the color. `linked_lanes` and `goal` are refused with
+`thread_evolution_disabled`. The operator cannot file with `file`. The desk
+or a lead cannot refile a thread that carries an earlier operator override:
+the request is refused with `thread_filing_locked`.
 
 The current desk or the exact current active lead may assign, move or clear
 the home lane of an open ordinary thread. Read the current filing first:
@@ -993,7 +995,9 @@ hidden or private lead leads without a Chat. Repeat the command once the seat
 is visible. When the desk replaces a lead, the new lead's Chat takes over in
 the same step. The former Chat keeps the messages it received before that:
 they are filed on the thread, stay in its history and hold it open until they
-are answered. An operator's Plus Chat keeps its registration.
+are answered. An operator's Plus Chat keeps its registration on
+`thread lead set`. It gives way only when the desk reopens the thread with a
+new lead. The thread stays the operator's.
 
 An assignment by the operator registers nothing. In that case, to open an
 existing visible Chat from an ordinary thread on request, the current desk
@@ -1012,19 +1016,22 @@ to this thread. Restoring the same lead excludes sends from the gap, even
 if processing was delayed. Retrying the registration keeps the original
 receipt position. Previously filed history stays readable.
 
-A question tag can reference an existing `input_id`, `prior_question_id`
-and `change_id` on the same thread through its `context` object.
+A question tag can reference an existing `input_id` on the same thread
+through its `context` object. `input_id` is required. `prior_question_id` and
+`change_id` are optional.
 For a private question, use the input key from the attempt delivered to
 the asking lead. The original operator can see the native input reference
 on the corresponding question in `direct.show`. The survivor includes
 linked question history until the merge is undone.
 
 The current desk can record
-an operator decision on a previously filed ordinary thread through
-`thread.finish`, `thread.park` or `thread.reopen`. Supply the original
-`thread_id`, a fresh `expected_revision`, a stable `request_id`, a
-nonempty `reason` and `ruling_message_id`. For a park include `due_at`
-in UTC. Use the input ID of a composite operator message or a trusted
+an operator decision on an ordinary thread through `thread.park` or
+`thread.reopen`. Supply the original `thread_id`, a fresh
+`expected_revision`, a stable `request_id`, a nonempty `reason` and
+`ruling_message_id`. For a park include `due_at` in UTC. `thread.finish`
+takes the same fields, but only `thread_id` is required: see
+[Finish a thread](#finish-a-thread). A ruling that the desk names on a
+finish must still be a real operator message. Use the input ID of a composite operator message or a trusted
 landed operator send filed to an open ordinary thread of the same home.
 For finish or park, the original operator message admitted directly to
 that exact thread also qualifies when its retained admission proof is available.
@@ -1041,9 +1048,13 @@ agent-orch thread-ledger thread finish THREAD --request-id KEY \
 Use `thread park` with the same flags and `--due-at UTC_TIME` to park, or
 `thread reopen` with the same flags and [`--lead`](#reopen-with-a-lead) to reopen.
 
-This path refuses protected and private destinations, pending replies and
-active questions. Parking also refuses a thread without a home lane.
-Finishing and reopening need none. It does not modify promises. Reconcile the
+Parking and reopening refuse protected and private destinations, pending
+replies and active questions. Parking also refuses a thread without a home
+lane. Reopening needs none. A finish refuses protected and private
+destinations and needs no home lane. It does not refuse pending replies or
+active questions: they pass to the desk, as
+[Finish a thread](#finish-a-thread) describes. Parking and reopening do not
+modify promises. Reconcile the
 returned `open_owed_ids` with the before and after records, including
 promises opened on publications. Finishing or parking releases the
 lead. Reopening restores the thread, without restoring that assignment.
@@ -1061,7 +1072,8 @@ that would lose its lead blocks cleanup.
   with another thread's ID and `state: "finished"`. Use a check date for
   other events. The maintenance pass reopens the same thread once.
   Rescheduling, reopening or retiring cancels the earlier return.
-- `finish` requires `evidence`. Use `retire` for work that has been
+- `finish` takes optional `evidence` and follows
+  [Finish a thread](#finish-a-thread). Use `retire` for work that has been
   dropped or superseded. Parking and finishing release the lead.
   Only the bound desk can use `reopen` on a finished thread. This restores
   the timeline without sending a message.
@@ -1071,11 +1083,15 @@ that would lose its lead blocks cleanup.
   compatible audiences can merge. Old links resolve through the survivor.
   Later posts stay there if the merge is undone.
 - For public V2 threads, the operator or the current desk can decide
-  Merge or Undo. Leads refer the decision to the desk. Run
+  Merge or Undo. While `thread.review.rolling` is `on`, only the operator
+  decides a Merge, or the desk with an approved ruling. Leads refer the
+  decision to the desk. Run
   `agent-orch thread-ledger thread undo-preview SOURCE SURVIVOR --json`
   to read both revisions and the complete `work_tags` array. The default
   keeps each pending request, question and report revision on its side
   of the split. To choose the other side, change only its `thread_id`.
+  Open work cannot go to a side that is finished after the Undo: the request
+  is refused with `thread_transition_invalid`.
   A linked review question and its open report must stay together.
   Send the entire array with `thread undo SOURCE SURVIVOR --work-tags JSON`,
   including `[]` for no open work. Both `thread undo` and `thread merge`
