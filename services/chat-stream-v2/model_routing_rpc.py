@@ -267,8 +267,9 @@ def _dispatch(conn, msg, cat):
         rows = conn.execute("""SELECT receipt FROM routing_decisions
             WHERE json_array_length(receipt,'$.differences') > 0 ORDER BY rowid DESC LIMIT 100""")
         fields = ("decision_id", "revision", "stream_id", "generation", "role", "spec_id", "msg_id",
-                  "actual", "account", "proposed", "differences")
-        return dict(differences=[{k: v for k, v in json.loads(row[0]).items() if k in fields} for row in rows])
+                  "actual", "account", "proposed", "differences", "delivery_outcome")
+        decisions = (db.selection_only(json.loads(row[0])) for row in rows)
+        return dict(differences=[{k: v for k, v in decision.items() if k in fields} for decision in decisions])
     if action == "decision":
         if not isinstance(msg.get("decision_id"), str):
             raise VerbError("routing_decision_unknown", "Provide a decision ID")
@@ -279,7 +280,7 @@ def _dispatch(conn, msg, cat):
             if admin or (caller["stream_id"], caller["session_generation"]) in (
                     (receipt.get("caller_stream_id"), receipt.get("caller_generation")),
                     (receipt.get("stream_id"), receipt.get("generation"))):
-                return dict(decision=db.review_outcome(conn, receipt))
+                return dict(decision=db.review_outcome(conn, db.selection_only(receipt)))
         raise VerbError("routing_decision_unknown", "Check the decision ID and caller")
     if action == "preview":
         cases = msg.get("cases", [])

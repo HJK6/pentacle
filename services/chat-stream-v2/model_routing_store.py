@@ -66,6 +66,9 @@ class Comparisons:
                 if time.monotonic() >= deadline or self.store.model_routing.comparisons is not self:
                     return False
                 with transaction(conn):
+                    active = current(conn)
+                    if active["mode"] != "compare" or active["revision"] != receipt["revision"]:
+                        return False
                     # A comparison must never establish a real launch binding.
                     record(conn, receipt)
                     if time.monotonic() >= deadline:
@@ -189,6 +192,13 @@ def for_session(conn, stream_id, generation):
 def update(conn, receipt):
     conn.execute("UPDATE routing_decisions SET receipt=? WHERE decision_id=?",
                  (canonical(receipt), receipt["decision_id"]))
+
+
+def selection_only(receipt):
+    """A comparison describes a choice, including when later delivery fails."""
+    if receipt.get("outcome") == "comparison":
+        receipt["delivery_outcome"] = "outcome not recorded"
+    return receipt
 
 
 def review_outcome(conn, decision):

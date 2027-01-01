@@ -620,6 +620,7 @@ async def test_comparison_queue_counts_overflow_and_expired_writes(instance, mon
     assert result["dropped"] == 3 and result["differences"] == []
 
     # A slow insert that passes its deadline before commit rolls back.
+    await publish(ctl, draft("high"), mode="compare")
     clock = SimpleNamespace(monotonic=lambda: 1, time=lambda: 100)
     monkeypatch.setattr(db, "time", clock)
     monkeypatch.setattr(samples, "lifetime", 1)
@@ -632,9 +633,25 @@ async def test_comparison_queue_counts_overflow_and_expired_writes(instance, mon
     monkeypatch.setattr(db, "record", slow)
     samples.offer(dict(decision_id="late", revision=1, differences=["account"]))
     await samples.worker
+    assert clock.monotonic() == 3
     assert samples.dropped == 4
     assert not await ctl.store.submit(lambda c: c.execute(
         "SELECT 1 FROM routing_decisions WHERE decision_id='late'").fetchone())
+
+
+def hold_comparison(store, monkeypatch):
+    samples = store.model_routing.comparisons
+    waiting, release = asyncio.Event(), asyncio.Event()
+    submit = store.submit
+
+    async def delayed(fn, **kwargs):
+        if asyncio.current_task() is samples.worker:
+            waiting.set()
+            await release.wait()
+        return await submit(fn, **kwargs)
+
+    monkeypatch.setattr(store, "submit", delayed)
+    return waiting, release
 
 
 @pytest.mark.asyncio
@@ -650,16 +667,7 @@ async def test_second_launch_passes_a_waiting_comparison(journey, monkeypatch):
     samples = store.model_routing.comparisons
     clock = SimpleNamespace(monotonic=lambda: 1, time=db.time.time)
     monkeypatch.setattr(db, "time", clock)
-    waiting, release = asyncio.Event(), asyncio.Event()
-    submit = store.submit
-
-    async def delayed(fn, **kwargs):
-        if asyncio.current_task() is samples.worker:
-            waiting.set()
-            await release.wait()
-        return await submit(fn, **kwargs)
-
-    monkeypatch.setattr(store, "submit", delayed)
+    waiting, release = hold_comparison(store, monkeypatch)
 
     def launch(name):
         return ctl.spawn(message("spawn", session_name=name, spec_id=SPEC, idempotency_key=name,
@@ -679,3 +687,60 @@ async def test_second_launch_passes_a_waiting_comparison(journey, monkeypatch):
     await samples.worker
     assert samples.dropped == 2
     assert not await store.submit(lambda c: c.execute("SELECT 1 FROM routing_decisions").fetchone())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "compare"])
+async def test_comparison_drops_a_replaced_revision(instance, monkeypatch, mode):
+    ctl, pane = instance
+    await publish(ctl, draft("high"), mode="compare")
+    samples = ctl.store.model_routing.comparisons
+    waiting, release = hold_comparison(ctl.store, monkeypatch)
+    msg = {k: v for k, v in WIRE.items() if k not in ("routing", "role")}
+    try:
+        await ctl.spawn(dict(msg, provider="claude", **draft()["roles"]["worker"]["choices"]["claude"]), HOST)
+        await asyncio.wait_for(waiting.wait(), 3)
+        await publish(ctl, draft(), rev=1, mode=mode)
+    finally:
+        release.set()
+    await samples.worker
+    assert pane.created == 1
+    assert not await ctl.store.submit(lambda c: c.execute("SELECT 1 FROM routing_decisions").fetchone())
+    assert samples.dropped == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [True, False])
+async def test_comparison_never_claims_final_delivery(journey, abort):
+    import sqlite3
+    from test_account_schedule_journey import SPEC
+
+    store, runtime, pane, ctl, _, message = journey
+    await seed_order(runtime, primary=45)
+    await runtime.run(lambda a: a.set_default(host=HOST, provider="codex", alias="spare"))
+    policy = await synthetic_policy(ctl, "compare")
+    msg = message("spawn", session_name="target", spec_id=SPEC, idempotency_key="proof", provider="codex",
+                  initial_prompt="native user prompt", objective="Final outcome",
+                  **policy["roles"]["worker"]["choices"]["codex"])
+    if abort:
+        def fail_delivery(conn):
+            conn.execute("""CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON v2_spawn_outcomes
+                WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT, 'synthetic delivery failure'); END""")
+            conn.commit()
+        await store.submit(fail_delivery)
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic delivery failure"):
+            await ctl.spawn(msg, HOST)
+    else:
+        reply = await ctl.spawn(msg, HOST)
+    outcome = await store.get_spawn_outcome(HOST, "target")
+    assert outcome["state"] == ("failed" if abort else "delivered")
+    assert pane.launches == 1 and pane.alive == (not abort)
+    [entry] = (await call(ctl, "differences"))["differences"]
+    saved = (await call(ctl, "decision", decision_id=entry["decision_id"]))["decision"]
+    raw = await store.submit(lambda c: c.execute(
+        "SELECT json_extract(receipt, '$.delivery_outcome') FROM routing_decisions").fetchone()[0])
+    assert raw == "outcome not recorded" and saved["outcome"] == "comparison"
+    assert entry["actual"]["account"] == "spare" and entry["proposed"]["account"] == "primary"
+    assert entry["delivery_outcome"] == saved["delivery_outcome"] == "outcome not recorded"
+    if not abort:
+        assert reply["model_routing"]["delivery_outcome"] == "outcome not recorded"

@@ -381,8 +381,9 @@ def _comparison(receipt, row, error=None):
     if "account" in proposed and ("account" in actual or not error) and any(
             actual.get(k) != proposed[k] for k in ("account", "pool_id")):
         fields.append("account")
-    return dict(receipt, stream_id=row.get("stream_id"), generation=row.get("session_generation"),
-                actual=actual, account=account, proposed=proposed, differences=fields)
+    return db.selection_only(dict(
+        receipt, stream_id=row.get("stream_id"), generation=row.get("session_generation"),
+        actual=actual, account=account, proposed=proposed, differences=fields))
 
 
 def compare_reviewer(conn, active, msg, target, owner, msg_id):
