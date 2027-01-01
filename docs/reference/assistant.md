@@ -116,6 +116,8 @@ Repeating a `request_id` returns `duplicate: true` and does nothing. There is no
 
 ### Automatic restore of the ruling authority
 
+This section applies only if you chose an advisor.
+
 The direct primary records the live authority and its instructions together:
 
 ```sh
@@ -536,8 +538,8 @@ The current bound seat may publish a `prose` or `status` note with
 `assistant publish --proactive`, or `send-file --to <assistant-stream>
 --proactive`. With strict publication enabled, pass `--note-type` as `result`,
 `problem`, `reminder`, `relay`, `started`, `change`, or `other`, and
-`--ref <kind>:<id>` naming an existing `message`, `lane`, `report`, `wake`, or
-`tell`. A reminder refers to a wake or message; a relay refers to a tell or
+`--ref <kind>:<id>` naming an existing `message`, `lane`, `report`, `wake`,
+`tell` or `owed` item. A reminder refers to a wake, a message or an owed item; a relay refers to a tell or
 message; a started note refers to a tell, message or lane. An `other` note
 requires `--why` (stored as `note_reason`, 1–200 characters after trimming);
 any other type refuses it, both with `assistant_publish_reason_required`. With
