@@ -22,6 +22,8 @@ log = logging.getLogger("chat_streamd_v2.agent_stop")
 STOPPED = "agent_stopped"
 #: The code of a refusal that people report.
 REPORTED = "reported"
+#: A thread with a refusal that nobody has cleared gets no other agent, and the refused agent never comes back.
+UNRULED, NO_RESUME = "thread_refusal_unruled", "agent_refused_no_resume"
 #: What the desk decides about a refusal, and what its audit says of that.
 CLEAN, REFUSED, OTHER_WORK = "clean", "refused", "no"
 RULED, SAME_WORK, ASKED = "agent_stop_ruled", "agent_stop_same_work", "agent_stop_ask_operator"
@@ -114,6 +116,16 @@ class Agents:
         if stop is not None:
             raise _refuse(STOPPED, describe(stop), phase="not_started", stopped_stream_id=stream_id,
                           stop_cause=stop["stop_cause"])
+
+    async def check_resume(self, store: Any, native: str, stream_id: str = "", generation: str | None = None) -> None:
+        await store.read(lambda conn: self.require_resumable(conn, native, stream_id, generation))
+
+    @staticmethod
+    def require_resumable(conn, native: str, stream_id: str = "", generation: str | None = None) -> None:
+        """An agent whose provider refused a turn is never resumed, whatever the ruling was."""
+        if incident := refused_run(conn, native, stream_id, generation):
+            raise _refuse(NO_RESUME, "The provider refused a turn of this agent, so it is never resumed. "
+                          f"After the ruling on {incident} its thread gets a new agent.")
 
     @asynccontextmanager
     async def acting(self, *stream_ids: str):
@@ -229,6 +241,15 @@ def tell_recorded(conn) -> None:
                       "1 refusal from before this version was recorded. It holds up no thread and needs no ruling." if count == 1
                       else f"{count} refusals from before this version were recorded. They hold up no thread and need no ruling."):
         conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (RECORDED, str(last)))
+
+
+def unruled(conn, thread_id: str) -> list[dict[str, Any]]:
+    """The refusals of this thread, or of one merged into it, that no ruling has cleared."""
+    from thread_registry import thread_source_ids
+
+    waiting = [_placed(conn, item) for item in refusals(conn).values() if item["holds"] and not item["cleared_at"]]
+    threads = thread_source_ids(conn, thread_id) if waiting else ()
+    return [item for item in waiting if item["thread_id"] in threads]
 
 
 def native_of(session: dict[str, Any]) -> str:

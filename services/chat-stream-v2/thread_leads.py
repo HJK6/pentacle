@@ -188,6 +188,27 @@ def require_may_take_thread(conn, stream_id, generation):
                               "Choose the agent that takes over, or another one.")
 
 
+def blocked(conn, thread_id):
+    """Whether a refusal on this thread, or of the agent that leads it or led it last, still waits to be cleared."""
+    try:
+        if agent_stop.unruled(conn, thread_id):
+            return True
+    except agent_stop.ThreadNotRead:
+        agent_stop.log.warning("Cannot verify refusal status for thread %s", thread_id, exc_info=True)
+        return True
+    lead = retained_lead(conn, thread_id) or last_lead(conn, thread_id)
+    stop = lead and agent_stop.current(conn, lead["stream_id"])
+    return bool(stop and stop["stop_cause"] == agent_stop.REFUSAL
+                and not agent_stop.refusals(conn)[stop["episode_id"]]["cleared_at"])
+
+
+def require_ruled(conn, *thread_ids):
+    for thread_id in filter(None, thread_ids):
+        if blocked(conn, thread_id):
+            raise ThreadLeadError(agent_stop.UNRULED, "An agent in this thread was stopped because its AI provider "
+                                  "refused the work. Your assistant has to clear it first, see agent-orch agent-stop list.")
+
+
 def qualifies(conn, thread_id):
     lead = current_lead(conn, thread_id)
     return lead is not None and lead_may_read(conn, lead["stream_id"], lead["generation"], thread_id)
@@ -253,6 +274,7 @@ def _write(conn, thread_id, operation, stream_id, generation, previous, actor, a
 def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation, *, handoff=False):
     from store_work_lanes import sync_accountable_staffing_conn, validate_accountable_staffing_conn
 
+    require_ruled(conn, thread_id)
     require_may_take_thread(conn, stream_id, generation)
     validate_accountable_staffing_conn(conn, thread_id, stream_id, generation)
     sequence = _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)

@@ -1278,6 +1278,7 @@ class _WorkLanesStoreMixin:
                     other = thread_leads.lead_thread_of(conn, successor)
                     if other is not None and other != thread_id:
                         raise thread_leads.ThreadLeadError("thread_lead_successor_conflict")
+                    thread_leads.require_ruled(conn, thread_id)
                     thread_leads.require_may_take_thread(conn, successor, succ["session_generation"])
                     validate_accountable_staffing_conn(conn, thread_id, successor, succ["session_generation"])
                 if check_only:
