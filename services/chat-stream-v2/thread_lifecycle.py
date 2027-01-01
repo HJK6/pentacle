@@ -733,6 +733,20 @@ def waiting(conn, identity):
     return json.loads(task["finish_intent"]) if task and task["finish_intent"] else None
 
 
+def _as_asked(conn, ledger, request, now):
+    """Whether the thread is still the one this finish was asked for. `now` is its revision.
+
+    An answer to a question does not end a Delete of the operator that waits. Every other change ends each finish."""
+    from thread_registry import revision
+
+    if request.get("expected_revision") == now:
+        return True
+    held = waiting(conn, request["thread_id"])
+    return bool(held and held["request_id"] == request.get("request_id") and held.get("but_for_answers")
+                and held["expected_revision"] == request.get("expected_revision")
+                and held["but_for_answers"] == revision(conn, request["thread_id"], ledger.questions_path, answers=False))
+
+
 def withdraw(conn, identity):
     """The later word is to keep the thread open, so a finish that still waits is over. Returns whether there was one, or
     what the operator had asked for."""
@@ -771,7 +785,7 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
 
     identity, stream, action = intent["thread_id"], ledger.composite_stream, "thread.finish"
     writer, generation = actor["actor"], actor["generation"]
-    args = {key: value for key, value in intent.items() if key not in ("actor", "wait_code", "retry_at")}
+    args = {key: value for key, value in intent.items() if key not in ("actor", "wait_code", "retry_at", "but_for_answers")}
     if not isinstance(identity, str) or not tags.THREAD_ID.fullmatch(identity):
         raise ValueError("thread_id_invalid")
     thread_home.require_ordinary(conn, identity)
@@ -782,7 +796,7 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
     args = stored or args
     ordered = waiting(conn, identity)
     if ordered and (stored or actor["role"] == "operator" or ordered["actor"]["role"] != "operator"
-                    or ordered["expected_revision"] != revision(conn, identity, ledger.questions_path)):
+                    or not _as_asked(conn, ledger, ordered, revision(conn, identity, ledger.questions_path))):
         ordered = None
     if words:
         words(conn, args, stored is None)
@@ -793,7 +807,7 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
     if canonical_thread_id(conn, identity) != identity:
         raise ValueError("thread_merged")
     lead = leads.current_lead(conn, identity)
-    if args.get("expected_revision") != current["revision"] or "expected_lead" in args and args["expected_lead"] != lead:
+    if not _as_asked(conn, ledger, args, current["revision"]) or "expected_lead" in args and args["expected_lead"] != lead:
         raise ValueError("thread_revision_conflict")
     if current["state"] == "finished":
         return current
@@ -819,6 +833,8 @@ def finish(conn, ledger, intent, actor, review, *, words=None):
         if ordered:  # The transaction takes everything back. Only a newer word of the operator replaces theirs.
             raise ValueError("thread_operator_finish_waiting: " + ORDERED) from None
         intent = {**args, "actor": actor, "wait_code": wait.code, "retry_at": wait.retry_at and tags.timestamp(wait.retry_at)}
+        if actor["role"] == "operator" and "answer" not in args:
+            intent["but_for_answers"] = revision(conn, identity, ledger.questions_path, answers=False)
         task = thread_staffing.require_task(conn, identity, thread_staffing.FINISH, intent=intent)
         return {**current, "task_id": task, "wait_code": wait.code, "retry_at": intent["retry_at"]}
     decision = {"action": action, "expected_revision": args["expected_revision"], "reason": reason}

@@ -110,13 +110,15 @@ def thread_source_ids(conn, thread_id):
     return [survivor, *(row[0] for row in rows if canonical_thread_id(conn, row[0]) == survivor)]
 
 
-def revision(conn, thread_id, questions_path=None):
+def revision(conn, thread_id, questions_path=None, *, answers=True):
     """What a reader has to give back to change the thread. What was read before the update to this version fits no more."""
-    return hashlib.sha256(json.dumps([state(conn, thread_id, questions_path), *lifecycle.later_words(conn, [""])]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([state(conn, thread_id, questions_path, answers=answers), *lifecycle.later_words(conn, [""])]).encode()).hexdigest()
 
 
-def state(conn, thread_id, questions_path=None):
-    """Opaque version of the thread history and current activity across its sources."""
+def state(conn, thread_id, questions_path=None, *, answers=True):
+    """Opaque version of the thread history and current activity across its sources.
+
+    Without `answers` an answered question counts as the open one it was. A new or withdrawn one still counts."""
     sources = thread_source_ids(conn, thread_id)
     identities = json.dumps(sources)
     events = [row[0] for row in conn.execute("""SELECT e.sequence FROM v2_thread_events e
@@ -171,7 +173,7 @@ def state(conn, thread_id, questions_path=None):
                     OR (producer_stream_id IN (SELECT value FROM json_each(?))
                         AND {origin} IN (SELECT value FROM json_each(?))) ORDER BY question_id""",
                     (json.dumps(producers), json.dumps(linked), json.dumps(sorted(former)), identities)):
-                    version.append(tuple(row[:3]))
+                    version.append(tuple(row[:3]) if answers or row[1] not in ("answered", "consumed") else (row[0], "open", None))
                     # A linked question counts its answer even after the lead changes.
                     counted.add(("answer", row[0]))
                     if row[3] in producers or row[4] in sources:

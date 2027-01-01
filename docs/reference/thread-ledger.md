@@ -382,7 +382,9 @@ the remaining thread.
 
 A repeat with the same ID returns the first result. A changed thread is
 refused with `thread_revision_conflict` and never finished by the repeat of a
-waiting finish. A finish that was replaced, refused or withdrawn stays so:
+waiting finish. One change is allowed: when the operator answers a question
+while their Delete waits, the Delete stays in force. A new question or message
+still ends it. A finish that was replaced, refused or withdrawn stays so:
 the same request gets the same refusal, whoever sends it. Each run of the command
 sends its own ID. A request without one repeats another only while the thread is
 unchanged. On a daemon without an assistant nobody could take the open
