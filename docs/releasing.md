@@ -104,7 +104,20 @@ Pick two free loopback ports and use them in place of 7791 and 7795 in every
 README command, Web descriptor, origin and profile’s `chatStream.url`. In the isolated
 home, confirm a real reply from the selected provider before testing. For
 example, run `codex exec 'Reply with OK.'` in the rehearsal checkout and
-check the answer. If needed, sign in for this home and repeat the check.
+check the answer.
+
+Use the provider login that already exists on the rehearsal host. A release
+needs no separate sign-in. Point the provider at that login’s own home, for
+example with `CODEX_HOME`, and never copy or link a login into a rehearsal home.
+If the login belongs to a [registered account](provider_accounts.md), give each
+rehearsal install a private account policy that names it and make it the saved
+default there. Check after each reply that the agent changed nothing outside the
+rehearsal. The provider keeps its usual session records in the login’s home.
+
+This does not prove the first start of a provider CLI for a new user, with its
+sign-in and first questions. Check that on its own from time to time and
+whenever setup or sign-in changes. Say in the release record when it was last done.
+
 Use the same provider for Doctor and the browser. Record its name and CLI
 version in the receipt, never sign-in details.
 
@@ -146,7 +159,7 @@ that profile. A CLI reply alone cannot verify this path.
 Stop both services from pass (a) and check the ports are free. Leave
 the first installation intact. Deactivate its virtual environment, run
 `export HOME="$R/home-b"` and use a fresh browser profile. Confirm access
-to the same provider in this home. In `$R/b`, clone into `pentacle`,
+to the same provider login from this home. In `$R/b`, clone into `pentacle`,
 `git checkout --detach START` inside that checkout, and install by that
 commit’s README with the rehearsal ports. Start one conversation and get a reply. Then
 export `PENTACLE_CONFIG`, `PENTACLE_DAEMON_URL` and `PENTACLE_WEB_URL` and run
