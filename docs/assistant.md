@@ -240,6 +240,8 @@ choice for one of these features takes precedence.
   schedules too. With routing on, a task saved by the assistant needs its own
   active work item or the original Home message and its open discussion.
   A reason alone won’t start it. Use `--spec-id` to name an active work item.
+  A job you scheduled with its item keeps running when that item is parked or
+  finished. Pause or remove the job to end it.
 - The [close check](reference/thread-ledger.md#the-desks-review-and-the-close-check)
   is on by default while the service counts your messages. A saved `off`
   stays off. [Rolling review](reference/thread-ledger.md#rolling-review-cutover)

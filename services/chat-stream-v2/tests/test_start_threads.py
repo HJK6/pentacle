@@ -792,3 +792,30 @@ def test_a_guarded_start_binds_its_choice():
                               {"thread_id": UNKNOWN, "home_message_id": "second"})}
     assert len(digests) == 6
     assert json.dumps(guard.logical_action(plain)) == json.dumps(plain)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["rule", "once"])
+@pytest.mark.parametrize("status", ["backlog", "blocked", "completed"])
+async def test_an_accepted_schedule_keeps_running_when_its_item_leaves_work(env, form, status):
+    """Its item and reason were checked when it was added. Only a pause, a cancel or an edit ends it."""
+    from _shared.specs_service import SpecResolutionSnapshot
+
+    desk = await Desk.open(env)
+    await change(env.store, "INSERT OR REPLACE INTO kv(k,v) VALUES ('thread.home.route.mode','on')")
+    reason = dict(no_thread_reason="Daily review")
+    if form == "rule":
+        identity = (await desk.schedules.recurring_create(desk.rule(**reason)))["recurring"]["recurring_id"]
+        await desk.fire_rule(identity)
+    else:
+        identity = (await desk.schedules.schedule_insert(desk.once(**reason)))["schedule"]["schedule_id"]
+    env.monkeypatch.setattr(SpecResolutionSnapshot, "read_spec_status", lambda self, spec_id: status)
+    if form == "rule":
+        stream = await desk.fire_rule(identity)
+    else:
+        stream = (await desk.schedules.schedule_run(desk.call("schedule.run", schedule_id=identity)))["spawn"]["stream_id"]
+    assert (await desk.kept(stream.split(":", 1)[1]))["no_thread_reason"] == "Daily review"
+    # A new start of the desk still needs an item that is being worked on.
+    with pytest.raises(VerbError) as refused:
+        await desk.spawn(key="by-hand", session_name="by-hand", **reason)
+    assert refused.value.code in ("work_item_not_started", "home_work_requires_thread")
