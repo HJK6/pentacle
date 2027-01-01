@@ -1,18 +1,23 @@
 """The owner changes the model of the assistant. One successor takes the chat over, or the present assistant keeps it."""
 import asyncio
 from datetime import timedelta
+import hashlib
 import json
 import sqlite3
+import threading
+from unittest.mock import AsyncMock
 
 import pytest
 
 import assistant_model
 import handoff
+from main import open_spawn_gate
 from provider_accounts import AccountError
 from sessions import VerbError
-from store import Store
+from store import Store, STREAM_TOKEN_HASH_VERSION
 import store_host_transfer
 from test_account_rotation import binding
+from test_agent_requested_compact import LocalPeer
 import test_send_semantics
 from test_assistant_composite_addressing import COMPOSITE_CHAT, HOST, SEAT_A, _run
 from test_thread_account_handoff import PromptPane, named_accounts
@@ -886,6 +891,317 @@ async def computer_restart(h, folder, *, pane_status="pane_dead"):
 
     h.pane.session_path = path
     h.composite.input_death_proof = probe
+
+
+async def interrupted_start(h, folder):
+    await computer_restart(h, folder)
+    key = "assistant-model:interrupted"
+    claim = await h.store.atomic_claim_or_replay(
+        HOST, "interrupted", idempotency_key=key, request_id=key, request_payload_hash="first", ttl_s=60,
+        handoff_source=SEAT_A, handoff_source_generation=h.gen[SEAT_A], successor_generation="interrupted")
+    assert claim["status"] == "claimed"
+    return key
+
+
+async def interrupted_handoff(h, tmp_path, monkeypatch):
+    """The pane and its delivery survived. The binding write did not."""
+    await computer_restart(h, tmp_path)
+    started = AsyncMock(wraps=h.pane.new_session)
+    monkeypatch.setattr(h.pane, "new_session", started)
+    reached = asyncio.Event()
+
+    async def interrupted(**kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h.store, "rebind_assistant", interrupted)
+        await order(h, FIRST)
+        await reopened(h, reached, patch)
+    h.server.spawn_ready.clear()
+    await h.sessions.refresh()
+    assert started.await_count == 1
+    return started
+
+
+def expire_reservation(conn):
+    with conn:
+        assert conn.execute("UPDATE v2_stream_reservations SET expires_at=0").rowcount == 1
+
+
+async def refused(h, target, auth=OWNER):
+    with pytest.raises(VerbError) as error:
+        await order(h, target, auth)
+    assert error.value.code == assistant_model.UNCONFIRMED and error.value.extra["phase"] == "not_started"
+    assert h.model._task is None
+
+
+@pytest.mark.parametrize("aged", [False, True])
+def test_startup_refuses_choices_throughout_adoption(tmp_path, monkeypatch, aged):
+    from test_thread_start import clients, operator
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        started = await interrupted_handoff(h, tmp_path, monkeypatch)
+        if aged:
+            await h.store.submit(expire_reservation)
+        async with clients(h, tmp_path) as ((_, desktop), (_, phone)):
+            async with operator(h, desktop) as computer, operator(h, phone) as mobile:
+                async def check(revision):
+                    current = await h.composite.binding()
+                    assert current["revision"] == revision
+                    auth = dict(token_verified=True, stream_id=current["stream_id"],
+                                session_generation=current["generation"])
+                    for target in (FIRST, SECOND):
+                        await refused(h, target)
+                        await refused(h, target, auth)
+                        for client in (computer, mobile):
+                            reply = await client.rpc("assistant.model", choice=target)
+                            assert reply["error_code"] == assistant_model.UNCONFIRMED
+                            shown = await client.rpc("assistant.model")
+                            assert shown["stream_id"] == current["stream_id"] and shown["change"] is None
+                    assert h.model._task is None and started.await_count == 1
+
+                rebind = h.store.rebind_assistant
+                checked = []
+
+                async def move(**kwargs):
+                    await check(0)
+                    result = await rebind(**kwargs)
+                    await check(1)
+                    checked.append(True)
+                    return result
+
+                await check(0)
+                with monkeypatch.context() as patch:
+                    patch.setattr(h.store, "rebind_assistant", move)
+                    await h.model.ctl.reconcile_spawn_intents()
+                assert checked == [True]
+                await check(1)
+                open_spawn_gate(h.server)
+                adopted = await order(h, FIRST)
+                assert adopted["stream_id"] != SEAT_A and adopted["change"] is None
+                assert await open_assistants(h) == [adopted["stream_id"]]
+                if not aged:
+                    failed = await settled(h, SECOND)
+                    assert failed["change"]["error"] == assistant_model.UNCONFIRMED
+                    assert started.await_count == 1
+                    await h.store.submit(expire_reservation)
+                    await h.model.ctl.reconcile_spawn_intents(limit=1, recurring=True)
+                done = await settled(h, SECOND)
+                assert done["change"]["state"] == "complete" and started.await_count == 2
+                assert (await h.composite.binding())["revision"] == 2
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("target", [FIRST, SECOND])
+def test_startup_refuses_both_orders_and_only_a_fresh_one_runs(tmp_path, monkeypatch, target):
+    async def body(h):
+        await computer_restart(h, tmp_path)
+        started = AsyncMock(wraps=h.pane.new_session)
+        monkeypatch.setattr(h.pane, "new_session", started)
+        h.server.spawn_ready.clear()
+        await asyncio.gather(refused(h, FIRST), refused(h, target))
+        assert (await order(h))["stream_id"] == SEAT_A
+        open_spawn_gate(h.server)
+        assert h.model._task is None
+        started.assert_not_awaited()
+        done = await settled(h, target)
+        assert done["change"]["state"] == "complete" and done["model"] == target.split("/")[1]
+        started.assert_awaited_once()
+        assert await open_assistants(h) == [done["stream_id"]]
+        await ask(h, "trail")
+        assert h.dispatched == [("trail", done["stream_id"])]
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_startup_refusal_never_queues_behind_a_binding_write(tmp_path, monkeypatch):
+    from test_thread_start import clients, operator
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        started = await interrupted_handoff(h, tmp_path, monkeypatch)
+        await h.store.submit(expire_reservation)
+        writing, release = threading.Event(), threading.Event()
+        submit = h.store.submit
+
+        async def hold_write(fn, *args, **kwargs):
+            if "rebind_assistant.<locals>._op" in fn.__qualname__:
+                def held(conn):
+                    writing.set()
+                    assert release.wait(10)
+                    return fn(conn)
+                return await submit(held, *args, **kwargs)
+            return await submit(fn, *args, **kwargs)
+
+        monkeypatch.setattr(h.store, "submit", hold_write)
+        auth = dict(token_verified=True, stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
+        async with clients(h, tmp_path) as ((_, desktop), (_, phone)):
+            async with operator(h, desktop) as computer, operator(h, phone) as mobile:
+                adoption = asyncio.create_task(h.model.ctl.reconcile_spawn_intents())
+                try:
+                    assert await asyncio.to_thread(writing.wait, 5)
+                    async with asyncio.timeout(3):
+                        await asyncio.gather(refused(h, FIRST), refused(h, SECOND, auth))
+                        for client in (computer, mobile):
+                            reply = await client.rpc("assistant.model", choice=SECOND)
+                            assert reply["error_code"] == assistant_model.UNCONFIRMED
+                            assert reply["phase"] == "not_started"
+                finally:
+                    release.set()
+                    await adoption
+                open_spawn_gate(h.server)
+                assert h.model._task is None and started.await_count == 1
+                assert (await h.composite.binding())["revision"] == 1
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("point", ["before_move", "after_move", "during_choice"])
+def test_periodic_recovery_blocks_a_fresh_start_until_settled(tmp_path, monkeypatch, point):
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "chat.db")))
+
+    async def body(h):
+        started = await interrupted_handoff(h, tmp_path, monkeypatch)
+        await h.store.submit(expire_reservation)
+        ctl = h.model.ctl
+        move = h.model.move
+
+        async def timeout(receipt):
+            if point == "after_move":
+                await move(receipt)
+            raise TimeoutError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.model, "move", timeout)
+            await ctl.reconcile_spawn_intents()
+        assert (await h.composite.binding())["revision"] == int(point == "after_move")
+        assert not await h.store.reservations(include_expired=True)
+        open_spawn_gate(h.server)
+        spawn = AsyncMock(wraps=ctl.spawn)
+        monkeypatch.setattr(ctl, "spawn", spawn)
+        if point == "during_choice":
+            tidy = h.model._tidy
+
+            async def finish_first():
+                await ctl.reconcile_spawn_intents(limit=1, recurring=True)
+                return await tidy()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(h.model, "_tidy", finish_first)
+                failed = await settled(h, SECOND)
+            assert failed["change"]["error"] == assistant_model.CHANGING
+        else:
+            failed = await settled(h, SECOND)
+            assert failed["change"]["error"] == assistant_model.UNCONFIRMED
+            await ctl.reconcile_spawn_intents(limit=1, recurring=True)
+        spawn.assert_not_awaited()
+        assert started.await_count == 1 and (await h.composite.binding())["revision"] == 1
+        assert not await h.store.read_feature(lambda c: list(handoff.candidates(c, HOST)))
+        done = await settled(h, SECOND)
+        assert done["change"]["state"] == "complete" and started.await_count == 2
+        assert (await h.composite.binding())["revision"] == 2
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("during_auth", [False, True])
+def test_startup_refuses_a_seat_before_its_actor_lock(tmp_path, monkeypatch, during_auth):
+    async def body(h):
+        token, peer = "fixture-model-choice", LocalPeer()
+        assert await h.store.grant_stream_token(
+            *SEAT_A.split(":"), hashlib.sha256(token.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION) == "ok"
+        h.server.spawn_ready.clear()
+        auth = h.server._auth_context
+
+        async def authenticate(*args):
+            if during_auth:
+                open_spawn_gate(h.server)
+            return await auth(*args)
+
+        monkeypatch.setattr(h.server, "_auth_context", authenticate)
+        frame = dict(type="assistant.model", from_stream_id=SEAT_A, stream_token=token)
+        async with h.server.host_transfer.actor_lock((SEAT_A, h.gen[SEAT_A])):
+            reply, = await asyncio.wait_for(h.server._dispatch(json.dumps(dict(frame, choice=SECOND)), websocket=peer), 2)
+            assert reply["error_code"] == assistant_model.UNCONFIRMED
+        shown, = await h.server._dispatch(json.dumps(frame), websocket=peer)
+        assert shown["stream_id"] == SEAT_A and shown["own"] and shown["change"] is None
+        open_spawn_gate(h.server)
+        assert h.model._task is None
+
+    journey(tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("point", ["already_stopping", "_bound", "_known_before", "_absent", "_tidy"])
+def test_shutdown_blocks_model_start(tmp_path, monkeypatch, point):
+    async def body(h):
+        await computer_restart(h, tmp_path)
+        started = AsyncMock(wraps=h.pane.new_session)
+        monkeypatch.setattr(h.pane, "new_session", started)
+        if point == "already_stopping":
+            h.server.begin_stopping()
+            h.server.spawn_ready.set()  # Even a racing signal cannot override stopping.
+        else:
+            original = getattr(h.model, point)
+
+            async def stop(*args):
+                value = await original(*args)
+                h.server.begin_stopping()
+                return value
+
+            monkeypatch.setattr(h.model, point, stop)
+        if point in ("_absent", "_tidy"):
+            assert (await settled(h, FIRST))["change"]["error"] == assistant_model.UNCONFIRMED
+        else:
+            await refused(h, FIRST)
+        assert (await order(h))["stream_id"] == SEAT_A
+        started.assert_not_awaited()
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_stop_inside_an_already_admitted_spawn_drains_that_one_start(tmp_path, monkeypatch):
+    async def body(h):
+        await computer_restart(h, tmp_path)
+        ctl = h.model.ctl
+        depends = ctl._depends_on
+        started = AsyncMock(wraps=h.pane.new_session)
+        monkeypatch.setattr(h.pane, "new_session", started)
+
+        async def stopping(*args, **kwargs):
+            result = await depends(*args, **kwargs)
+            assert ctl._background_spawns and not started.await_count
+            h.server.begin_stopping()
+            return result
+
+        monkeypatch.setattr(ctl, "_depends_on", stopping)
+        done = await settled(h, FIRST)
+        assert h.server.stopping and done["change"]["state"] == "complete"
+        started.assert_awaited_once()
+
+    journey(tmp_path, monkeypatch, body)
+
+
+def test_unsettled_successor_blocks_a_new_start_until_released(tmp_path, monkeypatch):
+    async def body(h):
+        key = await interrupted_start(h, tmp_path)
+        spawn = AsyncMock(wraps=h.model.ctl.spawn)
+        monkeypatch.setattr(h.model.ctl, "spawn", spawn)
+        failed = await settled(h, SECOND)
+        spawn.assert_not_awaited()
+        assert failed["stream_id"] == SEAT_A
+        assert (failed["change"]["state"], failed["change"]["error"]) == ("failed", assistant_model.UNCONFIRMED)
+        assert await h.store.release_stream_id_fenced(HOST, "interrupted", key)
+        done = await settled(h, SECOND)
+        spawn.assert_awaited_once()
+        assert done["change"]["state"] == "complete"
+        assert await open_assistants(h) == [done["stream_id"]]
+
+    journey(tmp_path, monkeypatch, body)
 
 
 @pytest.mark.parametrize("case", ["pane_alive", "pane_dead", "uncertain", "living", "remote", "unprotected",

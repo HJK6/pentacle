@@ -3139,6 +3139,11 @@ class Server:
             return [{"type": f"{verb}.error", "request_id": request_id, "error_code": "gate_arguments_invalid"}]
         if verb in self._file_services and len(dispatch_msg) != len(msg):
             return [self._auth_error_frame(verb, request_id, "system_producer_payload_invalid")]
+        # Authentication can outlast adoption. Refuse a choice that arrived during startup
+        # after authenticating it, before it can queue behind the recovering seat's actor lock.
+        model_refusal = None
+        if verb == "assistant.model" and msg.get("choice") is not None and self.assistant_model is not None:
+            model_refusal = self.assistant_model.startup_refusal()
         if websocket is not None:
             dispatch_msg["_auth_context"] = await self._auth_context(websocket, msg)
             if (verb in {"send", "thread_ledger.thread.append.v2"} and msg.get("attachments")
@@ -3361,6 +3366,8 @@ class Server:
                                 retryable=True, action_committed=False, submission_confirmed=False,
                                 phase="not_started")
             auth = dispatch_msg.get('_auth_context') or {}
+            if model_refusal and (auth.get("operator_authenticated") or auth.get("token_verified")):
+                raise model_refusal
             if (account_runtime is not None and verb in {"tell", "send", "spawn"} and websocket is not None
                     and self._recovery_ingress(auth, dispatch_msg)):
                 ingress_reset = account_runtime.mint_ingress(verb)
