@@ -1808,7 +1808,7 @@ agent-orch thread-ledger thread open --title "Prepare the trip" --lead HOST:AGEN
 command, else the thread stays closed with `thread_reopen_lead_required`. The
 start names the thread and the operator's Home message that asks for it, sent
 after the thread was closed. The thread keeps its lane unless `--home-lane`
-names another one. Tell the agent to wait silently for the reopening and end
+names another one or `null` for none. Tell the agent to wait silently for the reopening and end
 its first turn with exactly "Nothing new." The service checks the first input
 against its staged delivery receipt. It marks the start and that turn’s exact
 closing line as private and leaves the line out of the saved replies. Without

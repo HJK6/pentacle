@@ -151,6 +151,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"thread_id": "key", "lead": "host_b:lead", "home_lane": "wl-garden"}),
     (["thread", "open", "--title", "Led", "--lead", "host:agent", "--home-lane", "null"], "thread.open",
      {"title": "Led", "lead": "host:agent", "home_lane": None}),
+    (["thread", "reopen", "key", "--lead", "host_b:lead", "--home-lane", "null"], "thread.reopen",
+     {"thread_id": "key", "lead": "host_b:lead", "home_lane": None}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []

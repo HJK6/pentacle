@@ -101,7 +101,7 @@ def test_the_desk_reopens_a_thread_only_with_an_agent(tmp_path, monkeypatch, end
         due = {"due_at": "2099-01-01T00:00:00Z"} if ended == "park" else {}
         await change(ended, "end", **due)
         closed = await show()
-        for given in ({}, {"home_lane": OTHER}):
+        for given in ({}, {"home_lane": OTHER}, {"home_lane": None}):
             with pytest.raises(VerbError, match="thread_reopen_lead_required.*--lead"):
                 await change("reopen", "bare", **given)
         with pytest.raises(VerbError, match="thread_lead_seat_ineligible"):
@@ -119,6 +119,10 @@ def test_the_desk_reopens_a_thread_only_with_an_agent(tmp_path, monkeypatch, end
         assert (await change("reopen", "again", **again))["state"] == closed["state"]
         assert (await change("reopen", "other lane", lead="fixture:first", home_lane=OTHER))["lead"]["stream_id"] == "fixture:first"
         assert (await filed(h, thread))[1] == OTHER
+        await change(ended, "end once more", **due)
+        # The word null takes the thread out of its lane, as it does for a new one.
+        assert (await change("reopen", "no lane", lead="fixture:first", home_lane=None))["state"] == "open"
+        assert (await filed(h, thread))[1] is None
     journey_of(tmp_path, monkeypatch, body)
 
 

@@ -134,7 +134,7 @@ def register(subparsers, handler):
     opening = verb(threads, "open", "Open a new thread", "thread.open")
     opening.add_argument("--title", required=True, help="One plain line")
     opening.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread")
-    opening.add_argument("--home-lane", help="Existing lane ID")
+    opening.add_argument("--home-lane", help="Existing lane ID, or null for no lane")
     opening.add_argument("--request-id", help="Reuse this ID to retry an open without duplicating the thread")
     for action in ("rename", "park", "reopen", "finish", "show"):
         command = verb(threads, action, f"{action.capitalize()} a thread", "thread." + action)
@@ -150,7 +150,8 @@ def register(subparsers, handler):
             command.add_argument("--lead", metavar="STREAM", help="Running agent that leads the thread from now on. Start it first with "
                                       "agent-orch spawn --thread THREAD_ID --home-message-id MESSAGE_ID, the message "
                                       "that asks for the thread")
-            command.add_argument("--home-lane", help="Another lane for the thread. Without it the thread stays in its lane")
+            command.add_argument("--home-lane", help="Another lane for the thread, or null for no lane. "
+                                                             "Without it the thread stays in its lane")
         if action == "finish":
             command.add_argument("--operator-source", metavar="ID",
                                  help="As its lead: the operator's message telling you to close this thread and yourself")
