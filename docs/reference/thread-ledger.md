@@ -1248,7 +1248,8 @@ If the planner started but nothing proves that it got its first turn, the item
 shows `blocked: "opening_lost"`. Nothing is sent again. Open a chat by hand and
 answer the message as usual. If the proof arrives before that answer, the item
 offers the command again and the planner keeps the answer. After your answer a
-late turn changes nothing: that planner stays hidden.
+late turn changes nothing in the chat, but that planner works on unseen. Close it
+once you have answered.
 
 The new Chat starts without a home lane, and the daemon never guesses
 one. A Home Chat takes no title hint, since its title comes from the saved
