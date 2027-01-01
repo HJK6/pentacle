@@ -2382,6 +2382,7 @@ class ModelRoutingHooks:
         model_routing_qa.snapshot_legacy(conn)
         self.store = store
         self.launch = model_routing
+        self.comparisons = model_routing_store.Comparisons(store)
         self.validate_verdict = model_routing_qa.validate_verdict
         self._reviews = model_routing_qa
 
@@ -2398,7 +2399,10 @@ class ModelRoutingHooks:
 
         await rpc.verify_operator(msg.get("_auth_context") or {}, registry)
         if rpc.read_only(msg):
-            return await self.store.read_feature(lambda conn: rpc.dispatch(conn, msg))
+            result = await self.store.read_feature(lambda conn: rpc.dispatch(conn, msg))
+            if msg.get("action") == "differences":
+                result["dropped"] = self.comparisons.dropped
+            return result
         return await self.store._submit_spec_commit(lambda conn: rpc.dispatch(conn, msg))
 
 

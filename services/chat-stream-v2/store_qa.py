@@ -757,7 +757,10 @@ class QaStoreMixin:
         def canonical(value):
             return identities.get(value) or ""
 
+        comparison = None
+
         def op(conn, *, transaction=True, validate_only=False):
+            nonlocal comparison
             import model_routing_qa as routing_qa
             from sessions import VerbError
 
@@ -938,8 +941,9 @@ class QaStoreMixin:
                     conn.commit()
                     if existing_reviewer and state["mode"] == "compare" and not (check_only or validate_only):
                         from model_routing import compare_reviewer
-                        compare_reviewer(conn, state, dict(review_msg, qa_spec_id=spec, qa_surface=surface,
-                                                          qa_cycle=cycle), target, owner, msg_id)
+                        comparison = compare_reviewer(
+                            conn, state, dict(review_msg, qa_spec_id=spec, qa_surface=surface, qa_cycle=cycle),
+                            target, owner, msg_id)
                 result = {"spec_id": spec, "surface": surface, "cycle": cycle,
                           "coordinator_generation": coordinator_generation, "generation": generation}
                 if governed:
@@ -964,7 +968,10 @@ class QaStoreMixin:
         if prepare_only:
             await self._submit_spec_commit(lambda conn: op(conn, validate_only=True))
             return lambda conn: op(conn, transaction=False)
-        return await self._submit_spec_commit(op)
+        result = await self._submit_spec_commit(op)
+        if comparison:
+            self.model_routing.comparisons.offer(comparison)
+        return result
 
     async def qa_issue(self, verb, msg, *, actor="", actor_generation="", ruling_authority=False):
         """`ruling_authority` is set only by qa_dispatch after it verified the

@@ -68,6 +68,7 @@ from ingest import report_broadcast_failure
 from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
 from receipt_proof import STALE_RECIPIENT, SWEPT_REASON
+from model_routing_store import before_comparisons
 from sessions import VerbError, input_begins
 from tmux_transport import (
     HELD_INPUT, never_typed,
@@ -3276,6 +3277,7 @@ class Comms:
         return None if winner is None else await self._coalesced_send_result(
             plan, request_id=request_id, receipt_id=str(winner["receipt_id"]), winner=winner)
 
+    @before_comparisons
     async def send(self, msg: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
         request_id = str(msg.get("request_id") or f"send-{uuid.uuid4()}")

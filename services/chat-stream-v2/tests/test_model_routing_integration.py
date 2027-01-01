@@ -50,6 +50,9 @@ async def instance(tmp_path):
 
 
 async def call(ctl, action, **kwargs):
+    # Observations are written after the answer. Inspect the settled sample.
+    if action == "differences" and (task := ctl.store.model_routing.comparisons.worker):
+        await asyncio.wait_for(asyncio.shield(task), 3)
     msg = {"_auth_context": OP, "type": "model_routing", "action": action, **kwargs}
     return await ctl.store.submit(lambda conn: rpc.dispatch(conn, msg))
 

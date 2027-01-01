@@ -1,11 +1,83 @@
 """Single-daemon model settings, exact grants and launch evidence."""
 from __future__ import annotations
 
+import asyncio
+from collections import deque
+from contextvars import Context, ContextVar
+from copy import deepcopy
+from functools import wraps
 import hashlib
 import json
 import time
 
 from sessions import VerbError
+
+
+# A detached spawn may return admission before it finishes, or finish before
+# its caller has built the reply. Neither side should wait on an observation.
+_replies = ContextVar("routing_replies", default=())
+
+
+def before_comparisons(method):
+    @wraps(method)
+    async def answer(*args, **kwargs):
+        done = asyncio.get_running_loop().create_future()
+        parents = tuple(reply for reply in _replies.get() if not reply.done())
+        token = _replies.set((*parents, done))
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            _replies.reset(token)
+            done.set_result(None)
+    return answer
+
+
+class Comparisons:
+    """Best-effort samples. Only the existing store writer touches SQLite."""
+    limit = 32
+    lifetime = 1.0
+
+    def __init__(self, store):
+        self.store = store
+        self.queue = deque()
+        self.worker = None
+        self.dropped = 0
+
+    def offer(self, receipt):
+        if len(self.queue) >= self.limit:
+            self.dropped += 1
+            return
+        self.queue.append((time.monotonic() + self.lifetime, _replies.get(), deepcopy(receipt)))
+        if self.worker is None or self.worker.done():
+            # Do not retain the request's authority or cancellation context.
+            self.worker = asyncio.create_task(self._drain(), context=Context())
+
+    async def _drain(self):
+        from account_store import transaction
+        while self.queue:
+            deadline, replies, receipt = self.queue.popleft()
+            if replies:
+                _, pending = await asyncio.wait(replies, timeout=max(0, deadline - time.monotonic()))
+                if pending:
+                    self.dropped += 1
+                    continue
+
+            def write(conn):
+                if time.monotonic() >= deadline or self.store.model_routing.comparisons is not self:
+                    return False
+                with transaction(conn):
+                    # A comparison must never establish a real launch binding.
+                    record(conn, receipt)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                return True
+
+            try:
+                if time.monotonic() < deadline and await self.store.submit(write):
+                    continue
+            except Exception:
+                pass
+            self.dropped += 1
 
 
 def install(conn):

@@ -385,18 +385,6 @@ def _comparison(receipt, row, error=None):
                 actual=actual, account=account, proposed=proposed, differences=fields)
 
 
-async def _record_comparison(ctl, comparison):
-    def write(conn):
-        with transaction(conn):
-            # Deliberately leave the unique launch binding empty. A simulation
-            # is never predecessor evidence, even after the mode changes.
-            db.record(conn, comparison)
-    try:
-        await ctl.store._submit_spec_commit(write)
-    except Exception:
-        logging.getLogger(__name__).warning("Routing comparison unavailable for %s", comparison["decision_id"])
-
-
 def compare_reviewer(conn, active, msg, target, owner, msg_id):
     """Observe a committed legacy send without admitting a governed commission."""
     identifier = uuid.uuid4().hex
@@ -410,8 +398,7 @@ def compare_reviewer(conn, active, msg, target, owner, msg_id):
                             outcome="comparison", spec_id=msg["qa_spec_id"], msg_id=msg_id,
                             caller_stream_id=owner.get("stream_id"), caller_generation=owner.get("session_generation"),
                             error_code=exc.code)
-            with transaction(conn):
-                db.record(conn, _comparison(proposal, target))
+            return _comparison(proposal, target)
     except Exception:
         logging.getLogger(__name__).warning("Routing review comparison unavailable for %s", identifier)
 
@@ -512,7 +499,7 @@ async def refused(ctl, msg, exc, *, name, selected=None):
         # tuple and binding even if the current default has changed since.
         observed = _comparison(comparison, selected or {}, exc)
         observed["stream_id"] = f"{comparison['host']}:{name}"
-        await _record_comparison(ctl, observed)
+        ctl.store.model_routing.comparisons.offer(observed)
         return None
     receipt = msg.get("_model_routing")
     if not receipt or receipt["outcome"] == "comparison":
@@ -588,7 +575,7 @@ async def accepted(ctl, msg, row):
     result = await ctl.store._submit_spec_commit(record)
     if comparison := msg.get("_routing_comparison"):
         result = _comparison(comparison, row)
-        await _record_comparison(ctl, result)
+        ctl.store.model_routing.comparisons.offer(result)
     return result
 
 
