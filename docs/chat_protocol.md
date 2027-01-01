@@ -432,6 +432,8 @@ Send the next piece after the last was acknowledged. An upload belongs to its co
 it, a preparation included. A `begin` that repeats the `request_key`, `sha256` and name of a finished
 video answers `ready` with that video.
 
+An agent sends a video with `agent-orch send-file clip.mp4 --own` for its own chat or
+`agent-orch send-file clip.mp4 --thread <thread-id>` for a thread it leads.
 `chat_video.post` puts the video in the verified seat's own chat, once per `request_id`.
 `assistant.publish` and `thread_ledger.thread.post` take the video's id as the only entry of
 `attachment_ids`. The post needs no text and then shows the video's name. The attachment is
@@ -677,6 +679,18 @@ and prints the reply including `reap_status`. `agent-orch inspect` shows the
 close kind and deferred state; `--json` retains the complete record.
 
 `send` replies with `send.result` (`delivery`, `submission_confirmed`, receipt identifiers). When the target provider holds the prompt in its native queue, the result also carries `provider_queued: true`; see [send receipt surfacing](send_receipt_surfacing_governance.md#provider-native-queue-provider_queued) for caption rules.
+
+### Retrying a message
+
+Give every message its own `optimistic_id` and keep it when you retry. A retry may
+use a new `request_id`. For a message the signed-in operator sends to a direct chat,
+the service recognises the same `optimistic_id` with the same text and attachments at
+any later time and does not send it again. Other callers are matched for 60 seconds.
+The repeat is answered with `send.result` carrying `coalesced: true` and
+`do_not_resubmit: true`. Read the saved outcome with
+`agent-orch send-receipt <stream> <request_id>`. If the service stopped before input
+began, retry after the restart and the message is sent. If input may have begun, the
+service does not repeat it.
 
 ## Event handling
 

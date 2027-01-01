@@ -15,8 +15,8 @@ based on authorship alone.
 
 ## Read the result
 
-Use `agent-orch spawn-status KEY --host HOST` with the original spawn key or
-request ID and the host of the successor. Read `outcomes[].handoff`. The
+Use `agent-orch spawn-status KEY` with the original spawn key or
+request ID. Add `--host HOST` with the host of the successor when it runs elsewhere. Read `outcomes[].handoff`. The
 immediate spawn reply also includes `handoff`. Delivery proves that the seat
 was admitted. A schedule can already be `fired` while handoff is incomplete.
 

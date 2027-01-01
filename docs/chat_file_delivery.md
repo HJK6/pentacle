@@ -88,7 +88,7 @@ both the DB and file transition; its acquisition is bounded. A pending row is
 committed first, then verified bytes are materialized, then the row becomes ready.
 Only ready upload IDs are referenceable. Pending-only managed bytes return
 `blob_unknown`, including alternate-case digest requests. Existing legacy bytes
-are explicitly protected; M1 does not implement or activate any GC.
+are explicitly protected. A managed upload that no message refers to is removed after 24 hours.
 
 Replay of the same authenticated identity/request and identical metadata/bytes
 returns the same server upload ID, including after restart. Conflicting reuse is
@@ -208,7 +208,7 @@ stream/generation. Event insertion, publication idempotency and an additive
 publication reference row commit in one transaction. A sorted per-digest guard
 rechecks ready rows, expected metadata and actual bytes immediately before the
 transaction and stays held through commit, preparing the shared boundary for
-M7 GC. No GC runs in this milestone. Changing the direct binding does not rewrite
+M7 GC. Changing the direct binding does not rewrite
 historical dispatch authority or create another card on retry.
 
 The executable test_file_delivery_roundtrip.py runs the exact CLI Step A,
