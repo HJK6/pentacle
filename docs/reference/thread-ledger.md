@@ -852,7 +852,8 @@ These authenticated daemon operations use the prefix `thread_ledger.thread.`.
 The `thread` tag kind is always on. `thread.evolution.writes` is retired
 at `off`: it reads as `off` marked retired and refuses `on` with
 `thread_setting_retired`. New private starts and lead relaunches are
-refused with `thread_evolution_disabled`. Existing private threads stay
+refused with `thread_evolution_disabled`. So is `direct.recover` when it
+would need a new agent. Existing private threads stay
 readable. The steps below describe the remaining code.
 
 1. On confirmation, save the draft with its unique request ID in the

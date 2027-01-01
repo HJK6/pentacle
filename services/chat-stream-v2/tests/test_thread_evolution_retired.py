@@ -94,3 +94,32 @@ def test_private_lead_relaunch_stays_refused(tmp_path, monkeypatch):
         assert len(calls) == 1 and h.inputs_at(lead["stream_id"]) == 1
         assert len((await direct(h, "show", {"thread_id": identity}))["turns"]) == 1
     _run(tmp_path, body, front_desk=True)
+
+
+def test_private_recovery_starts_no_agent_either(tmp_path, monkeypatch):
+    """A turn that waits when its lead dies stays readable. Its recovery is refused like a relaunch."""
+    from sessions import VerbError
+    from test_assistant_composite_addressing import _run
+    from test_thread_direct import close_lead, direct, install_fake_launcher, install_transcript, prepare, start_args
+    import thread_registry
+
+    async def body(h):
+        await prepare(h)
+        calls = []
+        install_fake_launcher(h, monkeypatch, calls)
+        install_transcript(h, monkeypatch)
+        with monkeypatch.context() as patch:
+            patch.setattr(thread_registry, "evolution_writes", lambda: True)
+            first = await direct(h, "start", start_args())
+        identity, lead = first["thread_id"], first["lead"]
+        recovery = {"thread_id": identity, "request_id": "start-one", "expected_lead": lead}
+        # With its agent alive, a recovery starts nobody and is still answered.
+        assert (await direct(h, "recover", recovery))["lead"] == lead
+        await close_lead(h, lead)
+        before = await direct(h, "show", {"thread_id": identity})
+        for _ in range(2):
+            with pytest.raises(VerbError, match="thread_evolution_disabled"):
+                await direct(h, "recover", recovery)
+        assert await direct(h, "show", {"thread_id": identity}) == before and before["pending"]
+        assert len(calls) == 1 and h.inputs_at(lead["stream_id"]) == 1
+    _run(tmp_path, body, front_desk=True)
