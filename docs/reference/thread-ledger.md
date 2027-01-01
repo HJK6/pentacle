@@ -22,7 +22,9 @@ With automatic handover on, the front desk must
 [open it in one command](#hand-a-home-message-to-its-threads-lead) with its
 lead and, if lanes are open, its lane or `--home-lane null` when none fits.
 An opening without a lead is then refused with `thread_open_lead_required`.
-The first command is for handover off, the second for handover on.
+The first command is for handover off, and for the operator in both modes.
+The second is for the front desk with handover on. Only the front desk may
+give `--lead` or `--home-lane`. Anyone else is refused with `thread_open_desk_only`.
 
 ```sh
 agent-orch thread-ledger thread open --title "Review reminders" --request-id reminders-1 --json
@@ -49,7 +51,8 @@ agent-orch thread-ledger thread reopen <thread-id>
 agent-orch thread-ledger thread finish <thread-id>
 ```
 
-With automatic handover on, `reopen` also needs `--lead HOST:AGENT`. Without it the
+With automatic handover on, the front desk must also give `--lead HOST:AGENT`
+to `reopen`. Without it the
 command is refused with `thread_reopen_lead_required`.
 
 The operator and the currently bound front desk can read and change threads.
@@ -63,7 +66,8 @@ them and the audit excludes them from `never_tagged`.
 With legacy commands, park an open thread, finish an open or parked thread,
 or reopen a parked thread. Only the currently bound desk can reopen a
 finished thread. Parking a finished thread returns `thread_transition_invalid`.
-Titles take one nonblank line. You can rename an ordinary thread in any state. Repeating
+Titles take one nonblank line. You can rename an ordinary thread in any state,
+except one that was merged into another thread. That rename is refused with `thread_merged`. Repeating
 the current state or title adds no event. The registry uses `v2_threads` for
 identity and `v2_thread_events` for history. The latest state change and the
 latest title are read independently by event sequence. Events from newer
@@ -129,7 +133,9 @@ its original authority, including a recorded continuation.
 
 On a fresh installation with the default [Home routing setting](#hand-a-home-message-to-its-threads-lead),
 the first registered Web or mobile session protects Home. An upgrade preserves existing protection.
-`tools/enroll_home.py` requires routing to be `on`. When enrollment is available, the census stops it if a choice
+`tools/enroll_home.py` requires routing to be `on`. It also refuses while
+`thread.legacy.cutoff`, `assistant.home.protection` or `thread.first_reply_enforcement`
+has a saved value other than `on`. When enrollment is available, the census stops it if a choice
 needs review. Asset permissions stay unchanged.
 
 For manual review, run the read-only `thread_ledger.assistant.home.census`
@@ -164,8 +170,9 @@ Turning protection off before an accepted effect removes the prepared binding
 and its reviewed empty opening if it still has only the recorded opening event.
 After an admitted effect, the same setting switches to `paused`.
 Fresh home admissions stop and original receipts and authorized settlements
-remain valid. `assistant.home.shared_history` independently controls the
-shared history representation. Turning it off restores the previous view
+remain valid. `assistant.home.shared_history` controls the shared history
+representation on its own. It can be turned on only while protection is `on` or
+`paused`. With protection `off` the change is refused with `assistant_home_unavailable`. Turning it off restores the previous view
 using the same assistant-stream position.
 
 An accepted home question reply can recover by its original USER receipt after
@@ -322,6 +329,8 @@ list` with `source_kind: "thread"`. There is one entry for each source:
 | Message from the main chat | It returns to the desk's pending replies. | It is answered. |
 | Idea a planner was to answer | The first answer | The desk has answered. |
 | Words the operator gave for a new agent, when the change failed | The words | The desk closes it. |
+| Question the review said to ask the operator | The question to ask | The desk closes it. |
+| Written reply of the operator on the card that asked to close the thread | The reply | The desk closes it. |
 
 `assistant owed list` has the original IDs of each entry in
 `source_ids` and the commands that settle it in `command`, one on each line.
@@ -342,7 +351,8 @@ and returns `wait_code`, `retry_at` and `task_id`:
 | `thread_report_pending` | The operator has unsent comments or choices, or a submission is on its way. |
 | `thread_review_busy` | A review is being saved. |
 | `thread_replacement_pending` | The thread is changing its agent. |
-| `thread_kept_open`, `thread_show_first` | The operator asked for it. A confirmed Delete is stronger. |
+| `thread_kept_open` | The thread is marked to stay open, by the operator or by the desk's own hold. A confirmed Delete is stronger. |
+| `thread_show_first` | The operator wants to see the result first. A confirmed Delete is stronger. |
 
 The last word counts. Only what was asked for after it can finish the thread.
 Such a word is a new message of the operator in the thread or in the chat of the
@@ -430,9 +440,10 @@ words still leaves it unproven. Part of a merged input has no such protection.
 An input without such a record, a changed assignment, another sender or an
 uncertain turn leaves all of them open for desk review. A tell ID in the
 text is not a record.
-A Chat send without proof keeps its thread open until its proof deadline of
-30 minutes, also after the lead was replaced or its seat closed. It then owes
-no answer. If the transcript holds an input with the send's own stamp that
+A Chat send without proof counts as an unanswered message of its thread until
+its proof deadline of 30 minutes, also after the lead was replaced or its seat
+closed. It then owes no answer. A finish waits only 30 seconds for such a send.
+After that the thread is finished and the message passes to the desk. If the transcript holds an input with the send's own stamp that
 could not be proved, the thread stays open and nothing is filed or linked.
 Proof that arrives later makes the message wait again until a
 final answers it. A finished thread stays finished, also with such a message.
@@ -440,9 +451,11 @@ Finishing released its lead, so the desk settles that message with a manifest.
 A Retry after an attempt that ended as not landed and has no USER
 of its own is answered automatically only with unique proof: exactly one
 input in the transcript carries its stamp. Otherwise it stays open for the desk.
-Known limit: a private service reminder for one exact lead generation, such as
-the title or lane reminder, that arrives inside a turn leaves that turn's
-message open for the desk.
+A private service reminder for one exact lead generation, such as the title,
+lane or status reminder, that arrives inside a turn does not keep that turn's
+message open when its own delivery is proven. Without that proof, as with a
+repeated or pasted copy or a reminder for an earlier generation, that turn's
+message stays open for the desk.
 A retry alias carries the original send's assignment. The daemon can only
 verify the binding from authenticated ingress onward.
 
