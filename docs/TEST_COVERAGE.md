@@ -27,7 +27,7 @@ real Comms and Store with synthetic seats and fake pane transport.
 | `test_typed_qa_send_tell_and_non_fd_send_are_not_held` | Typed QA, tell and non-front-desk controls retain ordinary behavior. |
 | `test_fd_self_send_and_send_to_protected_assistant_seat_are_not_held` | Self-addressed and protected-assistant reports retain ordinary delivery. |
 | `test_covered_request_stays_pending_past_deadline_and_accepts_late_approval` | Overdue work remains held and accepts a late ruling. |
-| `test_covered_request_holds_when_authority_unavailable_or_unconfigured` | Covered work holds across authority loss or missing binding. |
+| `test_covered_request_holds_when_authority_unavailable_or_unconfigured` | Covered work holds when the chosen advisor is unavailable or was removed after being chosen. |
 | `test_pending_covered_request_follows_rebind_and_old_authority_cannot_rule` | Rebinding retargets notices and fences former authority generations. |
 | `test_explicit_disable_releases_covered_pending_and_mirrors_once` | Explicit disable releases and mirrors once. |
 | `test_same_key_identical_digest_reuses_row_and_changed_digest_is_refused` | Retry identity and changed intent are distinguished for spawn and send. |

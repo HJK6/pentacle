@@ -17,16 +17,10 @@ register → active → refresh (only when material facts change) → release
 
 Rows and compact lifecycle events may be retained in a local database. A no-op refresh does not advance a revision. Closing a session marks its registrations inactive. History filters immutable event metadata, while the current row contains the latest snapshot.
 
-## Generic commands
+## Commands
 
-```text
-agent-orch repo register <path> [--local-id <stable-id>]
-agent-orch repo refresh <path>
-agent-orch repo release <registration-id>
-agent-orch repo list
-agent-orch repo history <repo-id>
-agent-orch repo metrics
-```
+This release has no `agent-orch repo` command. The registry is reached through
+the daemon requests described above.
 
 All paths must be explicit and local to the configured adapter. The public registry does not expose a managed-host route, production rollback behavior, transcripts, diffs, commands, or secrets.
 
