@@ -69,8 +69,7 @@ def visibility_fixture(count=65):
 
 def test_counts_and_questions_beyond_member_seat_page_goal_caps():
     lane, seats, questions = visibility_fixture()
-    asked = {spec: [{"question_id": "q", "now": True, "reader": None}] * 2 for spec in questions}
-    inventory = build_frame([lane], seats, now_iso=NOW, asked=asked)["lanes"][0]
+    inventory = build_frame([lane], seats, now_iso=NOW, questions_by_spec=questions)["lanes"][0]
     assert len(inventory["members"]) == 8 and len(inventory["goals"]) == 8
     assert inventory["members"][-1]["open_questions"]["count"] == 2
     assert inventory["lead"]["presence"]["working"] is True

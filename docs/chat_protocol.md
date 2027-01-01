@@ -336,17 +336,6 @@ See [network access](REMOTE_AUTH.md) for trust boundaries.
    lanes carry `project_id`; ungrouped lanes omit it. `question_places` gives
    the lane and goal of each item with an open question, so a client need not
    read lanes to find it; `null` means not known yet.
-   Places, each member’s `open_questions`, a lane’s `waiting_on_you` and its
-   counts never cover a question this reader may not open: a private chat’s
-   is for its own person, a thread’s for signed-in people, any other for every
-   lane reader. The front desk may open a thread’s question but gets no mark
-   for it.
-   Everything else a private chat sends by itself follows the same rule: its
-   questions (`notification`), reports (`asset.update`, `asset.removed`),
-   schedules and rules (`schedule.lifecycle`) go to its own person alone, and
-   lists and single reads leave them out for everyone else. The chat's next
-   agent can open its reports, but not the schedules an earlier agent made.
-   The person keeps both.
    Read-only RPC example: send
    `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
    read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the

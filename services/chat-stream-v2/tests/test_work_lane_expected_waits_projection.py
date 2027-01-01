@@ -144,7 +144,7 @@ def test_shipped_marker_passes_through_a_legitimate_wait_and_unplaced_members_wa
 
 def test_inventory_frame_keeps_lane_counts_and_adds_waiting():
     frame = build_frame([lane([item("spec_demo__observe", "blocked", "epic_a", wait())], [("epic_a", 1, {})],
-                              updated_at=NOW)], {}, now_iso=NOW, asked={})
+                              updated_at=NOW)], {}, now_iso=NOW, questions_by_spec={})
     assert frame["counts"] == {"open": 1, "active": 1, "paused": 0, "blocked": 0}
     assert frame["lanes"][0]["waiting"]["items"] == 1
 
