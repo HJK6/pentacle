@@ -1234,7 +1234,11 @@ command again. That repeat uses the same key, so it takes over a planner
 that started late and never makes a second one. A desk that took over after
 the planner had started cannot use that key. The item then shows
 `blocked: "launch_lost"` and no command. Open a chat by hand and answer the
-message as usual. The same holds if the planner died. The command keeps
+message as usual. The same holds if the repeat finds that the planner of the
+first launch is gone. Known behaviour: if `failure` starts with `staging:` or
+`opening:` and the item has no command, the first turn did not reach the
+planner. The final stays refused until the Start is withdrawn, which needs a
+later message of the operator, or the switch is turned off. The command keeps
 the dispatch and revision only. It accepts no delivery flags.
 
 The new Chat starts without a home lane, and the daemon never guesses
@@ -2163,8 +2167,11 @@ is `lead`. For that duty, use `returned` if a return exists for the same pair
 and `held` otherwise. A timeline rebuild leaves these records intact.
 
 Read `held` in `thread show` when taking over a thread. It lists messages
-oldest first, even while a copy is queued. Acknowledge or answer within
-60 seconds of **receiving** the message. Use the current lead seat. An
+oldest first, even while a copy is queued. Answer at once. Aim to
+acknowledge or answer within 60 seconds of **receiving** the message.
+Nothing happens at 60 seconds. After five minutes of silence the service
+gives the message back to the desk. A message that was handed over with a
+mark has no such time limit. Use the current lead seat. An
 acknowledgement is optional. For a group, follow
 [Answer several inputs together](#answer-several-inputs-together).
 
@@ -2208,7 +2215,7 @@ reason, and its mark takes the place of the tag.
 4. The message's thread tag no longer matches (`retagged`).
 5. The thread is parked or finished (`thread_not_open`).
 6. The thread lacks a qualifying lead (`no_lead`). This does not apply while a new agent is taking over.
-7. The lead has been silent for 300 seconds since **landing** (`lead_silent`).
+7. The lead has been silent for 300 seconds since **landing** (`lead_silent`). This does not apply to a message that was handed over with a mark.
 
 Acknowledging removes the silence deadline. Changing the lead transfers
 the right to finish. A queued copy, failed copy or change in first-reply
@@ -2884,7 +2891,8 @@ sources keep their claim.
 
 ## Summaries of long messages
 
-The operator setting `message.summary.enabled` defaults to `off`. When it is
+The setting `message.summary.enabled` defaults to `off`. The operator or the
+front desk can change it and `message.summary.min_characters`. When it is
 on, an operator message of at least `message.summary.min_characters` (400)
 reaches its agent with a private request to summarize it. The request never
 shows in the operator's bubble, history or receipt. The front desk's own chat
@@ -3393,7 +3401,8 @@ and `notice`. The timings are `immediate`, `next_wake`, `record_only` and
 `dropped`.
 Use `--detail` for an exact detail. Lane updates include `lane_blocked`,
 `lane_unblocked`, `milestone` and `major_decision`. The tell selector covers
-blocker tells. A failure needs a proved lane. Heartbeat failures are seatless
+blocker tells. A failure needs a proved lane. Known behaviour: a `failure` row
+is stored and listed, but it queues no desk copy in this release. Heartbeat failures are seatless
 and retain their current route.
 
 Eligible tells to a bound lead file using the existing sender placement. A
