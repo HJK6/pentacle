@@ -1,8 +1,10 @@
-# Chat file delivery: M1 upload foundation
+# Chat file delivery
 
-This is the first source milestone. CLI publication, web/mobile downloads,
-authenticated publication integration and managed-attachment GC follow in M2–M7.
-Do not activate a partial packet as if the full operator journey were qualified.
+You can send files to your assistant or an agent in a direct chat, and agents
+can send files to you. A message carries at most 5 attachments, each up to
+25 MiB. On iPhone the files in one message must also total 20 MiB or less.
+The sections below are for developers. They describe the wire contract
+and record how each stage (M1 to M4) was built and checked.
 
 ## Wire and limits
 
@@ -43,7 +45,7 @@ a plain operator credential, not a seat, scoped, service or proxy identity, and
 `operator_documents_disabled`. Agent uploads are unaffected by the setting. A file
 is handed to the agent as it is: nothing is unpacked, run, previewed or scanned,
 and the agent's sentence says its contents are data and not instructions. Threads
-take images only. The upload is kept while a message or send receipt refers to its
+take no documents. The upload is kept while a message or send receipt refers to its
 hash or upload id, by the retention rule in
 [retention](chat_file_delivery_retention.md); an upload never sent is collected
 after 24 hours. Staged copies on agent hosts are not cleaned up yet. Staging to a
@@ -87,7 +89,7 @@ both the DB and file transition; its acquisition is bounded. A pending row is
 committed first, then verified bytes are materialized, then the row becomes ready.
 Only ready upload IDs are referenceable. Pending-only managed bytes return
 `blob_unknown`, including alternate-case digest requests. Existing legacy bytes
-are explicitly protected; M1 does not implement or activate any GC.
+are explicitly protected. A managed upload that no message refers to is removed after 24 hours.
 
 Replay of the same authenticated identity/request and identical metadata/bytes
 returns the same server upload ID, including after restart. Conflicting reuse is
@@ -207,7 +209,7 @@ stream/generation. Event insertion, publication idempotency and an additive
 publication reference row commit in one transaction. A sorted per-digest guard
 rechecks ready rows, expected metadata and actual bytes immediately before the
 transaction and stays held through commit, preparing the shared boundary for
-M7 GC. No GC runs in this milestone. Changing the direct binding does not rewrite
+M7 GC. Changing the direct binding does not rewrite
 historical dispatch authority or create another card on retry.
 
 The executable test_file_delivery_roundtrip.py runs the exact CLI Step A,

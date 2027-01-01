@@ -1,10 +1,11 @@
 # Receipt and route retention
 
-The existing retention cadence archives settled send-receipt history and terminal
-assistant routes. This is source behavior, not evidence that a particular daemon
-has activated it. Activation requires a paired backup, the compatible recovery
-artifact, and the deployment owner's historical-reader and unrelated-request
-readbacks.
+The retention cadence archives settled send-receipt history and terminal
+assistant routes. The service runs it every six hours, starting six hours after
+it starts. To turn it off, start the service with `--disable-retention`. Make the
+paired backup below before you upgrade to a version with this archive, and turn
+retention off before you roll back. A deployment owner also checks the compatible
+recovery artifact and the historical-reader and unrelated-request readbacks.
 
 ## Policy and bounded work
 
@@ -47,7 +48,11 @@ for its two-argument `json_valid` index. Check the installed interpreter before 
 
 The existing session/event/schedule retention budgets and cadence are unchanged.
 Receipt/route input work has its own fixed ceiling; a low legacy batch setting
-can reduce work, never increase the fixed limits. No routine pass runs `VACUUM`
+(`PENTACLE_RETENTION_BATCH`) can reduce work, never increase the fixed limits.
+The cadence reads `PENTACLE_RETENTION_INTERVAL_S` (21600, six hours),
+`PENTACLE_RETENTION_FIRST_DELAY_S`, `PENTACLE_RETENTION_BATCH`,
+`PENTACLE_RETENTION_MAX_ROWS` (20000), `PENTACLE_RETENTION_TAIL_KEEP` and
+`PENTACLE_RETENTION_VACUUM_MIN_BYTES` (67108864). The 30 days can’t be changed. No routine pass runs `VACUUM`
 or `wal_checkpoint(TRUNCATE)`. Existing safe checkpoint behavior is unchanged;
 freelist and file-size reporting remain available. Compact only in a separately
 owned offline maintenance window.
@@ -231,7 +236,7 @@ Late receipt reconciliation treats one empty-identity event that is found in bot
 files with the same id and bytes as a single match.
 
 `tests/archive_crash/crash_cases.py` checks these boundaries with the real writer
-and real process exit. Run it on a named host, not in the hosted workflow:
+and real process exit. Run it from `services/chat-stream-v2` on a named host, not in the hosted workflow:
 
 ```sh
 python -m pytest tests/archive_crash/crash_cases.py -v

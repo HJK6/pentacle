@@ -1,6 +1,6 @@
 # Model routing policy v1
 
-The policy is a complete JSON snapshot. The daemon stores the revision and mode outside the policy. The example and catalog fixtures are synthetic.
+The policy is a complete JSON snapshot. The daemon stores the revision and mode outside the policy. The example and catalog fixtures are synthetic. The command is `agent-orch model-routing`. Its actions include `get`, `preview`, `publish`, `history` and `rollback`; `agent-orch model-routing --help` lists them all.
 
 ## Deployment and authority
 

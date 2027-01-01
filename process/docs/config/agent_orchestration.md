@@ -57,9 +57,9 @@ As of 2026-12-23. This profile assigns by task class and risk, without requiring
 - If a chosen tuple is unavailable, record the constraint and the authorized substitute. Do not silently lower the tier.
 - The coordinator tuple is for coordination; it is not the default implementer. A planning model is not a substitute hard-problem solver.
 
-For new planned work the order is planner, independent spec QA, then one execution lead or an optional multi-lane coordinator. Drivers consume the accepted packet, implement directly and own closure. After spec acceptance, the planner returns the packet to the front desk, which commissions the execution lead or optional coordinator and takes custody of child reports and pending decisions. For complex stories the front desk may retain the planner as an advisor; otherwise the planner closes after handback. Retention adds no execution authority. Advice on a named blocker, a materially changed scope or a two-rejection reassessment is commissioned fresh, reports once and closes. Bounded repairs preserve accepted evidence for unchanged scope; two valid rejections require diagnosis reassessment.
+For new planned work the order is planner, independent spec QA, then one execution lead or an optional multi-lane coordinator. Drivers consume the accepted packet, implement directly and own closure. After spec acceptance, the planner returns the packet to the front desk, which commissions the execution lead or optional coordinator and takes custody of child reports and pending decisions. [After planning](../../agents/assistant_conversation_baseline.md#after-planning) says which model develops and how long the planner stays. Bounded repairs preserve accepted evidence for unchanged scope; two valid rejections require diagnosis reassessment.
 
-A lead keeps at most two live children. Run no shadow or polling seats; optional retained planner advice does not replace a fresh independent evaluator or QA. Read each durable child report once when it is ready, then close the completed child.
+A lead keeps at most two live children. Run no shadow or polling seats; the planner's advice does not replace a fresh independent evaluator or QA. Read each durable child report once when it is ready, then close the completed child.
 
 ### Overrun evaluation
 

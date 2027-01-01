@@ -39,6 +39,14 @@ Before you finish, check that every message has an answer, decisions are filed w
 
 Run `agent-orch thread-ledger thread finish <id>` when authorized. Verify the result. Summarize it once unless the service already sent the notice. End the lead assignment and check for other work before closing a seat.
 
+## After planning
+
+Development can use a different model from planning.
+
+- **Who develops.** A model the operator names for this work comes first. Otherwise choose one that suits the work. If that model cannot start, report it and do not switch silently. Independent QA keeps its own choice. Running agents keep their model.
+- **Who advises.** A planner leading a thread advises on its plan until the thread finishes or the desk relieves the planner. Name the development model and this planner in the brief, because a new lead may not know them. Developers ask the planner first when the plan is unclear, something blocks or the scope changes. They send one `agent-orch tell` with the evidence and one question. The planner answers each question once. Advice grants no execution or review authority.
+- **Without that planner.** A planner that leads no thread closes after handback, unless the desk retains it for complex work. When no planner is left, commission fresh advice on the one question. That advisor reports once and closes.
+
 ## Lane updates
 
 Leads propose changes. The front desk submits them within its grant. Send one typed update per accepted transition, major decision or milestone with `work-lane set-state` or `work-lane update`. Reuse the source ID on retry. Verify the visible result with `agent-orch work-lane show`. Skip repeated prose and routine activity.

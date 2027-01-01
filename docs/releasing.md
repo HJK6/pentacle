@@ -70,16 +70,21 @@ rehearsal between them:
    python3 tools/release_manifest.py verify --ref HEAD --base origin/main
    ```
 
-   Repeat `--tested-update-from` for each start the rehearsal tested directly;
-   from 2.0.1 on it must include the previous stable version. Add
+   Give C2 as the full 40-character commit ID. It must already be on the branch
+   you run this from. The entry takes today’s UTC date. If the date has changed
+   since the cut, add `--date YYYY-MM-DD` with the date of the changelog heading.
+   Repeat `--tested-update-from` for each start the rehearsal tested directly.
+   It must include the previous stable version, as its version or its full
+   commit ID. Add
    `--required-action 'Plain sentence.'` for each user step an upgrade needs
    (and raise MAJOR). The tool stores the receipt's SHA256 as `evidence_sha256`.
 
 ## Native rehearsal
 
 The hosted `contracts` job runs `tools/pentacle/tests/checklist_journey.py` with
-a stub provider on every push. It exercises the documented blocks against the pinned
-baseline. Only the native run proves a real provider reply and the
+a stub provider on every pull request and on every push to `main`. It runs a
+fresh installation and an upgrade with the documented blocks. Its upgrade
+always starts from 2.0.0. Only the native run proves a real provider reply and the
 upgrade from the previous published version to C2. The release owner therefore runs
 this rehearsal by hand on C2 with a real, signed-in supported provider CLI
 on macOS. Linux
@@ -104,7 +109,20 @@ Pick two free loopback ports and use them in place of 7791 and 7795 in every
 README command, Web descriptor, origin and profile’s `chatStream.url`. In the isolated
 home, confirm a real reply from the selected provider before testing. For
 example, run `codex exec 'Reply with OK.'` in the rehearsal checkout and
-check the answer. If needed, sign in for this home and repeat the check.
+check the answer.
+
+Use the provider login that already exists on the rehearsal host. A release
+needs no separate sign-in. Point the provider at that login’s own home, for
+example with `CODEX_HOME`, and never copy or link a login into a rehearsal home.
+If the login belongs to a [registered account](provider_accounts.md), give each
+rehearsal install a private account policy that names it and make it the saved
+default there. Check after each reply that the agent changed nothing outside the
+rehearsal. The provider keeps its usual session records in the login’s home.
+
+This does not prove the first start of a provider CLI for a new user, with its
+sign-in and first questions. Check that on its own from time to time and
+whenever setup or sign-in changes. Say in the release record when it was last done.
+
 Use the same provider for Doctor and the browser. Record its name and CLI
 version in the receipt, never sign-in details.
 
@@ -118,6 +136,9 @@ git clone --bare https://github.com/HJK6/pentacle.git "$R/release.git"
 # commit, then push that commit to "$R/release.git" as main.
 export PENTACLE_RELEASE_REMOTE="$R/release.git"
 ```
+
+`PLACEHOLDER` stands for any readable file, for example an empty one. The
+real receipt replaces it in C3.
 
 ### Pass (a): fresh install
 
@@ -146,7 +167,7 @@ that profile. A CLI reply alone cannot verify this path.
 Stop both services from pass (a) and check the ports are free. Leave
 the first installation intact. Deactivate its virtual environment, run
 `export HOME="$R/home-b"` and use a fresh browser profile. Confirm access
-to the same provider in this home. In `$R/b`, clone into `pentacle`,
+to the same provider login from this home. In `$R/b`, clone into `pentacle`,
 `git checkout --detach START` inside that checkout, and install by that
 commit’s README with the rehearsal ports. Start one conversation and get a reply. Then
 export `PENTACLE_CONFIG`, `PENTACLE_DAEMON_URL` and `PENTACLE_WEB_URL` and run

@@ -91,5 +91,5 @@ are refused until satellite support exists. Named subscription-account bindings
 are also unsupported and fail closed under managed account policy; there is no
 fallback into a Claude/Codex account. The launch-plan seam supports Gemini resume
 only with an explicit native recording whose header matches the supplied UUID,
-including a distinct resume directory. The public `agent-orch --resume` interface
-remains Claude-only. No runtime activation is implied by source merge.
+including a distinct resume directory. `agent-orch spawn --resume`
+works for Claude, Codex and Cursor, not for Gemini. No runtime activation is implied by source merge.

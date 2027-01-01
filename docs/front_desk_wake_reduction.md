@@ -124,7 +124,9 @@ batch carries `failure:delivery` under the same ID.
 
 ## Advisor admission of new work
 
-A token-verified direct-primary front desk needs an advisor approval for a new
+An advisor is optional. If none was ever chosen, the front desk starts agents
+and sends them work at once, except a spawn that overrides a usage limit. With
+a chosen advisor, a token-verified direct-primary front desk needs its approval for a new
 spawn except QA, handoff, service release and resume, and for an ordinary send
 to an existing open seat unless it is a typed QA dispatch or targets the
 requester's own seat or a protected assistant seat. Tells, composite,
@@ -143,7 +145,7 @@ Read a held spawn with `agent-orch await-spawn --stream-id <target>` or
 `--request-id <spawn-request-id>` and a held send with `agent-orch inspect <target>`.
 
 A deadline produces overdue notices; it never approves covered work. A late
-approval still counts. An unavailable or missing authority leaves the request
+approval still counts. An authority that is unavailable, or was removed after being chosen, leaves the request
 pending. Binding a new authority retargets pending covered notices and fences
 old authority generations. A stale send target cannot be approved but can be
 denied or revised. Explicit `agent-orch assistant authority --disable` releases

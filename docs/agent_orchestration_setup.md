@@ -4,7 +4,7 @@ Pentacle orchestration consists of a websocket daemon and the one-shot `agent-or
 
 ## Local prerequisites
 
-Install Python dependencies, tmux, and a provider CLI in a checkout-local environment:
+Install Python dependencies, tmux, and a provider CLI in a checkout-local environment. If you installed with the [quick start](../README.md#quick-start), use its `.venv` in place of `.venv-dev` below:
 
 ```bash
 python3 -m venv .venv-dev

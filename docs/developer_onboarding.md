@@ -6,7 +6,7 @@ For a persistent named assistant, continue with [the executable bootstrap recipe
 
 ## 1. Install prerequisites
 
-Install Node.js, Python 3, tmux, and a provider CLI that can be replaced by a fixture command in tests. Install dependencies from the repository's documented lockfiles. Optional local Gemini support and its offline validation limits are documented in [Gemini provider](gemini_provider.md).
+Install Node.js 22.x (22.18 or later), Python 3.11 or newer (3.13 for the Web build), tmux, and a provider CLI that can be replaced by a fixture command in tests. Install dependencies from the repository's documented lockfiles. Optional local Gemini support and its offline validation limits are documented in [Gemini provider](gemini_provider.md).
 
 ```bash
 npm ci
@@ -79,15 +79,16 @@ descriptor, daemon credential and browser login separate. The server, browser
 assets and Web tests now live in [Pentacle Web](https://github.com/HJK6/pentacle-web).
 Use the daemon checkout for sessions, provider setup and the CLI.
 
-After starting Web, sign in and follow [the pairing instructions](../README.md#quick-start)
-in the local terminal. Open **Threads**, choose **+**, then **Start thread**.
+After starting Web, sign in as the [quick start](../README.md#quick-start) describes.
+No pairing command is needed. Open **Threads**, choose **New thread**, pick your
+provider and model, then select **Start thread**.
 Send a short message and check the reply. Reopen the thread to check its history.
 
 ## 6. Test optional adapters
 
 Use `example.local` and `10.0.0.0` only in isolated adapter fixtures. Keep SSH,
 WSL, microphone, dashboard and remote-daemon integrations opt-in; see the
-[configuration reference](desktop_config.md) for supported feature flags.
+[Web host settings](https://github.com/HJK6/pentacle-web/blob/main/docs/configuration.md) for these options.
 
 ## 7. Run validation
 

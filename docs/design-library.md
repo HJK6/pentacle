@@ -1,6 +1,6 @@
 # Design library
 
-The operator's private Mockups dashboard shows live HTML/UI designs from a private,
+The **Design** dashboard shows live HTML/UI designs from a private,
 local design library. Views with prepared documents appear; screenshots and
 recorded videos remain archived assets and are never viewer content. A live view
 need not contain clickable interactions. Mobile previews use their recorded phone

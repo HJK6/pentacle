@@ -15,6 +15,10 @@ maintains its title, symbol and ordered lanes with `agent-orch work-project`. A 
 holds at least two lanes that are not finished; a parked lane counts. One lane
 stands alone, without a project.
 
+A new or changed title can have up to 20 characters for a lane or project and
+32 for a goal. A longer one is refused with `work_lane_title_too_long` or
+`work_project_title_too_long`. An unchanged title stays.
+
 Every lane and project has a symbol. List them with `agent-orch work-lane icons`
 and narrow the list with `--match <words>`; a write without a valid key is refused
 with close matches.
@@ -209,8 +213,9 @@ adds `parked: {at, reason}`; other lanes omit the key. `at` is the park time in
 UTC to the second, while `state_at` remains the time the lane entered its state.
 The stored show row also includes nullable `parked_at` and `parked_reason`.
 
-`agent-orch work-lane set-state <lane> --to paused --parked --reason "Later season"`
-parks an active, blocked, done or ordinary paused lane. The trimmed reason must
+`agent-orch work-lane set-state <lane> --expected-version <version> --request-id <key> --to paused --parked --reason "Later season"`
+parks an active, blocked, done or ordinary paused lane. Read the version from
+`agent-orch work-lane show <lane>` (`version=`). The trimmed reason must
 contain 1–160 characters, without control characters. No next action is needed.
 The command retains version, request replay and reopen membership checks. Parking twice refuses as an unchanged state.
 

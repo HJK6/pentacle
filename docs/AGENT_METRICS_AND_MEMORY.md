@@ -226,7 +226,7 @@ changes received from peers, not every local edit; see
 [file versioning](https://docs.syncthing.net/users/versioning.html).
 The phone reads daemon data and does not need a synced memory filesystem.
 
-## Operator questions go through Updates
+## Operator questions go through Questions
 
 The daemon already launches Claude with `--disallowed-tools AskUserQuestion`.
 Do not re-enable that native tool or edit global Claude settings. Verify the
@@ -252,7 +252,7 @@ agent-orch prompt ask --title "Which workspace should I use?" \
 
 For an owner action, use `--response-mode single_choice --option Done --option
 'Not yet'`. The command immediately returns a durable question ID. The operator
-answers in **Updates**, while the agent continues independent work. Inspect
+answers in **Questions**, while the agent continues independent work. Inspect
 `agent-orch prompt status <question-id>` and read the full answer, including
 `note`/custom text, before interpreting its selected option.
 

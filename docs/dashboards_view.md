@@ -107,7 +107,6 @@ merge an overlay with the example configuration. See
 
 | Key | Effect |
 | --- | --- |
-| `features.dashboards` | Enables the Dashboards switcher |
 | `dashboards.catalogSpecId` | Locates the catalog; match the daemon's configured hosted-record command target |
 | `dashboards.catalogRoot` | Web-host directory of immutable adapter versions; never sent to the renderer |
 
@@ -115,7 +114,7 @@ The profile locates the catalog; `dashboards.hidden`, `dashboards.showRetired`
 and `dashboards.modeler3d.url` no longer control the list or hosted URL. Modeler
 is a normal hosted catalog record, with no separate built-in registration.
 Without a configured catalog or usable cache, there is no independently ordered
-built-in fallback; an empty list reads “No dashboards configured”.
+built-in fallback. The menu then shows Design alone.
 
 ## Catalog refresh
 
