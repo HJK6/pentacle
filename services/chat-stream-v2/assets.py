@@ -766,12 +766,10 @@ class Assets:
             if session_key is None:
                 raise InvalidAsset("stream_id (or host + session_name) is required")
             scope = await self._chat_scope(session_key["stream_id"])
-            records = []
-            for stream_id in scope:
-                owner = self._stream_session_key(stream_id)
-                if owner is not None:
-                    records.extend(await self._call("list_assets", host=owner["host"],
-                                                    session_name=owner["session_name"]))
+            # One read for the whole scope: the front desk's chat covers thousands of sessions.
+            owners = [owner for stream_id in scope if (owner := self._stream_session_key(stream_id)) is not None]
+            records = await self._call("list_assets_for_sessions",
+                                       sessions=[(owner["host"], owner["session_name"]) for owner in owners])
             records.sort(key=lambda r: (r.get("updated_at") or "", r.get("asset_id") or ""), reverse=True)
             if limit is not None:
                 records = records[:limit]

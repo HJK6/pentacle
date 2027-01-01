@@ -186,3 +186,40 @@ def test_asset_list_explicit_spec_ids_union(tmp_path):
     y, rep = _run(_FakeSessions(), scenario, tmp_path)
     assert rep["session_key"] is None
     assert [x["asset_id"] for x in rep["assets"]] == [y]
+
+
+def test_large_scope_is_one_store_read_with_the_same_rows(tmp_path, monkeypatch):
+    """A chat above thousands of sessions asked the store once per session and took seconds."""
+    rows = {"n:root": {}, **{f"{'n' if i % 2 else 'n-b'}:s{i}": {"parent_stream_id": "n:root"} for i in range(40)},
+            "n:other": {}}
+
+    async def body(assets):
+        for index, stream_id in enumerate([*rows, "n:s1", "n-b:s2"]):
+            await _publish(assets, stream_id, f"File {index}")
+        # Equal times and ids in several sessions: the order must still be the one of single reads.
+        await assets._run(lambda: (assets._store._conn.execute(
+            "UPDATE assets SET updated_at=CASE WHEN rowid%3=0 THEN updated_at ELSE '2027-01-01T00:00:00Z' END"),
+            assets._store._conn.execute(
+            "UPDATE assets SET asset_id='same' WHERE rowid IN (SELECT min(rowid) FROM assets GROUP BY host,session_name)"),
+            assets._store._conn.commit()))
+        expected = []
+        for stream_id in sorted(set(rows) - {"n:other"}):
+            host, name = stream_id.split(":", 1)
+            expected.extend(await assets._call("list_assets", host=host, session_name=name))
+        expected.sort(key=lambda r: (r.get("updated_at") or "", r.get("asset_id") or ""), reverse=True)
+        calls, call = [], assets._call
+
+        async def counted(method, /, **kwargs):
+            calls.append(method)
+            return await call(method, **kwargs)
+
+        monkeypatch.setattr(assets, "_call", counted)
+        reply = await _list(assets, stream_id="n:root")
+        assert reply["type"] == "asset.list.ok", reply
+        shown = [(item["stream_id"], item["asset_id"], item["updated_at"]) for item in reply["assets"]]
+        assert shown == [(r["stream_id"], r["asset_id"], r["updated_at"]) for r in expected]
+        assert len(shown) == 43 and "n:other" not in {row[0] for row in shown}
+        assert len(calls) == 1
+        assert len((await _list(assets, stream_id="n:root", limit=5))["assets"]) == 5
+
+    _run(_FakeSessions(rows), body, tmp_path)

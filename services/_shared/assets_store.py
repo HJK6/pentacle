@@ -748,6 +748,19 @@ class AssetStore:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [_row_to_dict(row) for row in rows]
 
+    def list_assets_for_sessions(self, sessions: list[tuple[str, str]]) -> list[dict]:
+        """`list_assets` of each (host, session_name) in one read, sessions in stream id order."""
+        cols = ", ".join(ASSET_COLUMNS)
+        sql = (
+            f"SELECT {cols} FROM assets WHERE (host, session_name) IN "
+            "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)) "
+            "ORDER BY host || ':' || session_name, updated_at DESC, asset_id DESC"
+        )
+        with self._lock:
+            self._require_open()
+            rows = self._conn.execute(sql, (json.dumps(sessions),)).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
     def list_by_spec_id(self, spec_id: str, *, limit: int | None = None) -> list[dict]:
         spec_id = str(spec_id or "").strip()
         if not spec_id:
