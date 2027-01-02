@@ -338,6 +338,8 @@ def test_without_an_advisor_only_a_reopening_starts_at_once(tmp_path, monkeypatc
         ctl.commissioner_claim = CommissionerCapacity(h.server).prepare_claim
         monkeypatch.setattr(h.server, "spawnctl", ctl)
         monkeypatch.setattr(h.server, "lane_rulings", AssistantLaneRulings(h.server))
+        # Its own pass writes the same saved keys as this test, at any moment. The test runs the pass itself.
+        monkeypatch.setattr(h.server.lane_rulings, "_ensure_worker", lambda: None)
         await h.server.lane_rulings._check_authority_loss()
 
         async def command(*args):
