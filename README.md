@@ -5,8 +5,10 @@ terminals, questions and work history in one workspace. **Zephyr**, Pentacle’s
 built-in assistant, can delegate work, follow up and bring decisions back to you.
 
 [Watch the one-minute demo](https://pentacle.bot/#demo). Follow a simulated
-music app project from the first idea through design review. The demo uses
-a custom assistant name. New assistants default to Zephyr.
+music app project from the first idea through design review.
+
+[Watch Inside Pentacle](https://pentacle.bot/#layers), a five-minute technical
+film on how its seven layers work.
 
 > **Agents work without asking for permission.** Pentacle starts Claude,
 > Codex and Cursor agents with their permission questions turned off. They can
