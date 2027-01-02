@@ -6389,7 +6389,7 @@ class SpawnCtl:
                 continue
             pids.append(pid)
             pending.extend(children.get(pid, []))
-        result = await run_bounded("lsof", "-p", ",".join(pids), "-Fn")
+        result = await run_bounded("lsof", "-nP", "-p", ",".join(pids), "-Fn")
         if result is None or (inconclusive_raises and not _enumeration_ran("lsof", result[0], result[2])):
             return not_enumerated("lsof")
         _lsof_rc, lsof_out, _err = result
@@ -6417,7 +6417,7 @@ class SpawnCtl:
         raises TranscriptInconclusive instead."""
         if not pids:
             return []
-        argv = ("lsof", "-p", ",".join(pids), "-Fn")
+        argv = ("lsof", "-nP", "-p", ",".join(pids), "-Fn")
         if not strict:
             _rc, out = await tmux_transport._exec(*argv)
         else:
