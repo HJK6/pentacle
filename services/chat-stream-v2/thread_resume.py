@@ -4,6 +4,7 @@ import logging
 
 from store_assistant_binding import _seat_conn
 from store_work_lanes import open_accountable_lane_conn
+import agent_stop
 import thread_direct
 import thread_home
 import thread_leads
@@ -96,6 +97,18 @@ def same_session(conn, stream, generations, *, seat=None):
                     for a, b in zip(rows, rows[1:])))
 
 
+def _refused(conn, tid, stream, generation):
+    """A refused run never gets its thread back, and nobody does before the ruling. `_verified` has proved the seat.
+
+    What cannot be read gives nothing back, so one damaged record never stops the pass for the other threads."""
+    try:
+        return (agent_stop.refused_run(conn, agent_stop.native_of(_seat_conn(conn, stream)), stream, generation) is not None
+                or thread_leads.blocked(conn, tid))
+    except ValueError:
+        log.warning("subsystem=thread_filing action=refusal_not_read thread=%s", tid, exc_info=True)
+        return True
+
+
 def reconcile(conn, parent, after, end, *, probe):
     """Check the same bounded page on the reader and again under the filing write lock."""
     import thread_chat
@@ -112,6 +125,7 @@ def reconcile(conn, parent, after, end, *, probe):
             (after, end, parent)):
         prior = dict(stream_id=sid, generation=old)
         if (not _verified(conn, sid, old, new, receipt)
+                or _refused(conn, tid, sid, old)
                 or not thread_chat.visible_seat(conn, parent, dict(stream_id=sid, generation=new))
                 or thread_direct.audience(conn, tid) is not None or open_accountable_lane_conn(conn, tid)
                 or thread_replace.pending(conn, tid) or not thread_leads.may_take_thread(conn, sid, new) or thread_home.protected(conn, tid) or thread_registry.canonical_thread_id(conn, tid) != tid

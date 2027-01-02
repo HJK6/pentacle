@@ -264,6 +264,26 @@ against the composite's now-live `last_text`; the `summary-fallback-formatting` 
 also records DOM mutations across idle/working inventory updates, checking both
 Markdown structure and the absence of a transient duplicate bubble.
 
+## Where an agent belongs
+
+A row of an open agent may carry `atrium`, the same for every signed-in reader:
+
+- `lane_id`: one lane, or null. The lane the agent leads, else the lane of its work item, else the
+  lane its thread is filed in, else its parent's. An item in several lanes goes where the parent
+  is, else to the smallest lane ID. A finished lane does not count.
+- `roles`: one or more of `desk`, `advisor`, `lane_lead`, `thread_lead`, `reader`, `planner`,
+  `helper`, in this order, else `worker`. The free-text `role` never makes a desk, an advisor or a lead.
+- `lead_stream_id`: the open parent, or null.
+- `hold`: `stopped`, `limited` (waits for provider capacity, or its account is blocked or at its
+  cap), `waiting` (an open question to the operator), or null. The first that applies is named.
+
+Whether the agent is working is on the row itself. Without the member the place is not known yet.
+The assistant's own row never has it, and a mobile summary client does not get it. The lanes pass
+works the blocks out, at most every two seconds. A change of an agent, a lane or a question starts
+a pass. Four groups start none and show with the next one, on a quiet service after up to a minute:
+a new thread lead and the lane a thread is filed in, a review order, a stop, and an account that is
+blocked or at its cap.
+
 ## Authentication boundaries
 
 Authentication is optional for a loopback fixture daemon. A deployment that enables operator proof supplies a challenge nonce and expects an HMAC proof bound to that nonce, the credential id, and the client kind. Use placeholders in tests; never commit a proof key or an enrollment value.
@@ -633,14 +653,31 @@ describes the implementation and live validation boundary.
 
 ## Stopped agents
 
-`agent.stop.list` and `agent.stop.lift` need the verified token of the bound front desk. Any other
-caller gets `agent_stop_desk_only`.
+`agent.stop.list`, `agent.stop.rule` and `agent.stop.lift` need the verified token of the bound front
+desk. Any other caller gets `agent_stop_desk_only`. `agent.stop.report` also takes the open agent that is
+the parent of the reported one. Anyone else gets `agent_stop_report_unauthorized`.
 
-- `agent.stop.list` returns `agent.stop.list.ok` with `stops`.
+- `agent.stop.list` returns `agent.stop.list.ok` with `stops`. A refusal also has `incident`, `thread_id`,
+  `closed`, `ruling` (`clean`, `refused` or null), `ask_operator` and the `earlier` incidents of its thread.
+  Refusals of closed agents stay in the list until they are ruled `clean`. Those taken over from a version
+  without rulings are not in it.
+- `agent.stop.report` takes `stream_id` and `reason`, one line of at most 200 characters. It returns
+  `agent.stop.report.ok` with `stream_id`, `incident` and `stopped`, which is false for a closed agent.
+  A repeat for the same run returns the same incident.
+- `agent.stop.rule` takes `incident`, `result` (`clean` or `refused`) and `evidence`, and when needed
+  `same_work` (an incident or `no`) and `operator` (a message of the operator, or the ID of a
+  question card that they answered). It returns
+  `agent.stop.rule.ok` with `incident`, `result`, `stream_id`, `thread_id` and `ask_operator`. It answers
+  `agent_stop_incident_unknown`, `agent_stop_ruled_clean` for `refused` or another `same_work` after `clean`,
+  `agent_stop_changed` for another `same_work` than the stored one,
+  `agent_stop_same_work_required`, `agent_stop_same_work_unknown`, `agent_stop_operator_required` or
+  `agent_stop_operator_invalid`. Before the last two a second rejection is stored.
+  It and `agent.stop.list` answer `agent_stop_thread_not_read` while the thread of a refusal cannot be read.
 - `agent.stop.lift` takes `stream_id`, `cause` (`model` or `refusal`) and `reason`. It returns
   `agent.stop.lift.ok` with `stream_id`, `cause` and `episode_id`. Without a reason it answers
   `agent_stop_reason_required`, without a stop `agent_not_stopped`, and `agent_stop_changed` when
-  the agent is stopped for another cause than the named one.
+  the agent is stopped for another cause than the named one. A refusal is not lifted and answers
+  `agent_stop_rule_required`.
 
 A satellite may add `model_guard` to `event.push`, only together with a valid `source_host_proof`.
 The acknowledgement carries `model_guard` with the stored `places` and the open requests `asked`.

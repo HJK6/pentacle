@@ -353,9 +353,9 @@ def _new_agent(scan, task):
     change = thread_replace.pending(conn, thread)
     if change and change["state"] != "recovery":
         return ["A new agent is on its way."]
-    stop = lead and agent_stop.current(conn, lead["stream_id"])
-    if stop and stop["stop_cause"] == agent_stop.REFUSAL:
+    if thread_leads.blocked(conn, thread):
         return ["Nobody gets its work before you have judged what was refused:", "agent-orch agent-stop list"]
+    stop = lead and agent_stop.current(conn, lead["stream_id"])
     target = {} if not stop else dict(model=stop["requested_model"], effort=stop["requested_effort"])
     lines = []
     if lead and (account := scan.account(lead)):

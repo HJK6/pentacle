@@ -65,7 +65,7 @@ def exact_ping(h, row):
     source = meta["items"][-1]["source"] if meta["items"] else list(meta["remaining"].values())[-1]
     source, key = {field: source[field] for field in SOURCE}, "status-" + row["notice_id"].split(":")[1][:16]
     assert row["body"] == ensure_notice_marker(
-        row["notice_id"], f"{LEAD}\n\nTo save, use exactly this form:\n{form(h.thread, source, key)}\n\n{PRIVATE}")
+        row["notice_id"], f"{LEAD}\n\nIf a newer message waits, answer it first. To save, use exactly this form:\n{form(h.thread, source, key)}\n\n{PRIVATE}")
 
 
 async def test_cutover_and_restart_use_one_unresolved_change(tmp_path):

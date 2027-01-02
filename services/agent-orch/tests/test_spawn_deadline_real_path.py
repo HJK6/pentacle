@@ -100,7 +100,7 @@ async def _handler(stub: Stub, ws) -> None:
                 if outcome == "silent":
                     await asyncio.Event().wait()
                 if outcome == "error":
-                    await _send_proof(stub, ws, {"type": "await_spawn.error", "ok": False,
+                    await _send_proof(stub, ws, {"type": "await_spawn.error", "ok": False, "stream_id": STREAM,
                                                  "request_id": request["request_id"], "error_code": "spawn_failed",
                                                  "error": "fixture failure",
                                                  "session": _closed({"stream_id": STREAM})})

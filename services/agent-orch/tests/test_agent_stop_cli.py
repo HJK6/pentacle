@@ -1,4 +1,4 @@
-"""The front desk's two commands for stopped agents."""
+"""The commands for stopped agents."""
 import pytest
 
 from agent_orch import cli
@@ -29,10 +29,23 @@ def test_list_and_lift_name_what_the_desk_decided(sent, capsys):
         "type": "agent.stop.lift", "stream_id": "fixture:agent", "cause": "refusal", "reason": "Read and clean", **desk}]
 
 
+def test_report_and_rule_send_what_was_said_and_nothing_else(sent, capsys):
+    rule = ("rule", "--incident", "agent-stop-1", "--evidence", "review-1")
+    assert run("report", "fixture:agent", "--reason", "Its chat at noon") == 0
+    assert run(*rule, "--result", "clean") == 0
+    assert run(*rule, "--result", "refused", "--same-work", "no", "--operator", "message-1") == 0
+    ruled = {"type": "agent.stop.rule", "incident": "agent-stop-1", "evidence": "review-1", "from_stream_id": "fixture:desk"}
+    assert sent == [
+        {"type": "agent.stop.report", "stream_id": "fixture:agent", "reason": "Its chat at noon", "from_stream_id": "fixture:desk"},
+        {**ruled, "result": "clean"}, {**ruled, "result": "refused", "same_work": "no", "operator": "message-1"}]
+
+
 @pytest.mark.parametrize("args", [
+    ("report", "fixture:agent"), ("rule", "--incident", "agent-stop-1", "--result", "clean"),
+    ("rule", "--incident", "agent-stop-1", "--result", "perhaps", "--evidence", "review-1"),
     ("lift", "fixture:agent", "--reason", "why"), ("lift", "fixture:agent", "--cause", "model"),
     ("lift", "fixture:agent", "--cause", "other", "--reason", "why")])
-def test_a_lift_needs_a_known_cause_and_a_reason(sent, args):
+def test_each_command_needs_its_known_words(sent, args):
     with pytest.raises(SystemExit):
         run(*args)
     assert sent == []

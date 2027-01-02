@@ -9,6 +9,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import agent_refusals
 import launch
 import pytest
 import spawnctl as spawnctl_mod
@@ -613,6 +614,44 @@ def test_concurrent_resume_admits_only_one_native_launch(tmp_path: Path) -> None
     assert sum(isinstance(result, dict) and result.get("ok") for result in results) == 1
     errors = [result for result in results if isinstance(result, VerbError)]
     assert len(errors) == 1 and errors[0].code == "resume_session_already_live"
+
+
+@pytest.mark.parametrize("known", ["native_session_id", "generation", None])
+def test_a_refusal_reported_after_the_check_stops_the_resume_at_its_claim(tmp_path: Path, monkeypatch, known) -> None:
+    async def _go() -> tuple[str | None, int]:
+        machine = _machine(tmp_path)
+        _write_transcript(machine)
+        store = Store(":memory:")
+        store.start()
+        try:
+            tmux = ResumeTmux()
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
+            ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
+            commands = _install_successful_spawn(ctl, sessions, tmux)
+            row = await sessions.open("localhost", "earlier", provider="claude", claude_session_id=RESUME_ID)
+            run = {"native_session_id": RESUME_ID, "generation": row["session_generation"]}
+            await store.mark_closed("localhost", "earlier", closed_at="2099-01-01T00:00:00Z", pane_status="pane_dead",
+                                    expected_generation=run["generation"])
+            resolve = ctl._resolve_resume_target
+
+            async def then_refused(*args):
+                target = await resolve(*args)
+                if known:
+                    await store.submit(lambda conn: (agent_refusals.insert(
+                        conn, incident="incident-1", stream_id="localhost:earlier", refused_at="2099-01-01T00:00:00Z",
+                        **{known: run[known]}), conn.commit()))
+                return target
+            monkeypatch.setattr(ctl, "_resolve_resume_target", then_refused)
+            try:
+                await ctl._spawn_guarded({"provider": "claude", "model": "claude-fable-5-1", "effort": "high", "request_id": "resume-a",
+                                          "resume_session_id": RESUME_ID, "objective": "Restore the transcript"}, "localhost")
+            except VerbError as exc:
+                return exc.code, len(commands)
+            return None, len(commands)
+        finally:
+            store.stop()
+
+    assert asyncio.run(_go()) == (("agent_refused_no_resume", 0) if known else (None, 1))
 
 
 def test_cross_controller_loser_cannot_overwrite_winner_token(tmp_path: Path) -> None:

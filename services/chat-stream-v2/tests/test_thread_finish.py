@@ -441,8 +441,11 @@ def test_a_held_message_keeps_its_hold(tmp_path, monkeypatch):
         assert result["state"] == "finished"
         left = await items(h)
         assert set(left) == {"request"} and left["request"]["label"].startswith("Decide on the message held after a refusal")
-        _, lift = commands((await shown(h, seat(h, SEAT_A)))["request"]["command"])
-        assert (lift.agent_stop_command, lift.cause) == ("lift", "refusal")
+        offered = (await shown(h, seat(h, SEAT_A)))["request"]["command"]
+        assert "--result clean|refused" in offered
+        for result in ("clean", "refused"):
+            _, rule = commands(offered.replace("clean|refused", result))
+            assert (rule.agent_stop_command, rule.result) == ("rule", result)
         for _ in range(2):
             await return_due(h.composite)
             await h.composite.owed.tick()

@@ -2673,7 +2673,8 @@ async def _await_starting_spawn_within(
         if response.get("type") == "await_spawn.ok" and response.get("state") == "ready":
             return {**accepted, "stream_id": stream_id, "state": "ready",
                     "session": session or accepted.get("session")}
-        if response.get("type") == "await_spawn.error":
+        # A recorded outcome names its seat. Any other error is about the read, not about the start.
+        if response.get("type") == "await_spawn.error" and response.get("stream_id") == stream_id:
             return {"type": "spawn.error", "ok": False, "request_id": accepted.get("request_id"),
                     "stream_id": stream_id, "error_code": response.get("error_code") or "spawn_failed",
                     "error": response.get("error") or "spawn failed after admission", "session": session}
@@ -2714,6 +2715,9 @@ async def _await_starting_spawn_within(
             return failure
         if trust_only:
             return None
+        # The seat may have settled before this subscription, and then no update names it again.
+        if (result := settle(recovered(outcome))) is not None:
+            return result
         session = outcome.get("session") if isinstance(outcome.get("session"), dict) else fallback_session
         outcome_receipt = outcome.get("initial_prompt_delivery")
         if not isinstance(outcome_receipt, dict):

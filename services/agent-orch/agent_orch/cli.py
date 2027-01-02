@@ -3918,7 +3918,7 @@ def _asset_comment_public_view(comment: object) -> dict[str, object]:
             "resolved": False,
             "resolution_note": None,
         }
-    return {
+    view = {
         "comment_id": comment.get("comment_id") or "",
         "section_id": comment.get("section_id") or "",
         "block_id": comment.get("block_id") or "",
@@ -3930,6 +3930,11 @@ def _asset_comment_public_view(comment: object) -> dict[str, object]:
         "resolved": bool(comment.get("resolved")),
         "resolution_note": comment.get("resolution_note"),
     }
+    if "anchor" in comment:
+        # A design review comment: section_id is the screen, block_id the pin, excerpt the
+        # screen title and anchor its x and y on the recorded picture (null for whole design).
+        view["anchor"] = comment["anchor"]
+    return view
 
 
 def _asset_session_payload_from_args(

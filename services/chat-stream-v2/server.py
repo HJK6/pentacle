@@ -20,7 +20,6 @@ from `serve_forever()` so the ordering is enforceable, not aspirational.
 from __future__ import annotations
 
 from session_names import is_direct_stream
-from work_lanes_projection import frame_for_reader
 import store_host_transfer as host_transfer
 import qa_dispatch
 import desk_stamp
@@ -592,7 +591,7 @@ _MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({
     "busy_reasons", "background_busy", "background_label",
     "requested_model", "requested_effort", "effective_model", "effective_effort",
     "routing_integrity", "routing_integrity_reason",
-    "routing_integrity_event_id", "routing_integrity_updated_at",
+    "routing_integrity_event_id", "routing_integrity_updated_at", "atrium",
 })
 # A mobile client gets the complete list again for every change. A list in which
 # only these fields moved waits, and the newest list goes out when the wait ends.
@@ -3415,7 +3414,8 @@ class Server:
                 if self._rejected_rpc(websocket, verb):
                     return [self._auth_error_frame(verb, request_id, "authentication_required")]
                 if verb in {"send", "thread_ledger.thread.append.v2", "thread_ledger.thread.post",
-                            "thread_ledger.thread.show", "thread_ledger.timeline", "thread_ledger.assistant.home.history"}:
+                            "thread_ledger.thread.show", "thread_ledger.thread.status", "thread_ledger.thread.list",
+                            "thread_ledger.timeline", "thread_ledger.assistant.home.history", "asset.list"}:
                     timing = request_timing.get()
                     if timing is not None:
                         timing.foreground_reads = self._registered_operator_trust(websocket, auth) is not None
@@ -4304,10 +4304,6 @@ class Server:
     def _lane_updates_enabled(self, msg):
         return self.work_lanes is not None and msg.get("_client_websocket") in self.work_lanes.update_clients
 
-    async def _lanes_for_message(self, msg: dict[str, Any]) -> dict[str, Any]:
-        frame = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
-        return frame_for_reader(frame, operator=self._operator_authenticated(msg.get("_client_websocket")))
-
     def _work_lanes_capable_for_message(self, msg: dict[str, Any]) -> bool:
         """Lane data only for non-scoped, non-Dot clients that negotiated work_lanes_v1."""
         if self.work_lanes is None:
@@ -4379,7 +4375,7 @@ class Server:
             "turn_state_since", "turn_state_sources", "host_status",
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
-            "summary_source_event",
+            "summary_source_event", "atrium",
         )
         if mobile:
             fields = tuple(field for field in fields if field not in _MOBILE_SUMMARY_OMITTED_FIELDS)
@@ -4529,10 +4525,8 @@ class Server:
                 project_visibility=True,
             ):
                 return None
-        if frame_type == "work_lanes.inventory":
-            if not self._client_work_lanes_v1.get(websocket, False):
-                return None
-            return frame_for_reader(payload, operator=self._operator_authenticated(websocket))
+        if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
+            return None
         if frame_type == "working.state" and self._uses_mobile_summary(websocket):
             return self._mobile_working_state(websocket, payload)
         return dict(payload)
@@ -5068,7 +5062,7 @@ class Server:
         if self._work_lanes_capable_for_message(msg):
             # The hello bootstrap carries the same projection as the push frame;
             # on a busy advisory reader the next frame is sent even if unchanged.
-            try: snapshot["work_lanes"] = await self._lanes_for_message(msg)
+            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_frame_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
@@ -5138,7 +5132,7 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            try: reply["work_lanes"] = await self._lanes_for_message(msg)
+            try: reply["work_lanes"] = await self.work_lanes.current(read=True, with_updates=self._lane_updates_enabled(msg))
             except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
@@ -6567,6 +6561,9 @@ class Server:
 
     async def _recover_assistant_home_question(self, stream_id: str, input_id: str, question_id: str) -> bool:
         return self.notify is not None and await self.notify.recover_home_question(stream_id, input_id, question_id)
+
+    async def _assistant_question_comments(self, question_id: str) -> str:
+        return await self.notify.design_comments_line(question_id) if self.notify is not None else ""
 
     async def _assistant_question_answer(
         self, question_id: str, body: str, source_msg: dict[str, Any],

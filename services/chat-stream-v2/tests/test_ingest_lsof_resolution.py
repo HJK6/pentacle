@@ -6,6 +6,8 @@ import tmux_transport
 
 import asyncio
 import logging
+import re
+from pathlib import Path
 
 import ingest as ingest_module
 import spawnctl as spawnctl_module
@@ -44,7 +46,7 @@ def test_open_transcripts_resolves_lsof_outside_restricted_path(tmp_path, monkey
     monkeypatch.setattr(tmux_transport.asyncio, "create_subprocess_exec", create_process)
 
     assert asyncio.run(ingest_module._open_transcripts(["42"])) == [str(transcript)]
-    assert calls == [("/usr/sbin/lsof", "-p", "42", "-Fn")]
+    assert calls == [("/usr/sbin/lsof", "-nP", "-p", "42", "-Fn")]
 
 
 def test_exec_logs_missing_executable_distinctly(monkeypatch, caplog) -> None:
@@ -58,3 +60,11 @@ def test_exec_logs_missing_executable_distinctly(monkeypatch, caplog) -> None:
 
     assert result == (127, "executable not found: missing-program")
     assert "subprocess executable not found: missing-program" in caplog.messages
+
+
+def test_no_service_call_of_lsof_looks_up_names() -> None:
+    """A slow name service made lsof pass its time limit, so a new Codex assistant never got ready."""
+    root = Path(ingest_module.__file__).parent
+    for name in ("ingest.py", "spawnctl.py"):
+        calls = re.findall(r'"lsof", "-[^)]*', (root / name).read_text(encoding="utf-8"))
+        assert len(calls) == 2 and all(call.startswith('"lsof", "-nP"') for call in calls), calls

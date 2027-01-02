@@ -117,6 +117,24 @@ def lead_thread_of(conn, stream_id):
     return found
 
 
+def last_led(conn, stream_id, generation=None):
+    """The thread that this agent, or only this run of it, was given last, also when it leads nothing any more."""
+    row = conn.execute("""SELECT e.thread_id FROM v2_thread_lead_events l JOIN v2_thread_events e USING(sequence)
+        WHERE e.operation='lead_set' AND l.lead_stream_id=:stream AND (:run IS NULL OR l.lead_generation=:run)
+        ORDER BY e.sequence DESC LIMIT 1""", dict(stream=stream_id, run=generation)).fetchone()
+    return row and row[0]
+
+
+def taking_over(conn, stream_id, generation=None):
+    """The thread whose change of agent started this one. It reads the thread before it leads it, or never does."""
+    row = conn.execute("""SELECT thread_id FROM v2_thread_replacements WHERE state<>'complete' AND (
+        (successor_stream=:stream AND (:run IS NULL OR successor_generation=:run))
+        OR spawn_key IN (SELECT idempotency_key FROM v2_handoff_successors WHERE host || ':' || session_name=:stream
+                         AND (:run IS NULL OR successor_generation=:run)))
+        ORDER BY rowid DESC LIMIT 1""", dict(stream=stream_id, run=generation)).fetchone()
+    return row and row[0]
+
+
 def _seat_open(seat, generation):
     return (seat is not None and seat["status"] == "open" and seat["closed_at"] is None
             and generation is not None and seat["session_generation"] == generation)
@@ -168,6 +186,27 @@ def require_may_take_thread(conn, stream_id, generation):
     if not may_take_thread(conn, stream_id, generation):
         raise ThreadLeadError("thread_lead_being_replaced", "This agent is being replaced or closed. "
                               "Choose the agent that takes over, or another one.")
+
+
+def blocked(conn, thread_id):
+    """Whether a refusal on this thread, or of the agent that leads it or led it last, still waits to be cleared."""
+    try:
+        if agent_stop.unruled(conn, thread_id):
+            return True
+    except agent_stop.ThreadNotRead:
+        agent_stop.log.warning("Cannot verify refusal status for thread %s", thread_id, exc_info=True)
+        return True
+    lead = retained_lead(conn, thread_id) or last_lead(conn, thread_id)
+    stop = lead and agent_stop.current(conn, lead["stream_id"])
+    return bool(stop and stop["stop_cause"] == agent_stop.REFUSAL
+                and not agent_stop.refusals(conn)[stop["episode_id"]]["cleared_at"])
+
+
+def require_ruled(conn, *thread_ids):
+    for thread_id in filter(None, thread_ids):
+        if blocked(conn, thread_id):
+            raise ThreadLeadError(agent_stop.UNRULED, "An agent in this thread was stopped because its AI provider "
+                                  "refused the work. Your assistant has to clear it first, see agent-orch agent-stop list.")
 
 
 def qualifies(conn, thread_id):
@@ -235,6 +274,7 @@ def _write(conn, thread_id, operation, stream_id, generation, previous, actor, a
 def write_lead_set(conn, thread_id, stream_id, generation, previous, actor, actor_generation, *, handoff=False):
     from store_work_lanes import sync_accountable_staffing_conn, validate_accountable_staffing_conn
 
+    require_ruled(conn, thread_id)
     require_may_take_thread(conn, stream_id, generation)
     validate_accountable_staffing_conn(conn, thread_id, stream_id, generation)
     sequence = _write(conn, thread_id, "lead_set", stream_id, generation, previous, actor, actor_generation)

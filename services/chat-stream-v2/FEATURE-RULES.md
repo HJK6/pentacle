@@ -10,6 +10,8 @@ and each failure prints `file:line · name · FEATURE-RULES.md#section`.
 Features read on the feature reader, `Store.read_feature`. Callers wait for it; it never
 answers busy and never falls back to the writer, so each read has one path. A read that has
 shown over 250 ms in `store_call_slow` lines passes `slow=True` and runs on the slow reader, never on the history reader that opens chats.
+Both kinds run on the operator reader while a registered operator's own request waits for them, so
+background jobs and agents cannot hold up an opening thread, its status, a thread list or a file list.
 A feature read has a 5 s deadline from submit, which a caller may only shorten; on
 `FeatureReadTimeout` the caller does exactly what it does on a reader error, except for
 the single reply filing deferral under [Periodic writes](#periodic-writes).
@@ -156,10 +158,12 @@ adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
 
 The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts, the silence notice and the fleet checks' state, evidence and notices. Fleet checks hold no writer caller of their own; the guidance check's write runs in that same transaction.
 
-The Codex guard owns `codex_guard:CodexGuard.write` for its transcript positions and stops. Its
-reads stay on the writer through that caller, because each follows what the guard wrote before;
-`agent.stop.list` uses the feature reader. Ingest only signals it, in memory. Of all core paths only
-the report of a Codex agent waits for a reading.
+The Codex guard owns `codex_guard:CodexGuard.write` for its transcript positions, stops and the refusals
+and rulings in `v2_agent_refusals`. That table is the authority and no derived state: nothing rebuilds
+it, and `v2_routing_integrity_audit` is only its history. Its reads stay on the writer through that
+caller, because each follows what the guard wrote before; `agent.stop.list` uses the feature reader.
+Ingest only signals it, in memory. Of all core paths only the report of a Codex agent waits for a
+reading.
 
 The question guard owns `question_guard:QuestionGuard.write` for its bindings, decisions and handoff
 transfers in `kv`; a schedule's binding commits inside `WindowSchedule.schedule_insert`'s transaction.

@@ -353,15 +353,72 @@ was back.
 
 A stopped agent gets no input, starts no successor and has no report accepted. It can still be
 interrupted and closed. The front desk and the agent's lead get one message per cause. Notices
-wait until the agent takes input again, and none of these refusals counts as an attempt. Only the
-front desk can lift a stop, with `agent-orch agent-stop lift`. The ordered model stays, so
-another wrong turn stops the agent again.
+wait until the agent takes input again, and none of these refusals counts as an attempt. After a
+changed model the front desk can lift the stop with `agent-orch agent-stop lift --cause model`. The
+ordered model stays, so another wrong turn stops the agent again.
+
+### After a refusal
+
+A refusal is not lifted. The front desk rules on it, and the refused agent is never resumed, whatever
+the ruling is.
+
+1. A refusal in plain words leaves no sign in the records. The front desk or the agent's lead reports it
+   with `agent-orch agent-stop report AGENT --reason TEXT`. The reason names the place and the time and
+   never repeats the answer. It stands in the audit row only. Each run of an agent has one incident and
+   one message, however often it is reported. An agent that is closed already has nothing left to stop.
+   Its report holds the thread that it led last.
+2. The thread gets no other agent: lead changes, replacements, handoffs and merges of it are refused with
+   `thread_refusal_unruled`, also after the agent was closed and after a restart. Finishing and parking
+   go on, and then the open messages pass to the front desk.
+3. The front desk has the refusal reviewed by an independent agent and records the result with
+   `agent-orch agent-stop rule --incident ID --result clean|refused --evidence REF`. `clean` lets the
+   thread have a new agent. `refused` keeps the block. The same ruling twice is one. A `clean` ruling can
+   follow a `refused` one, but not the other way round. After `clean` nobody can name an earlier incident
+   of the same work any more either.
+4. After an earlier refusal on the thread, or on one that was merged into it, each ruling also needs
+   `--same-work INCIDENT` or `--same-work no`. The message and `agent-orch agent-stop list` name the
+   earlier incidents. An earlier incident that is named once stays, and a ruling with another one or with
+   `no` is refused.
+5. An upheld refusal, or the same work refused again, is a second rejection. The front desk gets one
+   message to ask the operator, and one more each time the same work is refused after that question. A
+   `clean` ruling then needs `--operator ID`. The ID is a message that the operator wrote after that
+   question and after this refusal, or the question ID of a card that they answered after both. An answer
+   that an agent passed on does not count. The rejection stays recorded when that ruling is refused.
+
+`agent-orch agent-stop list` shows the incident, its thread, whether the agent is closed, the ruling so
+far and whether the operator has to be asked.
+
+The table `v2_agent_refusals` is the authority for refusals and rulings. The audit is their history, and
+the table cannot be rebuilt from it. At its start the service records the refusals of a version without
+this table. One whose stop is no longer in force by then holds up nothing, needs no ruling and is not in
+the list, and its agent is still not resumed. The front desk gets one line with their number. A stop that
+is still in force needs a ruling and blocks its thread from then on, also when that version told the front
+desk to lift it or to replace the agent. The front desk is told once more, with the command for the ruling.
+
+Limits: an agent that was given no thread has no such block, and its work is held by the stop and the
+front desk alone. Otherwise the thread that this run was given last is blocked, also when the agent led
+it before other work or was made its lead only after the refusal, and also after the agent is closed.
+Moving single messages to another thread and undoing a merge are not blocked. A private thread is blocked
+like any other, and no new agent starts for it. When a refusal of a closed agent is reported or noticed
+while there is no front desk, the incident is stored, blocks its thread and stands in the list, but no
+message follows later. A refusal of a Claude agent whose stop could not be written is read again at the
+next start and every five seconds, and for a day also after the agent was closed, unless its name was
+opened again. A host transfer that includes the lead of a blocked thread is refused as a whole. A front desk
+with a refusal is not restored by itself after a restart of the computer. Start a new one. A store that
+is put back from an older copy forgets the refusals since then. An earlier version does not know the
+block, so rule on every open incident before going back to one. A refusal that is lifted there is settled
+here too, also one that waits for the operator.
 
 | Answer | Meaning |
 | --- | --- |
 | `agent_stopped` | The agent is stopped. Nothing was typed, or the text stands in the input line without its key. |
+| `agent_refused_no_resume` | The provider refused a turn of this agent, so it is not resumed. Give its thread a new agent after the ruling. An agent whose refusal an earlier version lifted can be resumed. |
+| `agent_stop_rule_required` | A refusal is not lifted. The answer names the command for the ruling. |
+| `agent_stop_same_work_required` | The thread had an earlier refusal. Add `--same-work`. |
+| `agent_stop_operator_required`, `agent_stop_operator_invalid` | After a second rejection `clean` needs a message that the operator wrote after the question and after this refusal, or a card that they answered after both. |
+| `agent_stop_thread_not_read` | The service cannot read now to which thread a refusal belongs, so it can be any thread and none gets another agent. Nothing was changed. Try again. |
 | `report_try_again` | The service could not read within ten seconds what the agent wrote before its report. The reason is `transcript_not_read`, `transcript_partial`, `model_not_seen`, `host_not_watched`, `agent_restarted` or `agent_not_open`. `model_not_seen` means that this run of the agent has not named a model and an effort in its transcript yet, also after a resume. Nothing is stored. `agent-orch report` files it twice more by itself, after 5 and 15 seconds, and then asks for the same command again in one minute. |
-| `report_not_accepted` | The agent is stopped, or its transcript was cut or replaced (`transcript_changed`). Then the agent has to be replaced. Nothing is stored. After the front desk has lifted the stop, the agent files the report again. |
+| `report_not_accepted` | The agent is stopped, or its transcript was cut or replaced (`transcript_changed`). Then the agent has to be replaced. Nothing is stored. After the front desk has lifted a model stop, the agent files the report again. |
 
 A satellite sends its readings only with a host secret (`source_host_proof`). A host without one is
 not watched. A transcript that nobody has read before is judged by its latest record. A resumed or

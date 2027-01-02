@@ -3621,11 +3621,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # Lane reads can outlast launch admission. A stalled preflight must
         # also leave greeting reads alone. Like other readers, start on demand.
         self._admission = _StoreReader("admission", window_origin)
-        self._feature_readers = (self._feature, self._slow, self._filing, self._admission)
+        # Feature reads of an operator's own request. Background jobs and agents never run here.
+        self._operator = _StoreReader("operator", window_origin)
+        self._feature_readers = (self._feature, self._slow, self._filing, self._admission, self._operator)
         self._readers = (self._advisory, self._history, *self._feature_readers)
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
         self.feature_read_diag, self.slow_read_diag = self._feature.diag, self._slow.diag
-        self.filing_read_diag = self._filing.diag
+        self.filing_read_diag, self.operator_read_diag = self._filing.diag, self._operator.diag
         self._history_binding = None
         self._proof_reader_failed = False  # logged once
         self._start_error: BaseException | None = None
@@ -4338,7 +4340,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # The writer publishes its database URI and initializes WAL and schema first.
         self._ready.wait()
         conn = None
-        history = reader in (self._history, self._slow, self._filing)
+        history = reader in (self._history, self._slow, self._filing, self._operator)
         try:
             while True:
                 with self._read_ready:
@@ -4447,7 +4449,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the slow reader, when an archive is bound, so it cannot hold up
-        other feature reads or an opening chat. A file-backed Store never runs it on the writer; an
+        other feature reads or an opening chat. Either kind runs on the operator reader
+        when an operator's own request waits for it. A file-backed Store never runs it on the writer; an
         in-memory Store runs it on its one connection. A host-transfer actor
         scope is checked at the start of the read.
 
@@ -4473,6 +4476,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
                              f"got {deadline_s!r}")
         submitted = time.monotonic()
+        timing = request_timing.get()
+        if reader in (self._feature, self._slow) and timing is not None and not timing.closed and timing.foreground_reads:
+            reader = self._operator
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
@@ -4563,11 +4569,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             timing = request_timing.get()
             waits = timing.reader_waits if timing is not None and not timing.closed else None
             marks = [] if waits is not None else None
-            aggregate = timing if reader in (self._history, self._slow) else None
+            aggregate = timing if reader in (self._history, self._slow, self._operator) else None
             queued = time.monotonic()
             item = (fn, fut, loop, queued, name, quiet, caller, deadline, aggregate, marks)
             # A proof admitted only on an idle reader already owns the next turn.
-            if only_idle or (reader in (self._history, self._feature, self._slow)
+            if only_idle or (reader is self._history
                              and timing is not None and not timing.closed and timing.foreground_reads):
                 reader.queue.insert(reader.foreground, item)
                 reader.foreground += 1

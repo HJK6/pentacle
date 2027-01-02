@@ -3765,6 +3765,35 @@
     "not_applicable": null
   },
   {
+    "command": "agent-stop report",
+    "argv": [
+      "agent-stop",
+      "report",
+      "fixture:child",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.agent_stop_cli.run",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "agent-stop rule",
+    "argv": [
+      "agent-stop",
+      "rule",
+      "--incident",
+      "fixture-incident",
+      "--result",
+      "clean",
+      "--evidence",
+      "fixture"
+    ],
+    "handler": "agent_orch.agent_stop_cli.run",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
     "command": "assistant model",
     "argv": [
       "assistant",

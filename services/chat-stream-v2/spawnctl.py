@@ -1406,6 +1406,7 @@ class SpawnCtl:
                 "resume resolves its lifecycle row; session_name cannot be supplied",
             )
 
+        await self.store.agents.check_resume(self.store, session_id)
         if provider == "codex":
             return await self._codex_resume_target(msg, host, tmux, session_id)
         if provider == "cursor":
@@ -1428,6 +1429,8 @@ class SpawnCtl:
             raise VerbError(
                 "resume_foreign_target", "retained row is not a Claude lifecycle",
             )
+        if prior is not None:
+            await self.store.agents.check_resume(self.store, session_id, prior["stream_id"], prior["session_generation"])
         prior_open = prior is not None and str(prior.get("status") or "") == "open"
 
         machine = self._launch_machine(host, "claude")
@@ -1693,6 +1696,16 @@ class SpawnCtl:
                 raise VerbError("stream_id_unavailable",
                                 f"{host}:{name} was used by a seat without connectors meanwhile; "
                                 "nothing was started, try again")
+            return check(conn, now) if check is not None else None
+        return checked
+
+    def _not_refused(self, check: Any, resumed: Any, source: str | None) -> Any:
+        """The same step: the provider may have refused this run, or the work of its thread, since the decision."""
+        def checked(conn: sqlite3.Connection, now: float) -> Any:
+            if resumed:
+                self.store.agents.require_resumable(conn, *resumed)
+            if source and self.thread_gate is not None:
+                self.thread_gate.require_ruled(conn, source)
             return check(conn, now) if check is not None else None
         return checked
 
@@ -3159,6 +3172,10 @@ class SpawnCtl:
         if raw_resume_session_id is None and given_name and not connectors_off:
             commissioner_options["commissioner_check"] = self._name_still_ordinary(
                 commissioner_options.get("commissioner_check"), host, name)
+        if resume_session_id is not None or handoff_source:
+            resumed = resume_session_id and (resume_session_id, f"{host}:{name}", resume_generation)
+            commissioner_options["commissioner_check"] = self._not_refused(
+                commissioner_options.get("commissioner_check"), resumed, handoff_source)
         # A claim interrupted after its commit and before it returns may hold
         # this fresh nonce's row. The settle matches that nonce, so a refused or
         # replayed claim, which wrote no row with it, is never touched.
@@ -6372,7 +6389,7 @@ class SpawnCtl:
                 continue
             pids.append(pid)
             pending.extend(children.get(pid, []))
-        result = await run_bounded("lsof", "-p", ",".join(pids), "-Fn")
+        result = await run_bounded("lsof", "-nP", "-p", ",".join(pids), "-Fn")
         if result is None or (inconclusive_raises and not _enumeration_ran("lsof", result[0], result[2])):
             return not_enumerated("lsof")
         _lsof_rc, lsof_out, _err = result
@@ -6400,7 +6417,7 @@ class SpawnCtl:
         raises TranscriptInconclusive instead."""
         if not pids:
             return []
-        argv = ("lsof", "-p", ",".join(pids), "-Fn")
+        argv = ("lsof", "-nP", "-p", ",".join(pids), "-Fn")
         if not strict:
             _rc, out = await tmux_transport._exec(*argv)
         else:

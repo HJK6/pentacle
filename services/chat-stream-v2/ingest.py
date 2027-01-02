@@ -2134,7 +2134,7 @@ async def _open_transcripts(pids: list[str]) -> list[str]:
     """Legacy path probe retained for callers outside first-bind admission."""
     if not pids:
         return []
-    _rc, out = await _exec("lsof", "-p", ",".join(pids), "-Fn")
+    _rc, out = await _exec("lsof", "-nP", "-p", ",".join(pids), "-Fn")
     return sorted({line[1:] for line in out.splitlines()
                    if line.startswith("n") and line.endswith(".jsonl")
                    and any(fragment in line for fragment in TRANSCRIPT_DIRS)})
@@ -2149,7 +2149,7 @@ async def _open_writable_transcripts(root_pid: str, account: dict | None = None)
     if not pids:
         return []
     allowed_pids = set(pids)
-    rc, out = await _exec("lsof", "-p", ",".join(pids), "-FpfatDin")
+    rc, out = await _exec("lsof", "-nP", "-p", ",".join(pids), "-FpfatDin")
     if rc != 0:
         return []  # a partial listing cannot establish uniqueness
     pid = descriptor = access = kind = device = inode = ""

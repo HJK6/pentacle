@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -512,6 +513,31 @@ def test_asset_cli_sends_the_revision_only_when_named(monkeypatch, tmp_path, cap
     assert "expected_revision" not in calls[0] and calls[1]["expected_revision"] == 3
     assert all(calls[1][key] == value for key, value in extra.items())
     capsys.readouterr()
+
+
+def test_asset_cli_prints_a_design_review_comment_with_its_screen_pin_and_place(monkeypatch, tmp_path, capsys):
+    fixture = json.loads((Path(__file__).resolve().parents[2] / "chat-stream-v2" / "tests" / "fixtures"
+                          / "design_comments_v1.json").read_text())
+    reply = next(step["reply"] for step in fixture["steps"] if step["name"] == "list-as-asker")
+    calls = []
+
+    async def fake_comments(config, payload, timeout):
+        calls.append(payload)
+        return reply
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hostb", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "fixture:v2-test")
+    monkeypatch.setattr(cli, "asset_comments_list_once", fake_comments)
+
+    assert cli.asset(_args(tmp_path, asset_command="comments", asset_id_arg=fixture["asset_id"])) == 0
+    assert calls[0]["asset_id"] == fixture["asset_id"]
+    printed = json.loads(capsys.readouterr().out)
+    assert [(c["excerpt"], c["block_id"], c["anchor"], c["body"]) for c in printed] == [
+        (c["excerpt"], c["block_id"], c["anchor"], c["body"]) for c in reply["comments"]]
+    first = printed[0]
+    assert (first["section_id"], first["block_id"], first["anchor"]) == (
+        "overview", "pin-1", {"v": 1, "view_id": "overview", "x": 0.62, "y": 0.18})
+    assert printed[-1]["block_id"] == "whole" and printed[-1]["anchor"] is None
 
 
 def test_asset_cli_resolves_comment(monkeypatch, tmp_path, capsys):
