@@ -1090,8 +1090,8 @@ that would lose its lead blocks cleanup.
   Later posts stay there if the merge is undone.
 - For public V2 threads, the operator or the current desk can decide
   Merge or Undo. While `thread.review.rolling` is `on`, only the operator
-  decides a Merge, or the desk with an approved ruling. Leads refer the
-  decision to the desk. Run
+  decides a Merge, or the desk with an approved ruling. The desk offers it
+  as a review of kind `merge`. Leads refer the decision to the desk. Run
   `agent-orch thread-ledger thread undo-preview SOURCE SURVIVOR --json`
   to read both revisions and the complete `work_tags` array. The default
   keeps each pending request, question and report revision on its side
@@ -2725,7 +2725,9 @@ agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
 ```
 
 This form records only the requirement. It cannot supply places or release a
-hold. A standing ruling alone cannot override the requirement. To record the
+hold. While the operator has no card to answer, for example after the assistant
+got a new agent, `thread due` lists the thread with the reason `show_first`.
+Offer the preview again. A standing ruling alone cannot override the requirement. To record the
 desk's assessment, use the normal placement command with every current
 `--place` and one `--review-json` object. Each object has a nonempty reason.
 Do not combine `--review-json` with `--keep-open`, `--keep-open-until`, or `--clear-keep-open`.
@@ -2757,9 +2759,11 @@ items stay out. A `hold` has `revision` and nullable `until`. It leaves real
 questions visible.
 
 A ready `proposal` contains `kind`, `revision`, `reason`, `dismissed` and
-the scoped single-choice `question`. Render that same question in both
-views. It creates no separate notification. Show `due_at` for defer, or the
-destination, affected link count and released lead in `preview` for merge.
+the scoped single-choice `question`. Web shows that same question in the list
+and in the chat. The phone app shows no suggestions, so ask an operator who uses
+only the phone in the chat. A suggestion creates no separate notification. Show
+`due_at` for defer, or the destination and affected link count in `preview` for
+merge.
 Send a single explicit response using `thread_ledger.thread.review.answer`
 with `thread_id`, `revision`, stable `request_id`, `question_id`,
 `notification_id`, optional `selections` and optional `text`. Any words

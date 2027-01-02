@@ -350,16 +350,22 @@ def obligations(conn, ledger, identity, actor, *, marks=()):
 
 
 def due(conn, ledger, actor, now):
+    import thread_rolling
+
     items, missed, unknown = [], [], []
     for row in conn.execute("""SELECT * FROM v2_thread_review_jobs
-            WHERE reason IS NOT NULL OR deadline<=? ORDER BY thread_id""", (tags.timestamp(now),)):
+            WHERE reason IS NOT NULL OR deadline<=? OR show_first IS NOT NULL ORDER BY thread_id""", (tags.timestamp(now),)):
         identity = row["thread_id"]
         current = visible(conn, ledger, identity, placement=True)
         if not current:
             continue
         record = review._record(conn, identity)
         deadline = row["deadline"] and tags.instant(row["deadline"]) <= now
-        item = dict(thread_id=identity, title=current["title"], reason="next_check" if deadline else row["reason"],
+        if not deadline and not row["reason"] and (
+                review._kept_open(record, now) or thread_rolling._current(conn, ledger, identity, row)):
+            continue  # The operator has the card, or asked to keep the thread open.
+        item = dict(thread_id=identity, title=current["title"],
+                    reason="next_check" if deadline else row["reason"] or "show_first",
                     operator_last_at=None, next_check=record and record["next_check"])
         try:
             item["obligations"] = obligations(conn, ledger, identity, actor)
