@@ -140,10 +140,15 @@ async def test_stale_completion_can_be_corrected_through_cli(tmp_path):
         refused = await save(conflict=True)
         assert (await status_cli(h, "status"))["events"] == []
         assert refused["latest_source"] == latest
+        # The lead reads what to do. Without these words one repeated the same save four times while the message waited.
+        assert refused["error"].startswith("A newer message waits in this thread, answer it first. Nothing was saved.")
         changes[1].update(source=refused["latest_source"], outcome="Sage, white door and trim")
         assert (await save())["changed"] == 2
         assert (await save())["first_sequence"] == 1
         assert len((await status_cli(h, "status"))["events"]) == 2
+        # Without done the older message is still a good source.
+        early = [dict(kind="progress", outcome="Suggested sage", source=question)]
+        assert (await status_cli(h, "update", "--key", "early", changes=early))["changed"] == 1
 
 
 @pytest.mark.asyncio

@@ -2399,7 +2399,8 @@ with a different writer, generation or array fails. With `done: true` the lead s
 that the discussion is over, which gives the desk its task for this thread. The
 `source` of that outcome must be the operator's newest message or card answer in
 the thread. With an older one the save is refused with `thread_revision_conflict`,
-and the error names the newest one as `latest_source`. The
+and the error names the newest one as `latest_source`. Answer that message
+first, or save without `done`. The
 receipt and the saved record do not show `done`. An unchanged save's
 receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
 facts have contiguous thread-local sequences and one server save time.

@@ -46,6 +46,9 @@ SOURCE_ERRORS = (RetentionError, sqlite3.Error, OSError, ValueError, KeyError, T
 class StaleCompletion(ValueError):
     """Only the public source identity is useful for a corrected save."""
 
+    WORDS = ("A newer message waits in this thread, answer it first. Nothing was saved. latest_source names that message. "
+             'After your answer, use it as the source of the outcome with "done": true. To save now, leave out "done".')
+
     def __init__(self, subject):
         super().__init__("thread_revision_conflict")
         self.latest_source = dict(zip(SOURCE_FIELDS, subject, strict=True))

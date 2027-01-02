@@ -1449,7 +1449,7 @@ class ThreadLedger:
         try:
             result = await self.request(action, msg, msg.get("_auth_context") or {})
         except thread_status.StaleCompletion as exc:
-            raise VerbError(str(exc), latest_source=exc.latest_source) from exc
+            raise VerbError(str(exc), exc.WORDS, latest_source=exc.latest_source) from exc
         except ValueError as exc:
             code = str(exc).split(":", 1)[0]
             if action == thread_rolling.ANSWER:
