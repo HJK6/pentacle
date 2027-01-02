@@ -126,6 +126,17 @@ its sections, and a screen in no section is reached only through Whole board
 (see [WEB_NEXT.md](WEB_NEXT.md)). A design review opens as a set of its screens,
 addressed `/next/design/<project>/<board>?set=<view>,<view>`.
 
+Comments on a review are pinned to points of its screens' recorded pictures, or
+made on the whole design, and live in the review's comment store, not in the
+library: the store is the record and the answer's `<n> comments` is a summary.
+Read them with `agent-orch asset comments design-review-<question_id>` from the
+asking seat or the seat that received the answer; each prints its screen, pin,
+anchor (`x`, `y` from 0 to 1 from the picture's top left) and text. They belong
+to one revision and never move to a newer one. After a rollback of the daemon an
+older recovery drill reports them as unreferenced; that finding is expected and
+they must not be cleaned up. See
+[typed question cards](typed_question_cards.md#design-review-comments).
+
 Views left out of explicit boards still appear in Design. Each legacy group
 becomes a board, and views without a group share a board named after the
 project. Derived IDs use `group-` plus the SHA-256 of the exact group name,

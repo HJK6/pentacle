@@ -361,8 +361,7 @@ async def test_snoozed_question_holds_blocked_item_until_returned_question_is_an
         })
         assert result["type"] == "prompt.snooze.ok", result
         assert await activity() == "blocked"
-        assert await s.notify.open_questions_by_spec() == {
-            FIRST: {"count": 0, "first_question_id": None, "operator": True, "shared": True}}
+        assert await s.notify.open_questions_by_spec() == {FIRST: {"count": 0, "first_question_id": None}}
         assert await notices(s) == []
 
         notification_clock[0] = returned_at + 1

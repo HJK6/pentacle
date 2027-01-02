@@ -291,3 +291,5 @@ Use `error_code` on `asset.error`. Existing transport, question authorization an
 | submit_id_conflict | Submit ID reused for another target |
 | report_unsent_pending | Older answer blocked by staged items or pending final Submit |
 | report_card_open | Cannot delete until the card closes |
+| asset_id_reserved | The id begins `design-review-`: a design review's comment store, which no publish, delete, alias, review or send to chat reaches ([typed question cards](typed_question_cards.md#design-review-comments)) |
+| anchor_not_supported | An `anchor` on a comment of an ordinary asset; only design review comments take one |

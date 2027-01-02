@@ -396,6 +396,7 @@ def _reserve_send(conn, ledger, args, actor, body, observed):
     if current is None or not leads.seat_active(conn, **current):
         registry.require_evolution(conn)
         _same_binding(observed, current)
+        leads.require_ruled(conn, thread_id)
         launch = json.loads(direct["launch_json"])
     turn = _reserve_turn(conn, thread_id, args["request_id"], body)
     conn.execute("INSERT INTO v2_thread_direct_send_keys VALUES (?,?,?)",
@@ -444,6 +445,7 @@ def _reserve_recovery(conn, ledger, args, actor, observed):
         registry.require_evolution(conn)
         _same_binding(expected, current)
         _same_binding(observed, current)
+        leads.require_ruled(conn, thread_id)
         latest = _new_attempt(conn, turn["turn_id"], launch=json.loads(direct["launch_json"]), previous=current)
         answers.reserve(conn, ledger.questions_path, current, latest, args.get("recover_answers", []))
     elif _binding(latest) != current:

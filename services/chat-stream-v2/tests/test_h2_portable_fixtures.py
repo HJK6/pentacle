@@ -146,7 +146,7 @@ def test_recorded_descriptor_preserves_real_first_bind_parser(monkeypatch, tmp_p
     observed = []
     async def execute(*args, **kwargs):
         observed.append(args)
-        assert args == ("lsof", "-p", "42420", "-FpfatDin")
+        assert args == ("lsof", "-nP", "-p", "42420", "-FpfatDin")
         return 0, lsof
     async def record(pid): return {"pid": 42420, "uid": os.getuid(), "start_id": "Mon Oct 5 12:00:00 2026", "command": "/synthetic/python fixture-provider"}
     async def tree(pid): return ["42420"]

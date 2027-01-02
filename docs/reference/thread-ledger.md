@@ -1090,8 +1090,8 @@ that would lose its lead blocks cleanup.
   Later posts stay there if the merge is undone.
 - For public V2 threads, the operator or the current desk can decide
   Merge or Undo. While `thread.review.rolling` is `on`, only the operator
-  decides a Merge, or the desk with an approved ruling. Leads refer the
-  decision to the desk. Run
+  decides a Merge, or the desk with an approved ruling. The desk offers it
+  as a review of kind `merge`. Leads refer the decision to the desk. Run
   `agent-orch thread-ledger thread undo-preview SOURCE SURVIVOR --json`
   to read both revisions and the complete `work_tags` array. The default
   keeps each pending request, question and report revision on its side
@@ -1255,7 +1255,8 @@ If the planner was stopped or closed before its Chat was registered, no repeat c
 register it, even when it got its first turn, unless you lift a stop
 after a changed model first. After a refusal the item shows
 `blocked: "planner_refused"`, otherwise `blocked: "planner_unavailable"`. Answer the
-message yourself. After a refusal, give it to no other agent.
+message yourself. After a refusal, give it to no other agent before
+[the ruling](../../services/chat-stream-v2/README.md#after-a-refusal).
 
 The new Chat starts without a home lane, and the daemon never guesses
 one. A Home Chat takes no title hint, since its title comes from the saved
@@ -1580,9 +1581,10 @@ finish it. A scheduled deferral does not free the seat.
 | `thread_lead_seat_ineligible` | The seat is the front desk, the composite chat, unknown, closed, retired, a prepared transfer target or the seat of another private direct thread. |
 | `thread_lead_handoff_in_flight` | The successor's proved predecessor is still active at its original generation. |
 | `thread_lead_being_replaced` | This agent is handing over, or it is closing or has a saved close. Choose the agent that takes over, or another one. Once a handoff has stopped for good and left the agent open, it can lead again. |
+| `thread_refusal_unruled` | An agent in this thread was stopped because its AI provider refused the work. Until the front desk has ruled on it with `agent-orch agent-stop rule`, the thread gets no other lead and is not merged. See [After a refusal](../../services/chat-stream-v2/README.md#after-a-refusal). |
 | `thread_lead_seat_busy` | This stream already holds another thread at some generation. |
 | `thread_lead_successor_conflict` | Handoff stopped because the successor holds another thread. The earlier seat keeps its lead. |
-| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park` and `finish` on that thread, because the daemon cannot identify the seat it named. No thread command or setting repairs it. Report the damaged thread. |
+| `thread_lead_record_incomplete` | A current assignment lacks its source details. Rebuild keeps the event and shows `lead record incomplete`. A damaged lead record on any thread blocks every handoff and host transfer commit, and `lead clear`, `park`, `finish` and every merge of or into that thread, because the daemon cannot identify the seat it named. No thread command or setting repairs it. Report the damaged thread. |
 | `thread_target_invalid` | Select just one timeline target and use `--full` only with `--thread`. |
 
 ### Replace a thread's agent
@@ -1672,6 +1674,7 @@ continues. `thread lead set` and a host transfer assign the lead directly.
 | `thread_replace_required` | This agent leads a thread. Use `thread replace` instead of `spawn --handoff`. |
 | `thread_ledger_unauthorized` | The caller is not the operator, the bound desk or the living lead of this thread. |
 | `thread_replacement_pending` | A replacement of this thread is already running, or this message waits for its end. |
+| `thread_refusal_unruled` | An agent in this thread was stopped because its AI provider refused the work. Replace its agent after the front desk has ruled. |
 | `thread_replacement_unchanged` | The living agent already has this selection. Its own request may keep it. |
 | `thread_replacement_unavailable` | The lead is the front desk, Home, a protected seat or an earlier run, or it asked for its own replacement and is no longer alive. The operator and the desk can still replace a dead agent. |
 | `thread_replacement_invalid` | The request is malformed, or the model of the current agent is unknown and none was given. |
@@ -2396,7 +2399,8 @@ with a different writer, generation or array fails. With `done: true` the lead s
 that the discussion is over, which gives the desk its task for this thread. The
 `source` of that outcome must be the operator's newest message or card answer in
 the thread. With an older one the save is refused with `thread_revision_conflict`,
-and the error names the newest one as `latest_source`. The
+and the error names the newest one as `latest_source`. Answer that message
+first, or save without `done`. The
 receipt and the saved record do not show `done`. An unchanged save's
 receipt has `changed: 0` and null `first_sequence` and `last_sequence`. Changed
 facts have contiguous thread-local sequences and one server save time.
@@ -2722,7 +2726,9 @@ agent-orch thread-ledger thread place THREAD_ID --expected-revision REVISION \
 ```
 
 This form records only the requirement. It cannot supply places or release a
-hold. A standing ruling alone cannot override the requirement. To record the
+hold. While the operator has no card to answer, for example after the assistant
+got a new agent, `thread due` lists the thread with the reason `show_first`.
+Offer the preview again. A standing ruling alone cannot override the requirement. To record the
 desk's assessment, use the normal placement command with every current
 `--place` and one `--review-json` object. Each object has a nonempty reason.
 Do not combine `--review-json` with `--keep-open`, `--keep-open-until`, or `--clear-keep-open`.
@@ -2754,9 +2760,11 @@ items stay out. A `hold` has `revision` and nullable `until`. It leaves real
 questions visible.
 
 A ready `proposal` contains `kind`, `revision`, `reason`, `dismissed` and
-the scoped single-choice `question`. Render that same question in both
-views. It creates no separate notification. Show `due_at` for defer, or the
-destination, affected link count and released lead in `preview` for merge.
+the scoped single-choice `question`. Web shows that same question in the list
+and in the chat. The phone app shows no suggestions, so ask an operator who uses
+only the phone in the chat. A suggestion creates no separate notification. Show
+`due_at` for defer, or the destination and affected link count in `preview` for
+merge.
 Send a single explicit response using `thread_ledger.thread.review.answer`
 with `thread_id`, `revision`, stable `request_id`, `question_id`,
 `notification_id`, optional `selections` and optional `text`. Any words

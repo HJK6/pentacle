@@ -20,6 +20,22 @@ stays authoritative; see [releasing](docs/releasing.md)):
 
 ## Unreleased
 
+### Chats and threads
+
+- If a provider refuses an agent’s work in a thread, your assistant is told once, has the work reviewed independently and rules on it. Until it clears the work, the thread gets no other agent, however one is asked for. The refused agent is never resumed. Your assistant is told to ask you only if it upholds the refusal or the same work is refused again, and once more after each further refusal of that work. You can answer on the card or in a message. [How it works](services/chat-stream-v2/README.md#after-a-refusal).
+- Your assistant or an agent’s lead can report a refusal that the service did not notice, with `agent-orch agent-stop report`. Your assistant rules on a refusal with `agent-orch agent-stop rule`. `agent-orch agent-stop lift` now only lifts a stop after a changed model.
+- After the update, an agent that is still stopped for a refusal needs a ruling too, and its thread waits for it. Your assistant is told once more, with the command.
+- When you write while an agent is saving its thread record, the agent is now told to answer you first. Before, it could repeat the save for minutes.
+
+### Design reviews
+
+- Comments on a design review are saved with their place on the screen, and the agent that asked reads them there. Everyone who is signed in can read and write them. They appear in the Web’s and the phone’s own updates.
+
+### Setup and work
+
+- On a computer with a slow name service, a new Codex agent starts as anywhere else. Before, it never got ready.
+- `agent-orch spawn` ends as soon as the new agent is ready. Before, it could wait up to three minutes for an agent that was ready at once and then report an uncertain start.
+
 ## 2027-01-02
 
 ### Chats and threads

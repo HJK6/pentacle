@@ -363,6 +363,9 @@ class Sessions:
     the store thread (design § feature dispositions).
     """
 
+    #: Where each agent belongs (`AgentPlacement`). None leaves the rows without it.
+    placement: Any = None
+
     def __init__(self, store: Any, tmux: Any = None, local_host: str = "localhost",
                  alerts: Any = None, hosts: Any = None,
                  capture_timeout_s: float = DECISION_CAPTURE_TIMEOUT_S) -> None:
@@ -906,7 +909,7 @@ class Sessions:
             rows = _with_display_placeholders([with_bootstrap_state(dict(row)) for row in self._inv.values()])
             if not hasattr(self, "_agent_transitions"):
                 self._agent_transitions = {}
-            return project(rows, self._agent_transitions)
+            return project(self.placement.show(rows) if self.placement else rows, self._agent_transitions)
 
     def has_open(self, stream_id: str | None) -> bool:
         """Whether the inventory lists this session, without building its row."""

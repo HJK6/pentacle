@@ -303,6 +303,7 @@ def _admit(conn, ledger, args, auth, key, digest):
         if prior["payload_hash"] != digest:
             raise ValueError("thread_public_append_request_conflict")
         return prior
+    thread_leads.require_ruled(conn, identity)
     source, seat, target = _choice(conn, ledger, args)
     if actor == source["stream_id"]:
         if not _alive(conn, source):
@@ -530,6 +531,16 @@ class Gate:
             return False
 
         return await _write(self.ledger, check)
+
+    def require_ruled(self, conn, stream):
+        """In the transaction that claims the successor. A refusal can have come since the order."""
+        from sessions import VerbError
+
+        if self.ledger.available:
+            try:
+                thread_leads.require_ruled(conn, thread_leads.lead_thread_of(conn, stream))
+            except thread_leads.ThreadLeadError as exc:
+                raise VerbError(exc.code, str(exc)) from exc
 
     def guard_move(self, conn, receipt):
         """In the transaction that moves the lead. An agent can have got a thread while its successor started."""

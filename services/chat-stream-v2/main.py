@@ -61,6 +61,7 @@ from logging_config import configure_logging
 from machine_stats import STATS_INTERVAL_S, sample_machine_stats
 from inventory import InventoryEmitter
 from work_lanes_projection import WorkLanesInventory
+from agent_placement import AgentPlacement
 from work_lane_alerts import WorkLaneAlertSink
 from mirror import Mirror, MirrorConfig
 from ingest import Ingest, IngestConfig
@@ -837,7 +838,8 @@ async def run(args: argparse.Namespace) -> int:
     alerts = Alerts(store)
     store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
         slow_call_reaction(alerts.error))
-    store.slow_read_diag.on_slow_call = store.filing_read_diag.on_slow_call = store.history_read_diag.on_slow_call
+    store.slow_read_diag.on_slow_call = store.filing_read_diag.on_slow_call = store.operator_read_diag.on_slow_call = (
+        store.history_read_diag.on_slow_call)
     watchdog = LoopWatchdog.from_env(store, loop_stall_reaction(alerts))
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every
@@ -1067,6 +1069,7 @@ async def run(args: argparse.Namespace) -> int:
             broadcast=server.broadcast,
             question_operation=server._assistant_question_operation,
             question_answer=server._assistant_question_answer,
+            question_comments=server._assistant_question_comments,
             home_question_state=server._assistant_home_question_state,
             home_question_recover=server._recover_assistant_home_question,
             publication_attachments=server._assistant_publication_attachments,
@@ -1222,6 +1225,10 @@ async def run(args: argparse.Namespace) -> int:
     work_lanes.open_questions = notify.open_questions_by_spec
     work_lanes.open_goal_questions = notify.open_goal_questions
     notify.on_questions_changed(work_lanes.request_emit)
+    sessions.placement = AgentPlacement(
+        store, sessions, rulings=server.lane_rulings, accounts=account_runtime,
+        desk=lambda: (assistant_composite.config.direct_primary_stream_id, assistant_composite.config.direct_primary_generation),
+        questions=lambda: notify._db.call("list_agent_questions", open_only=True))
 
     @asynccontextmanager
     async def _goal_tracking_input():
@@ -1295,7 +1302,8 @@ async def run(args: argparse.Namespace) -> int:
         ),
     )
     from codex_guard import CodexGuard
-    codex_guard = store.agents.guard = CodexGuard(store, sessions, local_host=args.local_host)
+    codex_guard = store.agents.guard = CodexGuard(store, sessions, local_host=args.local_host, claude=routing_integrity)
+    codex_guard.thread_ledger = server.thread_ledger
     server.handlers.update(codex_guard.wire_handlers())
     server.handlers.update(blobs.wire_handlers())
     # The blob store owns partial upload state; the server tears a closed
@@ -1583,6 +1591,8 @@ async def run(args: argparse.Namespace) -> int:
     log.info("startup phase=bindings duration_s=%.6f", time.monotonic() - startup_phase_started)
     # Direct-binding mode: the legacy grant becomes policy-only (audited once).
     await store.lifecycle_authority_activate()
+    # A refusal that is stored without its stop holds its agent and thread before anything takes up work.
+    await routing_integrity.catch_up()
     await server.host_transfer.start()
     if store.schedule_schema_health == "ok":
         window_schedule.mark_store_ready()

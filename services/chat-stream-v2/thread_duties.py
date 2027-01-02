@@ -12,6 +12,7 @@ from typing import NamedTuple
 import uuid
 
 from _shared.assets_store import report_work_id
+import agent_stop
 import store_routing
 from store_work_lanes import OPEN_WORK_STATES, release_accountable_thread_conn
 import thread_composite
@@ -441,8 +442,7 @@ def command(conn, row):
     if kind == "request":
         route = thread_composite.route(conn, key)
         if route and route["error_code"] == HELD:
-            return ("agent-orch agent-stop list\n"
-                    "agent-orch agent-stop lift AGENT --cause refusal --reason WHY")
+            return f"agent-orch agent-stop list\n{agent_stop.command('INCIDENT')}"
         return (f"{ledger} pending-replies {thread} --json\n"
                 f"{ledger} answer {thread} {shlex.quote(key)} --assignment-sequence NUMBER "
                 f"--dispatch-id {route['dispatch_id'] if route else 'DISPATCH'} --message TEXT")

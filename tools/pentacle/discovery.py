@@ -199,7 +199,7 @@ def open_stores(proc: Process | None) -> list[Path]:
         except OSError:
             return []
     elif sys.platform == "darwin":
-        result = run(["lsof", "-a", "-p", proc.pid, "-Fn"])
+        result = run(["lsof", "-nP", "-a", "-p", proc.pid, "-Fn"])
         names = [Path(v[1:]) for v in result.stdout.splitlines() if v.startswith("n/")]
     stores = set()
     for name in names:

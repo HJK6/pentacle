@@ -125,9 +125,14 @@ def validate_copy(state_dir: Path) -> dict:
         missing = _direct(db, sql)[0]
         result["references"][name] = {"missing": missing}
         require(missing == 0, f"reference:{name}")
-    # Assets have a compound key rather than a declared FK.
-    missing = _direct(state_dir / "assets.db", "SELECT COUNT(*) FROM asset_comments c LEFT JOIN assets a "
-        "ON c.host=a.host AND c.session_name=a.session_name AND c.asset_id=a.asset_id WHERE a.asset_id IS NULL")[0]
+    # Assets have a compound key rather than a declared FK. A design review's comments belong
+    # to its binding, which has no asset row; a copy made before bindings has no such table.
+    assets_db = state_dir / "assets.db"
+    owners = "SELECT host, session_name, asset_id FROM assets"
+    if _direct(assets_db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='design_review_bindings'")[0]:
+        owners += " UNION ALL SELECT host, session_name, asset_id FROM design_review_bindings"
+    missing = _direct(assets_db, f"SELECT COUNT(*) FROM asset_comments c WHERE NOT EXISTS (SELECT 1 FROM ({owners}) a "
+        "WHERE c.host=a.host AND c.session_name=a.session_name AND c.asset_id=a.asset_id)")[0]
     result["references"]["asset_comments"] = {"missing": missing}
     require(missing == 0, "reference:asset_comments")
     pointers = [("blobs", row["blob_sha"], row["size_bytes"]) for row in _rows(db,

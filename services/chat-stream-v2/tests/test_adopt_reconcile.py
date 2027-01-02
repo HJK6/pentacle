@@ -755,7 +755,7 @@ def test_peer_no_event_and_no_transcript_still_fails_closed(
                     if argv == ("ps", "-eo", "pid=,ppid="):
                         trace["peer_probe_counts"]["tree"] += 1
                         return 0, ""  # No synthetic provider descendants exist.
-                    if argv == ("lsof", "-p", DEAD_PID, "-Fn"):
+                    if argv == ("lsof", "-nP", "-p", DEAD_PID, "-Fn"):
                         trace["peer_probe_counts"]["lsof"] += 1
                         return 1, ""  # No process owns a provider transcript.
                     trace["unexpected_commands"].append({"program": argv[0] if argv else None, "argc": len(argv)})

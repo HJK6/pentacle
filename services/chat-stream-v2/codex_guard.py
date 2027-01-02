@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from typing import Any, Awaitable, Callable
 import uuid
@@ -29,6 +30,8 @@ UNWATCHED = "codex_guard.unwatched:"
 #: Stops found so soon after the start of the service reach the desk in one list.
 START_S = 60.0
 TICK_S = 5.0
+#: The longest reason or reference of a command.
+LINE = 200
 
 
 def _value(value: Any) -> str:
@@ -45,11 +48,17 @@ def differs(session: dict[str, Any], model: str | None, effort: str | None) -> b
 
 
 class CodexGuard:
-    def __init__(self, store: Any, sessions: Any, *, local_host: str) -> None:
+    def __init__(self, store: Any, sessions: Any, *, local_host: str, claude: Any = None) -> None:
+        from routing_integrity import RoutingIntegrity
+
+        #: The observer of Claude agents. Each pass lets it read on where a write failed.
+        self.claude = claude or RoutingIntegrity(store, sessions)
         self.store = store
         self.sessions = sessions
         self.local_host = local_host
         self.agents = store.agents
+        #: thread_ledger.ThreadLedger, wired by main. Only a ruling asks it, for a message of the operator.
+        self.thread_ledger: Any = None
         self._began = time.monotonic()
         self._heard: dict[str, float] = {}
         self._asked: dict[str, dict[str, asyncio.Future]] = {}
@@ -258,7 +267,8 @@ class CodexGuard:
     # -- the desk ----------------------------------------------------------
 
     def wire_handlers(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]]:
-        return {"agent.stop.list": self.list_stops, "agent.stop.lift": self.lift_stop}
+        return {"agent.stop.list": self.list_stops, "agent.stop.lift": self.lift_stop,
+                "agent.stop.report": self.report_stop, "agent.stop.rule": self.rule_stop}
 
     @staticmethod
     def _desk(conn, message: dict[str, Any]) -> str:
@@ -267,20 +277,99 @@ class CodexGuard:
         auth = message.get("_auth_context") or {}
         caller = str(auth.get("stream_id") or "")
         if auth.get("token_verified") is not True or not holder_is(conn, caller, auth.get("session_generation")):
-            raise VerbError("agent_stop_desk_only", "Only the front desk can see and lift stops")
+            raise VerbError("agent_stop_desk_only", "Only the front desk can see, rule on and lift stops")
         return caller
 
     async def list_stops(self, message: dict[str, Any]) -> dict[str, Any]:
         def read(conn):
             self._desk(conn, message)
-            stops = conn.execute("SELECT * FROM v2_routing_integrity WHERE stop_cause IS NOT NULL AND lifted_at IS NULL "
-                                 "ORDER BY stream_id").fetchall()
-            return [dict(row) for row in stops]
+            return agent_stop.listed(conn)
         return {"type": "agent.stop.list.ok", "request_id": message.get("request_id"),
                 "stops": await self.store.read_feature(read)}
 
+    @staticmethod
+    def _line(message: dict[str, Any], name: str) -> str:
+        text = str(message.get(name) or "").strip()
+        if not text:
+            raise VerbError(f"agent_stop_{name}_required", f"Add --{name}")
+        if len(text) > LINE or not text.isprintable():
+            raise VerbError(f"agent_stop_{name}_invalid", f"--{name} is one line of at most {LINE} characters")
+        return text
+
+    def _reporter(self, conn, message: dict[str, Any], session: dict[str, Any] | None) -> str:
+        """The desk, or the open agent that leads the reported one."""
+        from thread_leads import seat_active
+
+        auth = message.get("_auth_context") or {}
+        caller = str(auth.get("stream_id") or "")
+        if (auth.get("token_verified") is True and session is not None and caller and caller == session["parent_stream_id"]
+                and seat_active(conn, caller, auth.get("session_generation"))):
+            return caller
+        try:
+            return self._desk(conn, message)
+        except VerbError:
+            raise VerbError("agent_stop_report_unauthorized", "Only the front desk and the agent's lead can report it") from None
+
+    async def report_stop(self, message: dict[str, Any]) -> dict[str, Any]:
+        """A refusal that no record shows. An agent that is closed already has nothing left to stop."""
+        from store_specs import session_row_conn
+
+        stream_id, reason = str(message.get("stream_id") or ""), self._line(message, "reason")
+
+        def store(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                host, _, name = stream_id.partition(":")
+                session = session_row_conn(conn, host, name)
+                actor = self._reporter(conn, message, session)
+                if session is None:
+                    raise VerbError("agent_stop_agent_unknown", f"{stream_id} is not known")
+                return agent_stop.report(conn, session, actor, reason, agent_stop.stamp()), agent_stop.current(conn, stream_id)
+        incident = await self.agents.change(stream_id, self.write(store))
+        if (stop := self.agents.stop(stream_id)) is not None:
+            self.sessions.apply_durable(stream_id, **agent_stop.overlay(stop))
+        return {"type": "agent.stop.report.ok", "request_id": message.get("request_id"), "stream_id": stream_id,
+                "incident": incident, "stopped": stop is not None}
+
+    async def rule_stop(self, message: dict[str, Any]) -> dict[str, Any]:
+        incident, result = str(message.get("incident") or ""), message.get("result")
+        if result not in (agent_stop.CLEAN, agent_stop.REFUSED):
+            raise VerbError("agent_stop_result_invalid", "The result is clean or refused")
+        evidence = self._line(message, "evidence")
+
+        def rule(conn):
+            def proven(reference, thread, since):
+                import thread_tags as tags
+                from thread_organization import _operator_reference
+                from thread_registry import canonical_thread_id
+
+                try:
+                    if self.thread_ledger is None:
+                        return False
+                    if _operator_reference(conn, self.thread_ledger, reference, actor,
+                                           thread_id=thread and canonical_thread_id(conn, thread)):
+                        said = tags.resolve(conn, "operator_message", reference) or tags.resolve(conn, "direct_message", reference)
+                    else:  # An answer on a card has no message. One that an agent passed on is not the operator's.
+                        with tags.open_questions(self.thread_ledger.questions_path) as cards:
+                            said = tags.answer_entry(tags.question_row(cards, reference))
+                        if said is None or said.author != "operator" or not said.verified_answer:
+                            return False
+                    return not since or said is not None and tags.instant(said.happened_at) > tags.instant(since)
+                except (ValueError, OverflowError, OSError, sqlite3.Error):
+                    return False
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                actor = self._desk(conn, message)
+                return agent_stop.rule(conn, incident, result, evidence, actor, agent_stop.stamp(),
+                                       same_work=message.get("same_work"), operator=message.get("operator"), proven=proven)
+        item, error = await self.write(rule)
+        if error is not None:
+            raise error
+        return {"type": "agent.stop.rule.ok", "request_id": message.get("request_id"), "incident": incident, "result": result,
+                "stream_id": item["stream_id"], "thread_id": item["thread_id"], "ask_operator": item["ask_operator"]}
+
     async def lift_stop(self, message: dict[str, Any]) -> dict[str, Any]:
-        """The desk names the cause it has judged. A refusal that came later is not lifted with it."""
+        """Only for a changed model. The desk names the cause it has judged, and a refusal takes its ruling."""
         stream_id, reason = str(message.get("stream_id") or ""), str(message.get("reason") or "").strip()
         if not reason:
             raise VerbError("agent_stop_reason_required", "Say why the stop ends")
@@ -294,6 +383,9 @@ class CodexGuard:
                     raise VerbError("agent_not_stopped", f"{stream_id} is not stopped")
                 if stop["stop_cause"] != message.get("cause"):
                     raise VerbError("agent_stop_changed", f"The cause is {stop['stop_cause']}")
+                if stop["stop_cause"] == agent_stop.REFUSAL:
+                    raise VerbError("agent_stop_rule_required",
+                                    f"A refusal is not lifted. Rule on it with {agent_stop.command(stop['episode_id'])}")
                 return agent_stop.lift(conn, stream_id, actor, reason, agent_stop.stamp()), None
         stop = await self.agents.change(stream_id, self.write(lift))
         self.sessions.apply_durable(stream_id, **agent_stop.overlay(None))
@@ -346,10 +438,14 @@ class CodexGuard:
             await asyncio.sleep(TICK_S)
 
     async def tick(self) -> None:
+        await self.claude.catch_up()
+
         def tell(conn):
             conn.execute("BEGIN IMMEDIATE")
             with conn:
                 now = agent_stop.stamp()
+                agent_stop.remember(conn)
+                agent_stop.tell_recorded(conn)
                 agent_stop.tell_list(conn, now)
                 hosts = {stream_id.partition(":")[0] for stream_id in self._open(conn)} - {self.local_host}
                 told = {row[0].removeprefix(UNWATCHED) for row in conn.execute("SELECT k FROM kv WHERE k GLOB ?", (UNWATCHED + "*",))}

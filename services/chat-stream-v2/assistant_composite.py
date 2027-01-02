@@ -252,7 +252,7 @@ def direct_dispatch_envelope(
     target: str, generation: str, voice_answers: dict[str, Any] | None = None,
     batch: dict[str, Any] | None = None, strict_publication: bool | None = None,
     publication_suffix: str = "", reminder_ref: str | None = None, classify_first: bool = False,
-    summary_block: str = "",
+    summary_block: str = "", comments_line: str = "",
 ) -> dict[str, Any]:
     """Freeze the trusted root instruction with its durable route intent."""
     if strict_publication is None:
@@ -306,6 +306,7 @@ def direct_dispatch_envelope(
         f"dispatch_id: {dispatch_id}\n"
         f"reply_to_message_id: {input_id}\n"
         f"reply_to_question_id: {question_id or 'none'}\n"
+        + (f"{comments_line}\n" if comments_line else "")
         + (f"reminder_ref: {reminder_ref} (reply to that reminder's nudge; for done, snooze, cancel, pause or resume run "
            f"agent-orch assistant owed <verb> --by-message {input_id})\n" if reminder_ref else "")
         + f"target_stream_id: {target}\n"
@@ -402,6 +403,7 @@ class AssistantComposite:
         question_operation: QuestionOperation | None = None,
         question_answer: QuestionAnswer | None = None,
         home_question_state: Callable[[str, str], Awaitable[str | None]] | None = None,
+        question_comments: Callable[[str], Awaitable[str]] | None = None,
         home_question_recover: Callable[[str, str, str], Awaitable[bool]] | None = None,
         publication_attachments: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
         dashboard_boards: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
@@ -425,6 +427,7 @@ class AssistantComposite:
         self.question_operation = question_operation
         self.question_answer = question_answer
         self.home_question_state = home_question_state
+        self.question_comments = question_comments
         self.home_question_recover = home_question_recover
         self.voice_answers_validate = voice_answers_validate
         self.publication_attachments = publication_attachments
@@ -1262,6 +1265,7 @@ class AssistantComposite:
                         voice_answers=await self._voice_answers_for(record),
                         strict_publication=(await self.store.strict_publication_state(self.config.stream_id))["enabled"],
                         summary_block=self.store.summary_block_for_route(record),
+                        comments_line=await self._comments_line_for(record),
                     ) if self.config.direct_primary else None)
                     updated = await self._update_route(
                         str(record["route_id"]), routing_state="resolved", delivery_state="intent",
@@ -1290,6 +1294,17 @@ class AssistantComposite:
             "duplicate": bool(record.get("duplicate")),
             **capabilities,
         }
+
+    async def _comments_line_for(self, route: dict[str, Any]) -> str:
+        question_id = route.get("reply_to_question_id")
+        if not question_id or self.question_comments is None:
+            return ""
+        # A reader error leaves the line out; the answer never waits for its comments.
+        try:
+            return await self.question_comments(str(question_id))
+        except Exception as exc:  # noqa: BLE001
+            log.error("design review comments not named question_id=%s error=%s", question_id, type(exc).__name__)
+            return ""
 
     async def _voice_answers_for(self, route: dict[str, Any]) -> dict[str, Any] | None:
         """The take's stored binding, shown to the backend beside the transcript."""
@@ -1639,6 +1654,7 @@ class AssistantComposite:
             from sessions import VerbError
             film = video(json.loads(route.get("attachments_json") or "[]"))
             pending_direct: dict[str, Any] | None = None
+            comments_line = await self._comments_line_for(route)
             async with self._binding_lock:
                 if not self.config.direct_primary:
                     await self._update_route(
@@ -1753,7 +1769,7 @@ class AssistantComposite:
                             reminder_ref=reminder_ref, classify_first=enforcing and ordinary,
                             publication_suffix=(self.store.no_reply_final_suffix
                                                 if self.config.name == primary_assistant_name() else ""),
-                            summary_block=self.store.summary_block_for_route(route),
+                            summary_block=self.store.summary_block_for_route(route), comments_line=comments_line,
                         )
                         return ({"schema_version": "assistant-direct/v1", "admission_mode": "direct_primary",
                                  "disposition": "conversation", "lane_id": None,

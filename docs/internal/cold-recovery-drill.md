@@ -37,7 +37,13 @@ A missing required archive never becomes empty history.
 
 All four component DBs receive full integrity and foreign-key checks, plus named
 binding, lane, asset-comment, attachment-provenance and content-addressed byte
-checks. The drill records source expectations before Store startup, then calls
+checks. A comment counts as referenced by its asset row or, for a design review,
+by its binding in `design_review_bindings`; a copy made before that table is
+checked against asset rows alone. An older drill counts only asset rows, so once
+design review comments exist it fails `reference:asset_comments`. After a
+rollback that one finding is expected: the comments are kept for the release,
+and must not be deleted or repaired. The drill records source
+expectations before Store startup, then calls
 `request_stream_events`, `work.report.get`, `work_lanes.list` and `work_lanes.show`
 with capability negotiation and the real inventory dependency. History uses one
 supported page of eight current-lifecycle events and checks exact durable IDs and

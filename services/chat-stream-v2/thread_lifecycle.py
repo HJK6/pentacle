@@ -570,7 +570,10 @@ WAITS = {
                              "way. Only the operator can send or delete them.",
     "thread_pending_reply": "A message is on its way to the agent. It arrives or fails by itself.",
     "thread_kept_open": "The thread is marked to stay open. Only the operator's word ends that earlier.",
-    "thread_show_first": "The operator wants to see the result first and has not answered yet.",
+    "thread_show_first": "The operator wants to see the result first and has not approved closing yet. If they have no "
+                         "card, offer it with thread place and a review of kind close.",
+    "thread_refusal_unruled": "An agent in this thread was stopped because its AI provider refused the work. "
+                              "Your assistant has to clear it first, with agent-orch agent-stop rule.",
 }
 REFUSED = {
     "thread_revision_conflict": "Something new happened in the thread after the finish was asked for.",

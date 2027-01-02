@@ -588,3 +588,25 @@ async def test_wire_rejects_ambiguous_choices_and_preserves_authorized_reads(tmp
         assert result == dict(type=action + ".ok", thread_id=h.thread, request_id="tap", outcome="dismissed")
         with pytest.raises(VerbError):
             await handler(dict(message, request_id="different"))
+
+
+@pytest.mark.asyncio
+async def test_a_preview_without_a_card_is_due_for_the_desk(tmp_path):
+    """The operator asked to see the result first. Nobody else notices when they have nothing to answer."""
+    async def listed(desk):
+        return [item["reason"] for item in (await command(h, "due", caller=desk))["threads"] if item["thread_id"] == h.thread]
+
+    async with live(tmp_path) as h:
+        await suggest(h)
+        await events.drain(h.ledger)
+        assert await listed(h.desk) == []  # The operator has the card.
+        h.desk = await rotate(h)
+        assert "proposal" not in await state(h)
+        assert await listed(h.desk) == ["show_first"]
+        card = await suggest(h)
+        await events.drain(h.ledger)
+        assert await listed(h.desk) == []
+        assert (await send(h, tap(card, "keep_open")))["outcome"] == "held"
+        await reviewed(h, h.desk)
+        await events.drain(h.ledger)
+        assert await listed(h.desk) == []  # Their word is to keep it open.

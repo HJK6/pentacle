@@ -102,7 +102,7 @@ def _match_notification_answer(text: str, **_: Any) -> dict[str, Any] | None:
             if not isinstance(value, str) or not value:
                 return None
             encoded = True
-        elif key not in {"answer", "text", "custom_text", "choice", "by"}:
+        elif key not in {"answer", "text", "custom_text", "choice", "comments", "by"}:
             return None
         if key in fields:
             return None

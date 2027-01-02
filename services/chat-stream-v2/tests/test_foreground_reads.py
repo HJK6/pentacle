@@ -11,16 +11,13 @@ from test_store_wire_history import TARGET, authenticate, dispatch, event, open_
 pytestmark = pytest.mark.asyncio
 
 
-@pytest.mark.parametrize("queue", ["history", "feature", "slow"])
-async def test_open_and_send_pass_background_reads_in_order(daemon, monkeypatch, queue):
+async def test_open_and_send_pass_background_reads_in_order(daemon, monkeypatch):
     store = daemon.store
     await open_history(store)
     await event(store, "message")
     await daemon.sessions.refresh()
     order = []
-    reader = getattr(store, "_" + queue)
-    read = store.read_history if queue == "history" else store.read_feature
-    options = {"slow": True} if queue == "slow" else {}
+    reader = store._history
 
     # A send can read registration before it reaches the transport. Observe the
     # first callback of each request on the selected worker, including that read.
@@ -36,41 +33,21 @@ async def test_open_and_send_pass_background_reads_in_order(daemon, monkeypatch,
 
         return await original(worker, record if worker is reader else fn, **kwargs)
 
-    async def handle(msg, request_id=None):
-        await read(lambda conn: None, **options)
-        return {"type": msg["type"] + ".ok"}
-
-    async def submit(socket, name, verb):
-        if verb == "request_stream_events":
-            pages = await dispatch(daemon, socket, request_id=name, limit=1)
-            async for _ in pages:
-                pass
-        else:
-            response = await dispatch(daemon, socket, type=verb, request_id=name, to_stream_id=TARGET, text="fixture")
-            assert response[0]["type"] == verb + ".ok", response
+    async def submit(socket, name):
+        pages = await dispatch(daemon, socket, request_id=name, limit=1)
+        async for _ in pages:
+            pass
 
     async with connected(daemon) as (socket, welcome, _):
         await authenticate(daemon, socket, welcome)
-        if queue == "history":
-            calls = [("assistant-origins-background", "request_stream_events"),
-                     ("open", "request_stream_events"), ("second", "request_stream_events")]
-        else:
-            calls = [("refresh", "list_sessions"), ("send", "send"),
-                     ("open", "thread_ledger.thread.show"), ("timeline", "thread_ledger.timeline")]
-            for _, verb in calls:
-                if verb == "send":
-                    daemon.comms = Comms(store, daemon.sessions, None)
-                    monkeypatch.setattr(daemon.comms, "_send", handle)
-                else:
-                    monkeypatch.setitem(daemon.handlers, verb, handle)
-
+        calls = ["assistant-origins-background", "open", "second"]
         entered, release, hold = rendezvous()
-        tasks = [asyncio.create_task(read(lambda conn: hold(), **options))]
+        tasks = [asyncio.create_task(store.read_history(lambda conn: hold()))]
         try:
             await asyncio.wait_for(entered.wait(), 5)
             monkeypatch.setattr(store, "_read", observe)
-            for index, (name, verb) in enumerate(calls, 1):
-                task = asyncio.create_task(submit(socket, name, verb), name=name)
+            for index, name in enumerate(calls, 1):
+                task = asyncio.create_task(submit(socket, name), name=name)
                 tasks.append(task)
                 async with asyncio.timeout(2):
                     while len(reader.queue) < index:
@@ -81,7 +58,49 @@ async def test_open_and_send_pass_background_reads_in_order(daemon, monkeypatch,
         finally:
             release.set()
             await asyncio.gather(*tasks)
-        assert order == [name for name, _ in calls[1:]] + [calls[0][0]]
+        assert order == calls[1:] + calls[:1]
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_operator_requests_do_not_wait_for_background_feature_reads(daemon, monkeypatch, slow):
+    """A lane, digest or receipt pass can hold its reader for seconds. An agent's read waits for it, a person's does not."""
+    store = daemon.store
+    await open_history(store)
+    await event(store, "message")
+    await daemon.sessions.refresh()
+    waiting = []
+
+    async def handle(msg, request_id=None):
+        waiting.append(msg["type"])
+        await store.read_feature(lambda conn: None, slow=slow)
+        return {"type": msg["type"] + ".ok"}
+
+    async def submit(socket, verb):
+        response = await dispatch(daemon, socket, type=verb, request_id=verb, to_stream_id=TARGET, text="fixture")
+        assert response[0]["type"] == verb + ".ok", response
+
+    threads = ["thread_ledger." + verb for verb in ("thread.show", "thread.status", "thread.list", "timeline")]
+    async with connected(daemon) as (socket, welcome, _):
+        await authenticate(daemon, socket, welcome)
+        daemon.comms = Comms(store, daemon.sessions, None)
+        monkeypatch.setattr(daemon.comms, "_send", handle)
+        for verb in (*threads, "asset.list", "list_sessions"):
+            monkeypatch.setitem(daemon.handlers, verb, handle)
+        entered, release, hold = rendezvous()
+        blocker = asyncio.create_task(store.read_feature(lambda conn: hold(), slow=slow))
+        refresh = None
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            refresh = asyncio.create_task(submit(socket, "list_sessions"))
+            async with asyncio.timeout(2):
+                while "list_sessions" not in waiting:
+                    await asyncio.sleep(0)
+            for verb in (*threads, "asset.list", "send"):
+                await asyncio.wait_for(submit(socket, verb), 2)
+            assert not refresh.done() and not blocker.done()
+        finally:
+            release.set()
+            await asyncio.gather(blocker, *([refresh] if refresh else []))
 
 
 async def test_scoped_history_and_continuations_do_not_get_open_priority(daemon, monkeypatch):

@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import sqlite3
+import time
 
 import pytest
 
@@ -42,6 +43,7 @@ async def protected_home(h, tmp_path, monkeypatch):
     h.composite.dispatch = dispatch
     h.composite.home_question_state = h.server._assistant_home_question_state
     h.composite.question_answer = h.server._assistant_question_answer
+    h.composite.question_comments = h.server._assistant_question_comments
     h.composite.home_question_recover = h.server._recover_assistant_home_question
     monkeypatch.setattr(h.composite, "_wake_worker", lambda: None)
     async with services(h, tmp_path) as (notify, _), clients(h, tmp_path) as devices:
@@ -54,8 +56,8 @@ async def protected_home(h, tmp_path, monkeypatch):
             yield web, notify, home, delivered
 
 
-async def open_question(h, home, question_id, *, ttl_seconds=None):
-    source = _ask(question_id, producer=SEAT_A)
+async def open_question(h, home, question_id, *, ttl_seconds=None, source=None):
+    source = source or _ask(question_id, producer=SEAT_A)
     if ttl_seconds is not None:
         source["envelope"]["ttl_seconds"] = ttl_seconds
     auth = h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A])
@@ -67,6 +69,52 @@ async def open_question(h, home, question_id, *, ttl_seconds=None):
     })
     assert response["type"] == "prompt.ask.ok", response
     assert response["notification"]["question"]["assistant_home"]
+
+
+@pytest.mark.parametrize("comments", ["pins", "none", "unreadable", "store_starting"])
+def test_the_front_desk_learns_where_the_comments_of_its_review_are(tmp_path, monkeypatch, comments):
+    import test_design_review_comments as design
+    from test_typed_question_cards import _ask as ask_card
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "no-library"))
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(str(tmp_path / "routes.db")))
+
+    async def journey(h):
+        async with protected_home(h, tmp_path, monkeypatch) as (web, notify, home, delivered):
+            await open_question(h, home, "q-look", source=ask_card(design.review_case(), "q-look", producer=SEAT_A))
+            if comments != "none":
+                for n in range(2):
+                    saved = await design.pin(notify.report_assets, "q-look", f"Pin {n}", x=n / 4, auth=OPERATOR)
+                    assert saved["type"] == "asset.comment.add.ok", saved
+            if comments == "unreadable":
+                async def broken(_):
+                    raise sqlite3.OperationalError("disk I/O error")
+                monkeypatch.setattr(notify, "design_comments_line", broken)
+            sent = await web.rpc("send", **HOME_SEND, msg_id="answer", message="Looks good, see my notes",
+                                 reply_to_question_id="q-look")
+            assert sent.get("receipt_id"), sent
+            if comments == "store_starting":
+                # A service start recovers the front desk's queue before the question store is open.
+                opened, notify._db._store = notify._db._store, None
+                notify._ready.clear()
+                worker = asyncio.create_task(h.composite._run_worker())
+                await asyncio.to_thread(time.sleep, 0.5)
+                notify._db._store = opened
+                notify._ready.set()
+                await worker
+            else:
+                await h.composite._run_worker()
+            # The answer reaches the desk in every case, as the operator wrote it.
+            assert delivered == ["opening", "answer"]
+            envelope = json.loads((await input_row(h, "answer"))["route_json"])["direct_envelope"]
+            assert envelope["original_input"] == {"text": "Looks good, see my notes", "attachments": []}
+            head = envelope["wire_body"].split("<assistant-original-input-json>")[0].splitlines()
+            named = [line for line in head if line.startswith("comments=")]
+            assert named == (["comments=2, read them with: agent-orch asset comments design-review-q-look"]
+                             if comments in ("pins", "store_starting") else [])
+
+    _run(tmp_path, journey, front_desk=True)
 
 
 @pytest.mark.parametrize("settlement", ["same_answer", "competing_answer", "cancel", "expiry"])
