@@ -2714,6 +2714,9 @@ async def _await_starting_spawn_within(
             return failure
         if trust_only:
             return None
+        # The seat may have settled before this subscription, and then no update names it again.
+        if (result := settle(recovered(outcome))) is not None:
+            return result
         session = outcome.get("session") if isinstance(outcome.get("session"), dict) else fallback_session
         outcome_receipt = outcome.get("initial_prompt_delivery")
         if not isinstance(outcome_receipt, dict):
