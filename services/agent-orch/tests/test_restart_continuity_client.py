@@ -207,6 +207,31 @@ def test_admitted_spawn_ends_on_the_stored_outcome_when_its_update_came_too_earl
     assert result["request_id"] == "spawn-c2" and result["stream_id"] == stream_id
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_an_error_of_the_readback_itself_fails_no_admitted_spawn(monkeypatch, tmp_path, lost):
+    """The service could not read the outcome. The seat starts all the same, and a caller told `failed` starts a second."""
+    ready = {"stream_id": "testhost:v2-c2", "state": "ready", "status": "open"}
+
+    class InventorySocket(ReplyingSocket):
+        async def recv(self):
+            return json.dumps({"type": "session.inventory", "sessions": [ready]})
+
+    async def connect_ready(*_args, **_kwargs):
+        if lost:
+            raise _closed_1001()
+        return InventorySocket(""), {"type": "snapshot", "sessions": [_accepted()["session"]]}
+
+    async def await_spawn_once(_config, _payload, **_kwargs):
+        return {"type": "await_spawn.error", "error_code": "internal_error", "error": "store is not running"}
+
+    monkeypatch.setattr(wsclient, "_connect_ready", connect_ready)
+    monkeypatch.setattr(wsclient, "await_spawn_once", await_spawn_once)
+    result = asyncio.run(wsclient._await_starting_spawn(
+        config(tmp_path), _accepted(), deadline=wsclient.time.monotonic() + 1))
+
+    assert (result["type"], result["state"]) == (("spawn.indeterminate", "starting") if lost else ("spawn.ok", "ready"))
+
+
 @pytest.mark.parametrize("inventory_edge", ["already_evicted", "failed_open", "evicted"])
 def test_admitted_claude_spawn_returns_durable_folder_trust_failure(monkeypatch, tmp_path, inventory_edge):
     accepted = _accepted()
