@@ -1116,6 +1116,7 @@ class WorkLanesInventory:
         return True
 
     async def emit_if_changed(self) -> bool:
+        if placement := getattr(self.sessions, "placement", None): await placement.refresh()
         async with self._lock:
             # Both projections share one database snapshot, presence map and question read.
             updates = None

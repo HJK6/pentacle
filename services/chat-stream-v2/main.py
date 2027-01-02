@@ -61,6 +61,7 @@ from logging_config import configure_logging
 from machine_stats import STATS_INTERVAL_S, sample_machine_stats
 from inventory import InventoryEmitter
 from work_lanes_projection import WorkLanesInventory
+from agent_placement import AgentPlacement
 from work_lane_alerts import WorkLaneAlertSink
 from mirror import Mirror, MirrorConfig
 from ingest import Ingest, IngestConfig
@@ -1224,6 +1225,10 @@ async def run(args: argparse.Namespace) -> int:
     work_lanes.open_questions = notify.open_questions_by_spec
     work_lanes.open_goal_questions = notify.open_goal_questions
     notify.on_questions_changed(work_lanes.request_emit)
+    sessions.placement = AgentPlacement(
+        store, sessions, rulings=server.lane_rulings, accounts=account_runtime,
+        desk=lambda: (assistant_composite.config.direct_primary_stream_id, assistant_composite.config.direct_primary_generation),
+        questions=lambda: notify._db.call("list_agent_questions", open_only=True))
 
     @asynccontextmanager
     async def _goal_tracking_input():

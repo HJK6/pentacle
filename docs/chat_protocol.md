@@ -264,6 +264,26 @@ against the composite's now-live `last_text`; the `summary-fallback-formatting` 
 also records DOM mutations across idle/working inventory updates, checking both
 Markdown structure and the absence of a transient duplicate bubble.
 
+## Where an agent belongs
+
+A row of an open agent may carry `atrium`, the same for every signed-in reader:
+
+- `lane_id`: one lane, or null. The lane the agent leads, else the lane of its work item, else the
+  lane its thread is filed in, else its parent's. An item in several lanes goes where the parent
+  is, else to the smallest lane ID. A finished lane does not count.
+- `roles`: one or more of `desk`, `advisor`, `lane_lead`, `thread_lead`, `reader`, `planner`,
+  `helper`, in this order, else `worker`. The free-text `role` never makes a desk, an advisor or a lead.
+- `lead_stream_id`: the open parent, or null.
+- `hold`: `stopped`, `limited` (waits for provider capacity, or its account is blocked or at its
+  cap), `waiting` (an open question to the operator), or null. The first that applies is named.
+
+Whether the agent is working is on the row itself. Without the member the place is not known yet.
+The assistant's own row never has it, and a mobile summary client does not get it. The lanes pass
+works the blocks out, at most every two seconds. A change of an agent, a lane or a question starts
+a pass. Four groups start none and show with the next one, on a quiet service after up to a minute:
+a new thread lead and the lane a thread is filed in, a review order, a stop, and an account that is
+blocked or at its cap.
+
 ## Authentication boundaries
 
 Authentication is optional for a loopback fixture daemon. A deployment that enables operator proof supplies a challenge nonce and expects an HMAC proof bound to that nonce, the credential id, and the client kind. Use placeholders in tests; never commit a proof key or an enrollment value.

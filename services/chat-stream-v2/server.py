@@ -591,7 +591,7 @@ _MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({
     "busy_reasons", "background_busy", "background_label",
     "requested_model", "requested_effort", "effective_model", "effective_effort",
     "routing_integrity", "routing_integrity_reason",
-    "routing_integrity_event_id", "routing_integrity_updated_at",
+    "routing_integrity_event_id", "routing_integrity_updated_at", "atrium",
 })
 # A mobile client gets the complete list again for every change. A list in which
 # only these fields moved waits, and the newest list goes out when the wait ends.
@@ -4375,7 +4375,7 @@ class Server:
             "turn_state_since", "turn_state_sources", "host_status",
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
-            "summary_source_event",
+            "summary_source_event", "atrium",
         )
         if mobile:
             fields = tuple(field for field in fields if field not in _MOBILE_SUMMARY_OMITTED_FIELDS)
